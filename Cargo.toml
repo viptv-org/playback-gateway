@@ -12,3 +12,7 @@ librqbit = { path = "third_party/rqbit/librqbit" }
 librqbit-core = { path = "third_party/rqbit/librqbit_core" }
 librqbit-dht = { path = "third_party/rqbit/dht" }
 librqbit-tracker-comms = { path = "third_party/rqbit/tracker_comms" }
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false

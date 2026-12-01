@@ -34,12 +34,13 @@ out.mkdir(parents=True, exist_ok=True)
 go = os.environ.get('GO') or shutil.which('go')
 if not go:
     raise SystemExit('Set GO to a Go 1.25+ executable')
-env = dict(os.environ, GOTOOLCHAIN='local', GOMAXPROCS='2', CGO_ENABLED='1')
+env = dict(os.environ, GOTOOLCHAIN='local', CGO_ENABLED='1')
+env.setdefault("GOMAXPROCS", str(min(8, os.cpu_count() or 1)))
 
 def run(command, child_env=env):
     subprocess.run(command, cwd=ROOT, env=child_env, check=True)
 
-common = [go, 'build', '-p', '1', '-trimpath', '-buildvcs=false']
+common = [go, 'build', '-trimpath', '-buildvcs=false']
 if args.platform == 'host':
     run(common + ['-o', str(out / 'torrent-worker'), './cmd/torrent-worker'])
     run(common + ['-buildmode=c-shared', '-o', str(out / 'libtorrent_runtime.so'), './cmd/torrent-native'])
