@@ -510,6 +510,9 @@ impl PlaybackManager {
                         .into_bytes();
                 }
             }
+            if mime == "text/vtt" {
+                bytes = hls::without_drawing_cues(bytes);
+            }
             if mime == "text/vtt" && bytes.starts_with(b"WEBVTT\n") {
                 // Caption-enabled MPEGTS uses copyts, so both renditions share clock0.
                 let mut mapped =

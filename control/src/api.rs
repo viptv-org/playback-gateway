@@ -25,6 +25,7 @@ use std::sync::{
 pub struct Api {
     pub workers: Arc<Workers>,
     pub ready: Arc<AtomicBool>,
+    pub media_origins: Arc<[String]>,
 }
 #[derive(Serialize)]
 struct SessionResponse {
@@ -353,11 +354,36 @@ async fn ready(State(state): State<Api>) -> Response {
         ApiError("not_ready").into_response()
     }
 }
-fn media_cors(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
-    response.headers_mut().insert(
+pub fn media_origins(value: &str) -> Option<Vec<String>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            let url = url::Url::parse(origin).ok()?;
+            let serialized = url.origin().ascii_serialization();
+            (matches!(url.scheme(), "http" | "https") && serialized == origin)
+                .then(|| origin.to_owned())
+        })
+        .collect()
+}
+fn media_cors(origins: &[String], request: &HeaderMap, mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    if origins.is_empty() {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    } else {
+        headers.insert(header::VARY, "Origin".parse().unwrap());
+        match request
+            .get(header::ORIGIN)
+            .filter(|origin| origins.iter().any(|allowed| allowed.as_bytes() == origin.as_bytes()))
+        {
+            Some(origin) => {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            }
+            None => return response,
+        }
+    }
+    headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         "Content-Length,Content-Range,Accept-Ranges"
             .parse()
@@ -371,6 +397,8 @@ async fn media(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let origins = state.media_origins.clone();
+    let request = headers.clone();
     let response = match now() {
         Ok(timestamp) => match state
             .workers
@@ -382,18 +410,26 @@ async fn media(
         },
         Err(error) => error.into_response(),
     };
-    media_cors(response)
+    media_cors(&origins, &request, response)
 }
-async fn media_options() -> Response {
-    let mut response = media_cors(StatusCode::NO_CONTENT.into_response());
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        "GET, HEAD, OPTIONS".parse().unwrap(),
+async fn media_options(State(state): State<Api>, headers: HeaderMap) -> Response {
+    let mut response = media_cors(
+        &state.media_origins,
+        &headers,
+        StatusCode::NO_CONTENT.into_response(),
     );
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        "Range".parse().unwrap(),
-    );
+    if response
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            "GET, HEAD, OPTIONS".parse().unwrap(),
+        );
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range".parse().unwrap());
+        headers.insert(header::ACCESS_CONTROL_MAX_AGE, "600".parse().unwrap());
+    }
     response
 }
 
@@ -442,10 +478,99 @@ mod tests {
         (status, headers, bytes.to_vec())
     }
 
+    #[test]
+    fn media_origins_are_exact_web_origins() {
+        assert_eq!(media_origins(""), Some(Vec::new()));
+        assert_eq!(
+            media_origins("https://viptv.example, http://127.0.0.1:41629"),
+            Some(vec![
+                "https://viptv.example".to_owned(),
+                "http://127.0.0.1:41629".to_owned()
+            ])
+        );
+        for bad in [
+            "*",
+            "https://viptv.example/",
+            "https://viptv.example/cast/receiver/",
+            "chrome-extension://abc",
+            "viptv.example",
+        ] {
+            assert_eq!(media_origins(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_answers_cors_only_for_configured_receiver_origins() {
+        let (_root, workers, p) = fixture(false).await;
+        let receiver = "https://viptv.example";
+        let app = router(Api {
+            media_origins: Arc::from([receiver.to_owned()]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+        });
+        let (_, _, issued) = call(
+            &app,
+            "POST",
+            "/v1/keys",
+            BOOTSTRAP,
+            None,
+            serde_json::to_string(&p.key.spec).unwrap(),
+        )
+        .await;
+        let issued: Value = serde_json::from_slice(&issued).unwrap();
+        let key = issued["secret"].as_str().unwrap();
+        let body = serde_json::to_string(&request(1920)).unwrap();
+        let (status, _, created) = call(&app, "POST", "/v1/sessions", key, Some("cors"), body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        let url = created["playback"]["url"].as_str().unwrap();
+        let send = |method: &str, origin: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(url)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "range")
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            let allowed = send(method, receiver).await.unwrap();
+            assert!(allowed.status().is_success(), "{method}");
+            assert_eq!(allowed.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], receiver);
+            assert_eq!(allowed.headers()[header::VARY], "Origin");
+            let other = send(method, "https://elsewhere.example").await.unwrap();
+            assert!(
+                !other
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{method}"
+            );
+            assert!(!other
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_METHODS));
+            if method == "OPTIONS" {
+                assert_eq!(allowed.status(), StatusCode::NO_CONTENT);
+                assert_eq!(
+                    allowed.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+                    "GET, HEAD, OPTIONS"
+                );
+                assert_eq!(allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "Range");
+            } else {
+                assert_eq!(
+                    allowed.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+                    "Content-Length,Content-Range,Accept-Ranges"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn http_session_lifecycle_keeps_media_credentials_scoped_and_stable() {
         let (root, workers, p) = fixture(false).await;
         let app = router(Api {
+            media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
         });
@@ -606,6 +731,7 @@ mod tests {
     async fn unread_media_requests_beyond_the_viewer_limit_are_refused_for_that_viewer_only() {
         let (_root, workers, p) = fixture(false).await;
         let app = router(Api {
+            media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
         });
@@ -642,6 +768,7 @@ mod tests {
     async fn dropped_unread_media_responses_release_the_viewer_limit() {
         let (_root, workers, p) = fixture(false).await;
         let app = router(Api {
+            media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
         });
@@ -672,6 +799,7 @@ mod tests {
         let (_root, workers, p) = fixture(false).await;
         let ready = Arc::new(AtomicBool::new(false));
         let app = router(Api {
+            media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: ready.clone(),
         });
@@ -758,6 +886,7 @@ mod tests {
         spec.scopes.push(Scope::Capabilities);
         let issued = workers.credentials.issue(BOOTSTRAP, spec, 0).unwrap();
         let app = router(Api {
+            media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
         });
@@ -829,6 +958,7 @@ mod tests {
     async fn deferred_viewer_prepares_then_activates_without_occupying_input_until_handoff() {
         let (root, workers, p) = fixture(false).await;
         let app = router(Api {
+            media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
         });

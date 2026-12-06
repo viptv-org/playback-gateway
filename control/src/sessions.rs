@@ -63,6 +63,7 @@ struct Job {
     idle_since: Option<u64>,
     viewers: BTreeSet<String>,
     reservations: BTreeSet<String>,
+    encodes_video: bool,
 }
 struct OwnedViewer {
     view: Viewer,
@@ -117,6 +118,7 @@ pub struct Sessions {
     preparing: BTreeMap<String, PendingSource>,
     idle_grace: u64,
     max_records: usize,
+    max_video_encodes: Option<usize>,
 }
 struct PendingSource {
     owner: String,
@@ -131,10 +133,19 @@ impl Default for Sessions {
             preparing: BTreeMap::new(),
             idle_grace: IDLE_GRACE_SECONDS,
             max_records: 16384,
+            max_video_encodes: None,
         }
     }
 }
 impl Sessions {
+    pub fn limit_video_encodes(&mut self, limit: Option<usize>) {
+        self.max_video_encodes = limit;
+    }
+    fn encoders_full(&self) -> bool {
+        self.max_video_encodes.is_some_and(|limit| {
+            self.jobs.values().filter(|job| job.encodes_video).count() >= limit
+        })
+    }
     /// Reject a new opt-in transport before it allocates cache or contacts peers.
     /// Existing source preparations may still join when their input slot is full.
     pub fn check_source_admission(
@@ -290,7 +301,7 @@ impl Sessions {
     /// stopping jobs remain charged until the worker confirms physical teardown.
     pub fn reclaim_idle_for_admission(&mut self, principal: &Principal, now: u64) -> bool {
         let available = self.available(principal, now);
-        if available.inputs > 0 && available.outputs > 0 {
+        if available.inputs > 0 && available.outputs > 0 && !self.encoders_full() {
             return false;
         }
         let mut reclaimed = false;
@@ -579,6 +590,10 @@ impl Sessions {
         {
             return Err("output_capacity");
         }
+        let encodes_video = plan.video_mode == "encode";
+        if existing.is_none() && encodes_video && self.encoders_full() {
+            return Err("encoder_capacity");
+        }
         let (job_id, start_job) = existing
             .map(|job| (job.id.clone(), false))
             .unwrap_or_else(|| (format!("job_{}", random_hex(16)), true));
@@ -593,6 +608,7 @@ impl Sessions {
             idle_since: None,
             viewers: BTreeSet::new(),
             reservations: BTreeSet::new(),
+            encodes_video,
         });
         let view = Viewer {
             id: id.clone(),
@@ -1188,6 +1204,7 @@ mod tests {
                 preferred_audio_language: None,
                 preferred_subtitle_language: None,
                 subtitles_off: false,
+                receiver: None,
                 protocol: OutputProtocol::Hls,
                 video_codecs: vec!["h264".into()],
                 audio_codecs: vec!["aac".into()],
@@ -1258,6 +1275,47 @@ mod tests {
             !sessions.reclaim_idle_for_admission(&other, 2),
             "preserve the idle reuse window without pressure"
         );
+    }
+    #[test]
+    fn video_encodes_beyond_the_gateway_budget_are_refused_until_one_stops() {
+        let p = principal("one", "family");
+        let other = principal("other", "family");
+        let mut sessions = Sessions::default();
+        sessions.limit_video_encodes(Some(1));
+        let encode = ExecutionPlan {
+            mode: "transcode".into(),
+            video_mode: "encode".into(),
+            audio_mode: "encode".into(),
+            ..plan()
+        };
+        let first = sessions
+            .reserve(&p, &request("family"), &encode, "first", 0)
+            .unwrap();
+        sessions.ready(&first.viewer.job_id, 0);
+        let joined = sessions
+            .reserve(&other, &request("family"), &encode, "joined", 0)
+            .unwrap();
+        assert_eq!(joined.viewer.job_id, first.viewer.job_id);
+        let mut different = request("family");
+        different.input.url.push_str("/different");
+        assert_eq!(
+            sessions
+                .reserve(&other, &different, &encode, "refused", 0)
+                .err(),
+            Some("encoder_capacity")
+        );
+        sessions
+            .reserve(&other, &different, &plan(), "copy", 0)
+            .unwrap();
+        sessions.release(&p, &first.viewer.id, 1).unwrap();
+        sessions.release(&other, &joined.viewer.id, 1).unwrap();
+        assert!(sessions.reclaim_idle_for_admission(&other, 2));
+        assert!(sessions.finish_stop(&first.viewer.job_id));
+        let mut third = request("family");
+        third.input.url.push_str("/third");
+        sessions
+            .reserve(&other, &third, &encode, "admitted", 2)
+            .unwrap();
     }
     fn progressive_plan() -> ExecutionPlan {
         ExecutionPlan {

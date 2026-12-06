@@ -24,6 +24,8 @@ struct Settings {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     outputs: usize,
+    video_encodes: Option<usize>,
+    media_origins: Vec<String>,
     replay_max_bytes: u64,
     qsv: Option<PathBuf>,
     vaapi: Option<PathBuf>,
@@ -47,6 +49,22 @@ impl Settings {
         Ok(Self {
             key,
             outputs,
+            video_encodes: match std::env::var("MAX_VIDEO_ENCODES") {
+                Ok(value) if value.is_empty() => None,
+                Ok(value) => Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|value| (1..=128).contains(value))
+                        .ok_or("invalid MAX_VIDEO_ENCODES")?,
+                ),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => return Err("invalid MAX_VIDEO_ENCODES"),
+            },
+            media_origins: api::media_origins(
+                std::env::var("MEDIA_ORIGINS").ok().as_deref().unwrap_or(""),
+            )
+            .ok_or("invalid MEDIA_ORIGINS")?,
             torrent_enabled: match std::env::var("TORRENT_ENABLED")
                 .unwrap_or_else(|_| "false".into())
                 .as_str()
@@ -263,6 +281,11 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
         )
         .await?,
     );
+    workers
+        .sessions
+        .lock()
+        .map_err(|_| "session store unavailable")?
+        .limit_video_encodes(settings.video_encodes);
     let ready = Arc::new(AtomicBool::new(true));
     let listener = tokio::net::TcpListener::bind(settings.bind)
         .await
@@ -270,6 +293,7 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     let app = api::router(Api {
         workers: workers.clone(),
         ready: ready.clone(),
+        media_origins: settings.media_origins.into(),
     })
     .layer(axum::middleware::from_fn_with_state(
         telemetry.clone(),

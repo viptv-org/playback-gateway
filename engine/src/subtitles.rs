@@ -119,7 +119,7 @@ impl PlaybackManager {
         })
         .await;
         owned.reap().await;
-        let bytes = result.map_err(|_| "Subtitle extraction timed out")??;
+        let bytes = hls::without_drawing_cues(result.map_err(|_| "Subtitle extraction timed out")??);
         Response::builder()
             .header("Content-Type", "text/vtt")
             .header("Cache-Control", "no-store")

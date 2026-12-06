@@ -147,7 +147,7 @@ pub(super) fn direct_format(
     }
     let format = probe.format.get("format_name")?.as_str()?;
     if format.split(',').any(|f| f == "hls") {
-        caps.direct_hls.unwrap_or(true).then_some("hls")
+        (caps.direct_hls.unwrap_or(true) && (h264 || caps.receiver.is_none())).then_some("hls")
     } else if format.split(',').any(|f| f == "mp4" || f == "mov") {
         caps.direct_mp4.unwrap_or(true).then_some("mp4")
     } else {

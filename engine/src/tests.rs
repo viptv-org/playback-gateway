@@ -6,6 +6,7 @@ mod disguised;
 mod hdr;
 mod lifecycle;
 mod probe;
+mod receiver;
 mod recovery;
 mod remux;
 mod selection;

@@ -620,7 +620,17 @@ impl PlaybackManager {
                             && video.height.zip(e.max_height).is_some_and(|(v, m)| v <= m)
                     })
                 });
-        let compatible_video = probe.compatible_video(width, height, H264_COPY_LEVEL) || hevc_copy;
+        let receiver_fmp4 = caps.receiver.is_some() && !(live && selected_subtitle.is_some());
+        let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
+        let receiver_copy = caps
+            .receiver
+            .as_ref()
+            .filter(|_| receiver_fmp4)
+            .is_some_and(|receiver| probe.receiver_video(receiver, declared_video, width, height));
+        let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
+        let compatible_video = probe.compatible_video(width, height, H264_COPY_LEVEL)
+            || hevc_copy
+            || receiver_copy;
         // A disguised HLS source is read through one loopback sanitizer per
         // output job: the seek probe and the job's FFmpeg input share it, and
         // it closes with the session. A shared replay owns its own instead.
@@ -635,7 +645,7 @@ impl PlaybackManager {
         } else {
             None
         };
-        let seek_origin = if !force_video && continuous && compatible_video {
+        let seek_origin = if !force_video && (continuous || caps.receiver.is_some()) && compatible_video {
             self.copy_seek_position(
                 validated.as_str(),
                 &header_block,
@@ -662,13 +672,19 @@ impl PlaybackManager {
         // decoded audio is required to keep MPEGTS/WebVTT on the same clock.
         let copy_audio = !force_audio
             && (position == 0.0 || seek_origin.is_some())
-            && probe.compatible_audio_stream(selected_input);
+            && (probe.compatible_audio_stream(selected_input)
+                || receiver_fmp4
+                    && probe.receiver_audio(
+                        selected_input,
+                        caps.direct_audio_codecs.as_deref().unwrap_or_default(),
+                    ));
         let remux = copy_video && copy_audio;
         let has_audio = selected_input.is_some();
         let continuous_output = continuous && copy_video;
-        let fmp4_hls = (!copy_video || hevc_copy)
-            && selected_subtitle.is_none()
-            && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
+        let fmp4_hls = receiver_fmp4
+            || (!copy_video || hevc_copy)
+                && selected_subtitle.is_none()
+                && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
         let plan = OutputPlan {
             mode: if remux { "remux" } else { "transcode" }.into(),
             format: if continuous_output { "fmp4" } else { "hls" }.into(),
@@ -867,7 +883,7 @@ impl PlaybackManager {
                     cmd.arg(&network_input);
                 }
                 cmd.args(["-map", "0:v:0"]);
-                if shared_captions {
+                if shared_captions && !fmp4_hls {
                     cmd.args(["-hls_segment_options", "mpegts_copyts=1"]);
                 }
                 if let Some(audio) = &selected_audio {
@@ -1119,7 +1135,10 @@ impl PlaybackManager {
                     let audio_map = if selected_audio.is_some() { "a:0," } else { "" };
                     // Keep AV and WebVTT on the same post-seek timestamp clock. Without
                     // copyts, the nested MPEGTS muxer adds a private offset absent from VTT.
-                    cmd.args(["-hls_segment_options", "mpegts_copyts=1", "-var_stream_map"])
+                    if !fmp4_hls {
+                        cmd.args(["-hls_segment_options", "mpegts_copyts=1"]);
+                    }
+                    cmd.arg("-var_stream_map")
                         .arg(format!(
                             "v:0,{audio_map}s:0,sgroup:subs,language:{language}"
                         ));
@@ -1181,9 +1200,6 @@ impl PlaybackManager {
                 } else {
                     "temp_file"
                 };
-                let fmp4_hls = (!copy_video || hevc_copy)
-                    && selected_subtitle.is_none()
-                    && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
                 if fmp4_hls {
                     cmd.args([
                         "-hls_segment_type",
