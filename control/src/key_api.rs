@@ -107,6 +107,7 @@ impl IntoResponse for ApiError {
             | "encrypted_archive_unsupported"
             | "archive_volume_missing"
             | "archive_metadata_invalid" => StatusCode::UNPROCESSABLE_ENTITY,
+            "compatible_delivery_required" => StatusCode::NOT_ACCEPTABLE,
             "caption_capacity"
             | "media_capacity"
             | "viewer_capacity"
@@ -314,5 +315,11 @@ mod tests {
         assert!(!error.to_string().contains(secret_input));
         let (status, _) = call(app, "POST", "/v1/keys", BOOTSTRAP, "x".repeat(17 * 1024)).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn compatible_delivery_required_maps_to_not_acceptable() {
+        let response = ApiError("compatible_delivery_required").into_response();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
     }
 }

@@ -603,3 +603,57 @@ async fn shutdown_reaps_children_and_cancelled_start_artifacts() {
         .contains("shutting down"));
     manager.shutdown().await; // Idempotent.
 }
+
+#[tokio::test]
+async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: "missing".into(),
+        ffprobe: "missing".into(),
+        root: root.path().into(),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let dir = root.path().join("gop-growth");
+    std::fs::create_dir(&dir).unwrap();
+    let playlist_path = dir.join("index.m3u8");
+    std::fs::write(
+        &playlist_path,
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nsegment-000000000.ts\n",
+    )
+    .unwrap();
+    let session = Session {
+        caption_track: None,
+        ingest: None,
+        stream: None,
+        _source_probe: None,
+        sanitizer: None,
+        direct: None,
+        capability: "capability".into(),
+        dir: dir.clone(),
+        child: None,
+        touched: Instant::now(),
+        stable_target_duration: true,
+        target_duration: None,
+        supervised_live: false,
+        throttle: Throttle::default(),
+        permits: Arc::new(InputPermits {
+            _playback: manager.slots.clone().try_acquire_owned().unwrap().into(),
+            _provider: None,
+        }),
+        cleanup_tasks: manager.cleanup_tasks.clone(),
+    };
+    manager.sessions.lock().await.insert("gop".into(), session);
+    assert!(manager.serve("gop", "capability", "index.m3u8").await.is_ok());
+    std::fs::write(
+        &playlist_path,
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:9\n#EXTINF:4.0,\nsegment-000000000.ts\n#EXTINF:9.0,\nsegment-000000001.ts\n",
+    )
+    .unwrap();
+    let error = manager
+        .serve("gop", "capability", "index.m3u8")
+        .await
+        .unwrap_err();
+    assert_eq!(error, MSG_COPIED_HLS_GOP_INCOMPATIBLE);
+    manager.shutdown().await;
+}

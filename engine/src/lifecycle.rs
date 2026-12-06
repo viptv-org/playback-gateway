@@ -478,7 +478,7 @@ impl PlaybackManager {
                         *session.target_duration.get_or_insert(advertised)
                     };
                     if advertised > target {
-                        return Err("Copied HLS GOP requires compatible delivery".into());
+                        return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
                     }
                     bytes = text
                         .replacen(

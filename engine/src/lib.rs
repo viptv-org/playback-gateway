@@ -129,6 +129,11 @@ use uuid::Uuid;
 /// engine's error type is a plain string.
 #[cfg(feature = "media")]
 pub const MSG_PLAYBACK_CAPACITY: &str = "Playback capacity reached";
+/// Copied-HLS GOP growth message that controls wire behavior: the control plane
+/// maps it to HTTP 406 so clients escalate seamlessly to compatible delivery
+/// at the current playback position instead of failing with 502.
+#[cfg(feature = "media")]
+pub const MSG_COPIED_HLS_GOP_INCOMPATIBLE: &str = "Copied HLS GOP requires compatible delivery";
 /// Upstream egress proxy routing header. The provider layer sets it on
 /// upstream requests; the engine consumes it locally (converting it to a
 /// proxy route) and never forwards it upstream.

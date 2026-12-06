@@ -1093,12 +1093,19 @@ impl Workers {
             .serve_original(id, capability, file, method.clone(), headers)
             .await
         {
-            Some(result) => result.map_err(|_| "media_unavailable")?,
-            None => self
-                .engine
-                .serve(id, capability, file)
-                .await
-                .map_err(|_| "media_unavailable")?,
+            Some(result) => result.map_err(|error| {
+                tracing::warn!(reason = %error, file, "Original media serve failed");
+                "media_unavailable"
+            })?,
+            None => self.engine.serve(id, capability, file).await.map_err(|error| {
+                if error == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE {
+                    tracing::warn!(reason = %error, file, "Copied HLS GOP exceeded initial target duration; requesting compatible delivery");
+                    "compatible_delivery_required"
+                } else {
+                    tracing::warn!(reason = %error, file, "HLS media serve failed");
+                    "media_unavailable"
+                }
+            })?,
         };
         if method == axum::http::Method::HEAD {
             *response.body_mut() = axum::body::Body::empty();
