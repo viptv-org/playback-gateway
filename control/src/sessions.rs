@@ -1437,10 +1437,12 @@ mod tests {
     fn five_viewers_share_one_job_and_single_stop_does_not_interrupt_others() {
         let p = principal("one", "family");
         let mut sessions = Sessions::default();
+        let mut input = request("family");
+        input.input.live = false;
         let viewers: Vec<_> = (0..5)
             .map(|i| {
                 sessions
-                    .reserve(&p, &request("family"), &plan(), &format!("request-{i}"), 0)
+                    .reserve(&p, &input, &plan(), &format!("request-{i}"), 0)
                     .unwrap()
             })
             .collect();
@@ -1462,10 +1464,54 @@ mod tests {
             vec![viewers[0].viewer.job_id.clone()]
         );
         assert!(sessions
-            .reserve(&p, &request("family"), &plan(), "during-cleanup", 36)
+            .reserve(&p, &input, &plan(), "during-cleanup", 36)
             .is_err());
         assert!(sessions.finish_stop(&viewers[0].viewer.job_id));
         assert_eq!(sessions.job_count(), 0);
+    }
+    #[test]
+    fn live_jobs_stop_when_their_last_viewer_leaves_and_stalled_lookups_find_them() {
+        let p = principal("one", "family");
+        let mut sessions = Sessions::default();
+        let first = sessions
+            .reserve(&p, &request("family"), &plan(), "first", 0)
+            .unwrap();
+        assert!(sessions.ready(&first.viewer.job_id, 1));
+        assert_eq!(
+            sessions.joinable_live_job(&request("family"), &plan()),
+            Some((first.viewer.job_id.clone(), false))
+        );
+        sessions.release(&p, &first.viewer.id, 2).unwrap();
+        assert_eq!(
+            sessions.reap(2, &BTreeSet::new()),
+            vec![first.viewer.job_id.clone()]
+        );
+        assert_eq!(
+            sessions.joinable_live_job(&request("family"), &plan()),
+            Some((first.viewer.job_id.clone(), true))
+        );
+        assert!(sessions.finish_stop(&first.viewer.job_id));
+        assert_eq!(sessions.joinable_live_job(&request("family"), &plan()), None);
+    }
+    #[test]
+    fn a_new_live_source_stops_only_idle_live_jobs_of_other_sources() {
+        let p = principal("one", "family");
+        let mut sessions = Sessions::default();
+        let mut other = request("family");
+        other.input.url.push_str("/other");
+        let idle = sessions
+            .reserve(&p, &other, &plan(), "idle", 0)
+            .unwrap();
+        assert!(sessions.ready(&idle.viewer.job_id, 1));
+        sessions.release(&p, &idle.viewer.id, 2).unwrap();
+        let same = sessions
+            .reserve(&p, &request("family"), &plan(), "same", 2)
+            .unwrap();
+        assert!(sessions.ready(&same.viewer.job_id, 3));
+        sessions.release(&p, &same.viewer.id, 3).unwrap();
+        assert!(sessions.stop_idle_live_except(&request("family")));
+        assert_eq!(sessions.stopping_jobs(), vec![idle.viewer.job_id.clone()]);
+        assert!(!sessions.stop_idle_live_except(&request("family")));
     }
     #[test]
     fn namespaces_idempotency_and_revocation_are_independent() {

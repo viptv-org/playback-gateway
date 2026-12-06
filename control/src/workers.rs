@@ -3122,7 +3122,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             r#"#!/bin/sh
 printf x >> "$0.count"
 printf '%s\n' "$$" >> "$0.pids"
-for arg do case "$arg" in *independent_segments*) printf '%s' "$$" > "$0.ingest-pid" ;; esac; done
+for arg do case "$arg" in *independent_segments*) printf '%s' "$$" > "$0.ingest-pid"; printf '%s\n' "$*" >> "$0.ingest-args" ;; esac; done
 for last do :; done
 dir=${last%/*}
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
@@ -3316,7 +3316,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     }
 
     #[tokio::test]
-    async fn shared_ingest_crash_fails_each_output_and_settles_its_reservations() {
+    async fn a_crashed_shared_ingest_reconnects_in_place_without_failing_its_outputs() {
         let (root, workers, principal) = fixture_with_outputs(false, 2).await;
         let first = workers
             .create(&principal, &request(1920), "first", 0)
@@ -3327,10 +3327,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             .await
             .unwrap();
         assert_ne!(first.job_id, second.job_id);
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("encoder.count")).unwrap(),
-            "xxx"
-        );
+        assert_eq!(workers.engine.upstream_connections(), 1);
         let pid = std::fs::read_to_string(root.path().join("encoder.ingest-pid")).unwrap();
         assert!(pid.bytes().all(|byte| byte.is_ascii_digit()));
         assert!(tokio::process::Command::new("/bin/kill")
@@ -3339,18 +3336,19 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             .await
             .unwrap()
             .success());
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                workers.reap(1).await.unwrap();
-                if workers.sessions.lock().unwrap().job_count() == 0 {
-                    break;
-                }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::read_to_string(root.path().join("encoder.ingest-pid")).unwrap() == pid {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
-        for viewer in [first, second] {
+        let args = std::fs::read_to_string(root.path().join("encoder.ingest-args")).unwrap();
+        let resumed = args.lines().last().unwrap();
+        assert!(resumed.contains("+append_list") && resumed.contains("-output_ts_offset 6.100000"));
+        assert_eq!(workers.engine.upstream_connections(), 1);
+        workers.reap(1).await.unwrap();
+        for viewer in [&first, &second] {
             assert_eq!(
                 workers
                     .sessions
@@ -3359,17 +3357,46 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
                     .get(&principal, &viewer.id, 1)
                     .unwrap()
                     .status,
-                Status::Failed
+                Status::Ready
             );
         }
-        assert_eq!(workers.engine.active_count().await, 0);
-        assert_eq!(workers.available(&principal, 1).unwrap().inputs, 1);
-        assert_eq!(workers.available(&principal, 1).unwrap().outputs, 2);
+        workers.shutdown().await;
+        assert_eq!(workers.engine.upstream_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_live_viewer_replaces_a_stalled_job_instead_of_joining_it() {
+        let (root, workers, principal) = fixture(false).await;
+        let first = workers
+            .create(&principal, &request(1920), "first", 0)
+            .await
+            .unwrap();
+        let rejoined = workers
+            .create(&principal, &request(1920), "rejoined", 0)
+            .await
+            .unwrap();
+        assert_eq!(rejoined.job_id, first.job_id);
+        tokio::time::sleep(Duration::from_millis(6500)).await;
+        let fresh = workers
+            .create(&principal, &request(1920), "fresh", 7)
+            .await
+            .unwrap();
+        assert_ne!(fresh.job_id, first.job_id);
+        assert_eq!(fresh.status, Status::Ready);
+        let failed = workers
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&principal, &first.id, 7)
+            .unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(workers.engine.upstream_connections(), 1);
         assert_eq!(
-            std::fs::read_dir(root.path().join("media"))
+            std::fs::read_to_string(root.path().join("encoder.ingest-args"))
                 .unwrap()
+                .lines()
                 .count(),
-            0
+            2
         );
         workers.shutdown().await;
     }

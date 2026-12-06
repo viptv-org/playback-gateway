@@ -158,7 +158,7 @@ pub(super) fn matroska_replay_args(cmd: &mut Command, dir: &std::path::Path) {
 #[cfg(not(test))]
 const INGEST_STALL: Duration = Duration::from_secs(10);
 #[cfg(test)]
-const INGEST_STALL: Duration = Duration::from_millis(1500);
+const INGEST_STALL: Duration = Duration::from_secs(3);
 #[cfg(not(test))]
 const ADOPT_STALL: Duration = Duration::from_secs(6);
 #[cfg(test)]
@@ -1009,6 +1009,156 @@ mod tests {
             facts.streams.push(stream);
         }
         assert!(replay_indices(&facts).is_none());
+    }
+
+    #[test]
+    fn replay_progress_counts_each_generated_segment_once_across_window_slides() {
+        let mut progress = ReplayProgress::default();
+        assert!(progress.apply("#EXTM3U\n#EXTINF:2.000000,\nsegment-000000000.ts\n#EXTINF:4.5,\nsegment-000000001.ts\n"));
+        assert!(!progress.apply("#EXTM3U\n#EXTINF:2.000000,\nsegment-000000000.ts\n#EXTINF:4.5,\nsegment-000000001.ts\n"));
+        assert!(progress.apply("#EXTM3U\n#EXTINF:4.5,\nsegment-000000001.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nsegment-000000002.mkv\n"));
+        assert!(!progress.apply("#EXTM3U\n#EXTINF:2,\n../segment-000000009.ts\n"));
+        assert_eq!(progress.segments, 3);
+        assert_eq!(progress.produced_seconds, 8.5);
+        assert_eq!(progress.cadence(), Duration::from_millis(4500));
+    }
+
+    #[test]
+    fn a_resumed_ingest_appends_with_a_continued_clock_and_never_ends_the_replay() {
+        let command = IngestCommand {
+            ffmpeg: "ffmpeg".into(),
+            source: "https://fixture.invalid/live.ts".into(),
+            headers: String::new(),
+            maps: vec![5, 3],
+            kind: ReplayKind::Ts,
+            dir: "/replay".into(),
+            playlist: "/replay/index.m3u8".into(),
+            copyts: false,
+        };
+        let args = |resume| {
+            let cmd = command.build(None, resume);
+            cmd.as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let first = args(None);
+        let flags = |args: &[String]| args[args.iter().position(|a| a == "-hls_flags").unwrap() + 1].clone();
+        assert_eq!(flags(&first), "delete_segments+temp_file+independent_segments+omit_endlist");
+        assert!(!first.iter().any(|arg| arg == "-output_ts_offset"));
+        let resumed = args(Some(12.0));
+        assert!(flags(&resumed).ends_with("+omit_endlist+append_list"));
+        let offset = resumed.iter().position(|a| a == "-output_ts_offset").unwrap();
+        assert_eq!(resumed[offset + 1], "12.100000");
+        assert!(offset < resumed.iter().position(|a| a == "-f").unwrap());
+        assert!(resumed.windows(2).any(|pair| pair == ["-map", "0:5"]));
+    }
+
+    #[cfg(unix)]
+    fn scripted_ingest(root: &std::path::Path, encoder: &str) -> Arc<PlaybackManager> {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = root.join("probe");
+        std::fs::write(&probe, format!("#!/bin/sh\nprintf '%s' '{}'\n", serde_json::to_string(&live_facts()).unwrap())).unwrap();
+        let ffmpeg = root.join("encoder");
+        std::fs::write(&ffmpeg, encoder).unwrap();
+        for file in [&probe, &ffmpeg] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::create_dir(root.join("media")).unwrap();
+        PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe: probe,
+            root: root.join("media"),
+            max_sessions: 2,
+            ttl: Duration::from_secs(60),
+        })
+    }
+
+    fn live_facts() -> serde_json::Value {
+        serde_json::json!({"streams": [
+            {"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360},
+            {"index":1,"codec_type":"audio","codec_name":"aac","channels":2}
+        ]})
+    }
+
+    const SEGMENT_WRITER: &str = r#"#!/bin/sh
+printf x >> "$0.count"
+printf '%s\n' "$*" >> "$0.args"
+for last do :; done
+dir=${last%/*}
+n=$(cat "$0.next" 2>/dev/null || echo 0)
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:%s\n' "$n" > "$last.tmp"
+for i in 1 2 3; do
+    name=$(printf 'segment-%09d.ts' "$n")
+    printf 'fixture' > "$dir/$name"
+    printf '#EXTINF:0.2,\n%s\n' "$name" >> "$last.tmp"
+    n=$((n+1))
+done
+printf '%s' "$n" > "$0.next"
+mv "$last.tmp" "$last"
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_ingest_reconnects_after_a_clean_upstream_eof_with_one_connection_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = scripted_ingest(root.path(), &format!("{SEGMENT_WRITER}sleep 1\nexit 0\n"));
+        let probe: Arc<Probe> = Arc::new(serde_json::from_value(live_facts()).unwrap());
+        let ingest = manager
+            .shared_ingest("scope", "https://fixture.invalid/live.ts", "", probe)
+            .await
+            .unwrap();
+        let mut peak = 0;
+        timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(root.path().join("encoder.count")).unwrap_or_default().len() < 3 {
+                peak = peak.max(manager.upstream_connections());
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ingest.running());
+        assert_eq!(peak, 1);
+        let args = std::fs::read_to_string(root.path().join("encoder.args")).unwrap();
+        let runs: Vec<_> = args.lines().collect();
+        assert!(!runs[0].contains("append_list"));
+        assert!(runs[1].contains("+append_list") && runs[1].contains("-output_ts_offset 0.700000"));
+        assert!(runs[2].contains("+append_list") && runs[2].contains("-output_ts_offset 1.300000"));
+        drop(ingest);
+        manager.shutdown().await;
+        assert_eq!(manager.upstream_connections(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_shared_ingest_is_retired_and_the_next_viewer_gets_a_fresh_one() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = scripted_ingest(root.path(), &format!("{SEGMENT_WRITER}exec sleep 30\n"));
+        let probe: Arc<Probe> = Arc::new(serde_json::from_value(live_facts()).unwrap());
+        let source = "https://fixture.invalid/live.ts";
+        let first = manager
+            .shared_ingest("scope", source, "", probe.clone())
+            .await
+            .unwrap();
+        let joined = manager
+            .shared_ingest("scope", source, "", probe.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &joined));
+        drop(joined);
+        sleep(ADOPT_STALL + Duration::from_millis(300)).await;
+        assert!(first.stalled() && first.running());
+        let fresh = manager
+            .shared_ingest("scope", source, "", probe)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert!(!first.running());
+        assert!(fresh.running() && !fresh.stalled());
+        assert_eq!(manager.upstream_connections(), 1);
+        assert_eq!(std::fs::read_to_string(root.path().join("encoder.count")).unwrap(), "xx");
+        drop((first, fresh));
+        manager.shutdown().await;
     }
 
     #[tokio::test]
