@@ -1941,6 +1941,175 @@ pub(crate) mod tests {
     }
 
     /// Read at least `limit` more bytes of a live progressive body.
+    #[tokio::test]
+    #[ignore = "requires real FFmpeg/ffprobe; plain-HTTP live fixture that ends each response cleanly"]
+    async fn real_live_source_ending_each_response_cleanly_keeps_one_monotonic_output() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
+        let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.ts");
+        let generated = tokio::process::Command::new(&ffmpeg)
+            .kill_on_drop(true)
+            .args([
+                "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                "-f", "lavfi", "-i", "sine=f=440:r=48000", "-t", "6", "-c:v", "libx264",
+                "-threads", "2", "-preset", "ultrafast", "-g", "25", "-c:a", "aac", "-f", "mpegts",
+            ])
+            .arg(&input)
+            .output()
+            .await
+            .unwrap();
+        assert!(generated.status.success());
+        let bytes = Arc::new(std::fs::read(&input).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (active, peak, requests) = (active.clone(), peak.clone(), requests.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let (active, peak, requests, bytes) =
+                        (active.clone(), peak.clone(), requests.clone(), bytes.clone());
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
+                            match socket.read_u8().await {
+                                Ok(byte) => request.push(byte),
+                                Err(_) => return,
+                            }
+                        }
+                        // Only media reads count; local port scanners send HEAD.
+                        if !request.starts_with(b"GET ") {
+                            return;
+                        }
+                        let probe = requests.fetch_add(1, Ordering::SeqCst) == 0;
+                        let _count = (!probe).then(|| {
+                            peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                            ConnectionCount(active)
+                        });
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                        if socket.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let chunks: Vec<_> = bytes.chunks(188 * 50).collect();
+                        let pace = Duration::from_secs(6) / chunks.len() as u32;
+                        for chunk in chunks {
+                            if socket.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(pace).await;
+                        }
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            })
+        };
+        let engine = PlaybackManager::new(playback_engine::Config {
+            ffmpeg: ffmpeg.clone().into(),
+            ffprobe: ffprobe.clone().into(),
+            root: root.path().join("media"),
+            max_sessions: 2,
+            ttl: Duration::from_secs(120),
+        });
+        let credentials = Arc::new(
+            Credentials::from_connection(rusqlite::Connection::open_in_memory().unwrap(), BOOTSTRAP)
+                .unwrap(),
+        );
+        let key = credentials
+            .issue(
+                BOOTSTRAP,
+                KeySpec {
+                    label: "clean EOF fixture".into(),
+                    namespaces: vec!["fixture".into()],
+                    scopes: vec![Scope::Create, Scope::Read, Scope::Renew, Scope::Release],
+                    quotas: Quotas { inputs: 1, outputs: 1, viewers: 2 },
+                    expires_at: None,
+                },
+                0,
+            )
+            .unwrap();
+        let principal = credentials.authenticate(&key.secret, 0).unwrap();
+        let workers = Workers::new(engine, credentials, NetworkPolicy::loopback_fixture())
+            .await
+            .unwrap();
+        let mut request = request(1920);
+        request.input.url = url;
+        let viewer = workers.create(&principal, &request, "viewer", 0).await.unwrap();
+        let token = workers
+            .delivery(&principal, &viewer, 1)
+            .unwrap()
+            .unwrap()
+            .url
+            .split('/')
+            .nth(3)
+            .unwrap()
+            .to_owned();
+        let fetch = |file: String| {
+            let workers = &workers;
+            let viewer = viewer.id.clone();
+            let token = token.clone();
+            async move {
+                let response = workers
+                    .media(&viewer, &token, &file, 1, axum::http::Method::GET, axum::http::HeaderMap::new())
+                    .await
+                    .ok()?;
+                axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024).await.ok()
+            }
+        };
+        let mut starts: Vec<(String, f64)> = Vec::new();
+        let mut gateway_peak = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            gateway_peak = gateway_peak.max(workers.engine.upstream_connections());
+            workers.reap(1).await.unwrap();
+            if let Some(playlist) = fetch("index.m3u8".into()).await {
+                for name in String::from_utf8_lossy(&playlist)
+                    .lines()
+                    .filter(|line| line.ends_with(".ts"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                {
+                    if starts.iter().any(|(seen, _)| *seen == name) {
+                        continue;
+                    }
+                    let Some(segment) = fetch(name.clone()).await else { continue };
+                    let path = root.path().join("probe-segment.ts");
+                    std::fs::write(&path, &segment).unwrap();
+                    let probed = tokio::process::Command::new(&ffprobe)
+                        .args(["-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0"])
+                        .arg(&path)
+                        .output()
+                        .await
+                        .unwrap();
+                    if let Ok(start) = String::from_utf8_lossy(&probed.stdout).trim().parse::<f64>() {
+                        starts.push((name, start));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(requests.load(Ordering::SeqCst) >= 3, "the ingest must reconnect after each clean EOF");
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "ingest reconnects never overlap upstream");
+        assert_eq!(gateway_peak, 1, "the gateway holds one upstream connection per live channel");
+        assert_eq!(
+            workers.sessions.lock().unwrap().get(&principal, &viewer.id, 1).unwrap().status,
+            Status::Ready
+        );
+        let media_seconds = starts.last().unwrap().1 - starts[0].1;
+        assert!(media_seconds > 8.0, "output kept advancing past one response: {starts:?}");
+        assert!(
+            starts.windows(2).all(|pair| pair[1].1 > pair[0].1),
+            "output timestamps stay monotonic across reconnects: {starts:?}"
+        );
+        workers.shutdown().await;
+        server.abort();
+    }
+
     async fn read_live(body: &mut axum::body::Body, limit: usize) -> Vec<u8> {
         use axum::body::HttpBody;
         let mut bytes = Vec::new();
