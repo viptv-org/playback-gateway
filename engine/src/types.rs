@@ -31,6 +31,13 @@ pub struct Capabilities {
     pub direct_video_codecs: Option<Vec<String>>,
     pub direct_audio_codecs: Option<Vec<String>>,
     pub hevc_sdr: bool,
+    pub receiver: Option<Receiver>,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Receiver {
+    pub ten_bit: bool,
+    pub hdr: bool,
 }
 impl Default for Capabilities {
     fn default() -> Self {
@@ -48,6 +55,7 @@ impl Default for Capabilities {
             direct_video_codecs: None,
             direct_audio_codecs: None,
             hevc_sdr: false,
+            receiver: None,
         }
     }
 }

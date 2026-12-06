@@ -149,6 +149,8 @@ second instance from cleaning or changing another instance's media.
 For a native development run, use `cargo run --locked -p playback-gateway` with
 `API_KEY` set. Defaults: `DATA_DIR=data`, `BIND_ADDRESS=127.0.0.1:8090`,
 `MAX_OUTPUTS=8`, `FFMPEG_PATH=/usr/bin/ffmpeg`, `FFPROBE_PATH=/usr/bin/ffprobe`.
+Optional `MAX_VIDEO_ENCODES` (1–128, unset is unlimited) caps concurrent video
+encodes across all keys; `MEDIA_ORIGINS` limits media CORS to the listed origins.
 An existing data directory must be private to its owner. Optional `QSV_DEVICE`
 and `VAAPI_DEVICE` select render nodes; a container operator must also map the
 specific device and grant the container user the appropriate device-group access.

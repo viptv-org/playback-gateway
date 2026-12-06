@@ -439,6 +439,38 @@ mod startup_hint_tests {
     }
 }
 
+pub(super) fn without_drawing_cues(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return bytes;
+    };
+    let drawing = |line: &str| {
+        let mut tokens = line.split_whitespace();
+        tokens.next() == Some("m")
+            && line.split_whitespace().count() >= 3
+            && tokens.all(|token| {
+                matches!(token, "m" | "n" | "l" | "b" | "s" | "p" | "c")
+                    || token.parse::<f64>().is_ok()
+            })
+    };
+    let blocks: Vec<&str> = text.split("\n\n").collect();
+    let kept: Vec<&str> = blocks
+        .iter()
+        .copied()
+        .filter(|block| {
+            let mut lines = block.lines().skip_while(|line| !line.contains("-->"));
+            if lines.next().is_none() {
+                return true;
+            }
+            let payload: Vec<&str> = lines.filter(|line| !line.trim().is_empty()).collect();
+            payload.is_empty() || !payload.iter().all(|line| drawing(line))
+        })
+        .collect();
+    if kept.len() == blocks.len() {
+        return bytes;
+    }
+    kept.join("\n\n").into_bytes()
+}
+
 pub(super) fn media_type(file: &str) -> Option<&'static str> {
     if file == "init.mp4" {
         return Some("video/mp4");
@@ -717,7 +749,7 @@ async fn subtitle_master(dir: &std::path::Path, subtitle: &SelectedSubtitle) -> 
     };
     let Some(segment) = av
         .lines()
-        .find(|line| media_type(line) == Some("video/mp2t"))
+        .find(|line| matches!(media_type(line), Some("video/mp2t" | "video/iso.segment")))
     else {
         return false;
     };

@@ -113,6 +113,7 @@ impl IntoResponse for ApiError {
             | "viewer_capacity"
             | "input_capacity"
             | "output_capacity"
+            | "encoder_capacity"
             | "torrent_cache_capacity" => StatusCode::TOO_MANY_REQUESTS,
             "startup_timeout"
             | "torrent_no_peers"

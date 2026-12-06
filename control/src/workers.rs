@@ -446,6 +446,10 @@ impl Workers {
             direct_hls: Some(!progressive && !native_mp4),
             direct_video_codecs: Some(request.output.video_codecs.clone()),
             direct_audio_codecs: Some(request.output.audio_codecs.clone()),
+            receiver: request.output.receiver.map(|receiver| playback_engine::Receiver {
+                ten_bit: receiver.ten_bit,
+                hdr: receiver.hdr,
+            }),
             ..Capabilities::default()
         };
         let mut headers: HashMap<_, _> = request
@@ -3142,6 +3146,7 @@ exec sleep 30
                 preferred_audio_language: None,
                 preferred_subtitle_language: None,
                 subtitles_off: false,
+                receiver: None,
                 protocol: OutputProtocol::Hls,
                 video_codecs: vec!["h264".into()],
                 audio_codecs: vec!["aac".into()],

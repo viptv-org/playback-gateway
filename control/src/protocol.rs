@@ -184,6 +184,17 @@ pub struct Output {
     pub preferred_subtitle_language: Option<String>,
     #[serde(default)]
     pub subtitles_off: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver: Option<Receiver>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Receiver {
+    #[serde(default)]
+    pub ten_bit: bool,
+    #[serde(default)]
+    pub hdr: bool,
 }
 impl Output {
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -208,6 +219,8 @@ impl Output {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
             || !(2..=16384).contains(&self.max_height)
+            || (self.receiver.is_some() && self.protocol == OutputProtocol::Progressive)
+            || self.receiver.is_some_and(|receiver| receiver.hdr && !receiver.ten_bit)
             || self.video_codecs.is_empty()
             || self.audio_codecs.is_empty()
             || self.video_codecs.len() > 16
@@ -398,6 +411,26 @@ mod tests {
                 .validate()
                 .is_err());
         }
+        let mut receiver = base.clone();
+        receiver["receiver"] = serde_json::json!({"ten_bit": true, "hdr": true});
+        assert!(serde_json::from_value::<Output>(receiver.clone())
+            .unwrap()
+            .validate()
+            .is_ok());
+        for (field, bad) in [
+            ("receiver", serde_json::json!({"ten_bit": false, "hdr": true})),
+            ("protocol", serde_json::json!("progressive")),
+        ] {
+            let mut value = receiver.clone();
+            value[field] = bad;
+            assert!(serde_json::from_value::<Output>(value)
+                .unwrap()
+                .validate()
+                .is_err());
+        }
+        receiver["receiver"] = serde_json::json!({"airplay": true});
+        assert!(serde_json::from_value::<Output>(receiver).is_err());
+        assert!(!serde_json::to_string(&automatic).unwrap().contains("receiver"));
         let mut value = base;
         value["subtitles_off"] = serde_json::json!(true);
         value["subtitle_track"] = serde_json::json!(2);
