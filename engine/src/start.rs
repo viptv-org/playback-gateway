@@ -535,6 +535,21 @@ impl PlaybackManager {
         // computing transforms so equivalent output requests share one plan.
         let width = width.min(probe.video()?.width.unwrap_or(width)) / 2 * 2;
         let height = height.min(probe.video()?.height.unwrap_or(height)) / 2 * 2;
+        let receiver_fmp4 = caps.receiver.is_some() && !(live && selected_subtitle.is_some());
+        let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
+        let receiver_copy = caps
+            .receiver
+            .as_ref()
+            .filter(|_| receiver_fmp4)
+            .is_some_and(|receiver| probe.receiver_video(receiver, declared_video, width, height));
+        let (width, height) = if caps.receiver.is_some()
+            && !receiver_copy
+            && !probe.compatible_video(width, height, H264_COPY_LEVEL)
+        {
+            (width.min(1920), height.min(1080))
+        } else {
+            (width, height)
+        };
         let hdr_transfer = probe.hdr_transfer()?;
         let hdr = hdr_transfer.is_some();
         let interlaced = probe.interlaced();
@@ -543,7 +558,7 @@ impl PlaybackManager {
         let mut transforms = Vec::new();
         // A GPU tone mapper replaces only the HDR step; deinterlacing stays on the CPU.
         let mut deinterlace = None;
-        if deinterlace_needed || hdr {
+        if !receiver_copy && (deinterlace_needed || hdr) {
             let filters = self.available_filters().await?;
             if deinterlace_needed {
                 let filter = if filters.contains("bwdif") {
@@ -620,13 +635,6 @@ impl PlaybackManager {
                             && video.height.zip(e.max_height).is_some_and(|(v, m)| v <= m)
                     })
                 });
-        let receiver_fmp4 = caps.receiver.is_some() && !(live && selected_subtitle.is_some());
-        let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
-        let receiver_copy = caps
-            .receiver
-            .as_ref()
-            .filter(|_| receiver_fmp4)
-            .is_some_and(|receiver| probe.receiver_video(receiver, declared_video, width, height));
         let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
         let compatible_video = probe.compatible_video(width, height, H264_COPY_LEVEL)
             || hevc_copy

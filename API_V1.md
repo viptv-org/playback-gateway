@@ -94,7 +94,26 @@ arguments. Track indices are absolute input indices bounded to 65535. Optional
 language tags are at most 35 ASCII alphanumeric/hyphen characters. Explicit track
 selection and language preferences are passed to the inspected engine planner.
 `subtitles_off` cannot be combined with a subtitle index or preferred subtitle
-language. Normalized output plans, including chosen tracks and conversion modes,
+language.
+
+`receiver` (optional, `{"ten_bit": bool, "hdr": bool}`) marks a cast receiver
+(Google Cast, AirPlay). Its `video_codecs`/`audio_codecs` are the receiver's
+decoders (`h264`, `hevc`, `vp9`, `av1`; `aac`, `ac3`, `eac3`), `max_width`/
+`max_height` its largest picture, and `protocol` is `hls` or `native_mp4`.
+Managed output is HLS fMP4, and every subtitle stays a WebVTT rendition:
+
+| Source | Plan |
+|---|---|
+| H.264, or HEVC/VP9/AV1 the receiver declares within its size, bit depth (`ten_bit`) and HDR (`hdr`) | Video copied (remux) |
+| Anything else (MPEG-2, HEVC 10-bit without `ten_bit`, HDR without `hdr`, over size) | Video encoded to H.264 at the receiver's largest size |
+| AAC LC stereo; AC-3 (≤ 6 ch) or E-AC-3 (≤ 8 ch) the receiver declares | Audio copied |
+| DTS, TrueHD, multichannel AAC, undeclared AC-3/E-AC-3, MP2 | Audio encoded to AAC stereo |
+| Original MP4/HLS with H.264 and AAC | Original delivery, as for browsers; original HEVC HLS is never handed to a receiver |
+
+A resumed on-demand copy starts at the preceding keyframe and reports it as
+`position`. Live receivers read the shared ingest; a live receiver with a
+selected subtitle uses MPEG-TS, so its video is copied only when it is H.264.
+`hdr` requires `ten_bit`, and `progressive` is refused for receivers. Normalized output plans, including chosen tracks and conversion modes,
 still determine worker sharing; request preferences cannot merge incompatible
 outputs. Use matching control clients/gateway builds for these new fields.
 
@@ -275,7 +294,10 @@ Returned `/media/<viewer>/<capability>/<file>` URLs authorize `GET`/`HEAD` for
 playlists, dependent segments, initialization data and other engine resources.
 Child references remain under that viewer URL. Release, expiry and integration
 key revocation deny subsequent requests. Media CORS permits GET/HEAD and Range
-without cookies, allowing browsers to consume their private capability URL.
+without cookies, allowing browsers to consume their private capability URL. With
+`MEDIA_ORIGINS` set (comma-separated exact origins such as the cast receiver's
+`https://viptv.example`), only those origins are answered, including the
+`OPTIONS` preflight; unset, any origin is.
 All API/media responses use `Cache-Control: no-store` and `Referrer-Policy:
 no-referrer`; do not place capability URLs in logs or analytics.
 
@@ -284,7 +306,9 @@ Invalid requests are `400`, invalid credentials `401`, missing operation scope
 `403`, unknown/foreign session IDs `404`, expired renewal `410`, incompatible
 output `422`, and key quota exhaustion `429`. A viewer holding too many
 unread in-flight media responses is refused `429 media_capacity` until its
-responses complete or drop. Startup timeout is `504`; worker
+responses complete or drop. A new output that needs a video encode while
+`MAX_VIDEO_ENCODES` encodes already run is refused `429 encoder_capacity`;
+joining an existing output and copy plans are unaffected. Startup timeout is `504`; worker
 and source preparation failures currently use safe generic `502` codes. More
 specific upstream failure classification remains an acceptance item.
 

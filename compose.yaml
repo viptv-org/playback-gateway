@@ -4,6 +4,8 @@ services:
     environment:
       API_KEY: ${API_KEY:?Set a unique bootstrap key of at least 32 characters}
       MAX_OUTPUTS: ${MAX_OUTPUTS:-8}
+      MAX_VIDEO_ENCODES: ${MAX_VIDEO_ENCODES:-}
+      MEDIA_ORIGINS: ${MEDIA_ORIGINS:-}
       LIVE_REPLAY_MAX_BYTES: ${LIVE_REPLAY_MAX_BYTES:-268435456}
       TORRENT_ENABLED: ${TORRENT_ENABLED:-false}
       TORRENT_PIECE_CACHE_BYTES: ${TORRENT_PIECE_CACHE_BYTES:-268435456}
