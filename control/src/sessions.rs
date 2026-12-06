@@ -950,8 +950,6 @@ impl Sessions {
         });
         stopping
     }
-    /// The live job a new viewer of this plan would join, and whether it is
-    /// still tearing down.
     pub fn joinable_live_job(
         &self,
         request: &CreateSession,
@@ -966,8 +964,6 @@ impl Sessions {
             .find(|job| job.fingerprint == fingerprint)
             .map(|job| (job.id.clone(), job.state == JobState::Stopping))
     }
-    /// Live upstreams are never kept for reuse: an idle live job of another
-    /// source stops before a new source opens its own provider connection.
     pub fn stop_idle_live_except(&mut self, request: &CreateSession) -> bool {
         let source = source_identity(request);
         let mut stopped = false;

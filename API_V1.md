@@ -166,9 +166,16 @@ changing the body under that key returns `409`.
   a new input/output.
 
 Leases last 60 seconds; renew every 20. Media reads do not renew leases. Shared
-workers have 15 seconds of zero-viewer grace. Startup and cleanup retain quota
-until workers stop. Expired/released sessions cannot be revived by renewal.
+on-demand workers have 15 seconds of zero-viewer grace; a live worker stops as
+soon as its last viewer leaves, and an idle live worker of another source stops
+before a new live source is opened. Startup and cleanup retain quota until
+workers stop. Expired/released sessions cannot be revived by renewal.
 Eligible live replay outputs share one input across differing normalized plans.
+A live ingest that loses its upstream (clean end of response, error or no new
+segment for 10 seconds, longer for long-GOP sources) reconnects in place up to
+five times with backoff; its replay continues the previous sequence and
+timestamps, so outputs see no jump backwards. A new viewer never joins a live
+ingest or output that stopped advancing: it is replaced by a fresh one.
 Independent fallback or VOD output pipelines each consume an input reservation;
 viewers joining an identical existing job do not reserve another input. This
 accounting does not promise universal single-ingest for every source/transport.
@@ -253,7 +260,7 @@ delivery is a same-container lossless remux, not byte-identical forwarding.
   a new viewer session to continue.
 - **Lifecycle.** Each viewer has its own media token, lease, expiry and release.
   A closed client connection ends that viewer's reader. Releasing or expiring a
-  viewer stops only its reader after the normal idle grace. When the last reader
+  viewer stops only its reader. When the last reader
   of an input is torn down, the ingest is cancelled, its process reaped and its
   storage removed; reservations are released only after that teardown.
 - **Quotas.** Every progressive viewer uses one output reservation. All outputs

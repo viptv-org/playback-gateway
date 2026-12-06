@@ -183,8 +183,6 @@ struct IngestCommand {
     copyts: bool,
 }
 impl IngestCommand {
-    /// A resumed run appends to the existing playlist and continues the
-    /// replay clock where the previous run's segments ended.
     fn build(&self, sanitizer: Option<&sanitize::HlsSanitizer>, resume_at: Option<f64>) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.kill_on_drop(true)
@@ -244,7 +242,6 @@ impl IngestCommand {
     }
 }
 
-/// Every replay segment seen so far, by its generated sequence number.
 #[derive(Default)]
 struct ReplayProgress {
     newest: Option<u64>,
@@ -281,8 +278,7 @@ impl ReplayProgress {
         }
         advanced
     }
-    /// Copied segments end at keyframes, so a long-GOP channel legitimately
-    /// publishes less often than the nominal segment length.
+    // Copied segments end at keyframes: long-GOP channels publish less often.
     fn cadence(&self) -> Duration {
         Duration::from_secs_f64(self.longest_seconds.clamp(0.0, 30.0))
     }

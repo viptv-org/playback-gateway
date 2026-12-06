@@ -689,8 +689,6 @@ impl Workers {
             .get(principal, &reservation.viewer.id, timestamp)
     }
 
-    /// A new live viewer never joins a job that is tearing down or whose shared
-    /// ingest stalled; the job is stopped first so the viewer starts fresh.
     async fn retire_unjoinable_live_job(
         &self,
         request: &CreateSession,

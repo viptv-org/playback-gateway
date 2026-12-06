@@ -13,7 +13,10 @@ pub(super) struct Upstream {
 
 pub(super) fn source_tag(source: &str) -> String {
     let digest = Sha256::digest(source.as_bytes());
-    digest[..6].iter().map(|byte| format!("{byte:02x}")).collect()
+    digest[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Upstreams {

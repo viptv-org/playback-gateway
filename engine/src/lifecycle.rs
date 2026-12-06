@@ -61,8 +61,6 @@ impl PlaybackManager {
         }
         false
     }
-    /// A shared live output whose ingest stopped, stopped advancing, or whose
-    /// own producer exited must not take another viewer.
     pub async fn live_output_stalled(&self, id: &str) -> bool {
         let mut sessions = self.sessions.lock().await;
         let Some(session) = sessions.get_mut(id) else {
