@@ -64,6 +64,7 @@ struct Job {
     viewers: BTreeSet<String>,
     reservations: BTreeSet<String>,
     encodes_video: bool,
+    live: bool,
 }
 struct OwnedViewer {
     view: Viewer,
@@ -517,45 +518,13 @@ impl Sessions {
                 format!("viewer_{}", random_hex(16))
             }
         };
-        // Headers are case-insensitive. Structural validation rejects duplicate
-        // spellings so identity cannot depend on an ambiguous wire representation.
-        let headers: BTreeMap<_, _> = request
-            .input
-            .headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v))
-            .collect();
-        if headers.len() != request.input.headers.len() {
-            return Err("invalid_headers");
-        }
-        let identity = serde_json::json!([
-            request.namespace,
-            request.input.url,
-            headers,
-            request.input.live,
-            request.input.file_index,
-            request.client_frame_ack,
-            // A seek starts another provider pipeline. Only live outputs have
-            // a common realtime origin independent of the output plan.
-            if request.input.live {
-                0
-            } else {
-                plan.position_micros
-            }
-        ]);
-        // Without a physical shared ingest, each distinct normalized output
-        // starts another upstream pipeline. Identical plans still join a job.
-        let input = if request.input.live && plan.shared_ingest {
-            hex(&hash(&identity.to_string()))
-        } else {
-            hex(&hash(&serde_json::json!([identity, plan]).to_string()))
-        };
+        let (input, shared_fingerprint) = job_identity(request, plan)?;
         // A single-consumer output is a distinct job for each viewer; only its
         // input identity (and so the input quota) is shared.
         let fingerprint = if single {
             format!("single_{}", random_hex(16))
         } else {
-            hex(&hash(&serde_json::json!([input, plan]).to_string()))
+            shared_fingerprint
         };
         let existing = self.jobs.values().find(|j| j.fingerprint == fingerprint);
         if existing.is_some_and(|job| job.state == JobState::Stopping) {
@@ -609,6 +578,7 @@ impl Sessions {
             viewers: BTreeSet::new(),
             reservations: BTreeSet::new(),
             encodes_video,
+            live: request.input.live,
         });
         let view = Viewer {
             id: id.clone(),
@@ -956,10 +926,11 @@ impl Sessions {
             let timed_out = job.state == JobState::Starting
                 && !in_flight.contains(&job.id)
                 && now.saturating_sub(job.created) >= job.startup_seconds;
+            let grace = if job.live { 0 } else { self.idle_grace };
             if (timed_out
                 || job
                     .idle_since
-                    .is_some_and(|at| now.saturating_sub(at) >= self.idle_grace))
+                    .is_some_and(|at| now.saturating_sub(at) >= grace))
                 && job.state != JobState::Stopping
             {
                 job.state = JobState::Stopping;
@@ -978,6 +949,36 @@ impl Sessions {
                 || now.saturating_sub(v.view.expires_at) < 300
         });
         stopping
+    }
+    pub fn joinable_live_job(
+        &self,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+    ) -> Option<(String, bool)> {
+        if !request.input.live || single_consumer(plan) {
+            return None;
+        }
+        let (_, fingerprint) = job_identity(request, plan).ok()?;
+        self.jobs
+            .values()
+            .find(|job| job.fingerprint == fingerprint)
+            .map(|job| (job.id.clone(), job.state == JobState::Stopping))
+    }
+    pub fn stop_idle_live_except(&mut self, request: &CreateSession) -> bool {
+        let source = source_identity(request);
+        let mut stopped = false;
+        for job in self.jobs.values_mut() {
+            if job.live
+                && job.viewers.is_empty()
+                && job.idle_since.is_some()
+                && job.state == JobState::Ready
+                && job.source != source
+            {
+                job.state = JobState::Stopping;
+                stopped = true;
+            }
+        }
+        stopped
     }
     pub fn finish_stop(&mut self, id: &str) -> bool {
         if self
@@ -1017,6 +1018,46 @@ impl Sessions {
     }
 }
 
+fn job_identity(
+    request: &CreateSession,
+    plan: &ExecutionPlan,
+) -> Result<(String, String), &'static str> {
+    // Headers are case-insensitive. Structural validation rejects duplicate
+    // spellings so identity cannot depend on an ambiguous wire representation.
+    let headers: BTreeMap<_, _> = request
+        .input
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    if headers.len() != request.input.headers.len() {
+        return Err("invalid_headers");
+    }
+    let identity = serde_json::json!([
+        request.namespace,
+        request.input.url,
+        headers,
+        request.input.live,
+        request.input.file_index,
+        request.client_frame_ack,
+        // A seek starts another provider pipeline. Only live outputs have
+        // a common realtime origin independent of the output plan.
+        if request.input.live {
+            0
+        } else {
+            plan.position_micros
+        }
+    ]);
+    // Without a physical shared ingest, each distinct normalized output
+    // starts another upstream pipeline. Identical plans still join a job.
+    let input = if request.input.live && plan.shared_ingest {
+        hex(&hash(&identity.to_string()))
+    } else {
+        hex(&hash(&serde_json::json!([identity, plan]).to_string()))
+    };
+    let fingerprint = hex(&hash(&serde_json::json!([input, plan]).to_string()));
+    Ok((input, fingerprint))
+}
 fn source_identity(request: &CreateSession) -> [u8; 32] {
     let headers: BTreeMap<_, _> = request
         .input
@@ -1392,10 +1433,12 @@ mod tests {
     fn five_viewers_share_one_job_and_single_stop_does_not_interrupt_others() {
         let p = principal("one", "family");
         let mut sessions = Sessions::default();
+        let mut input = request("family");
+        input.input.live = false;
         let viewers: Vec<_> = (0..5)
             .map(|i| {
                 sessions
-                    .reserve(&p, &request("family"), &plan(), &format!("request-{i}"), 0)
+                    .reserve(&p, &input, &plan(), &format!("request-{i}"), 0)
                     .unwrap()
             })
             .collect();
@@ -1417,10 +1460,54 @@ mod tests {
             vec![viewers[0].viewer.job_id.clone()]
         );
         assert!(sessions
-            .reserve(&p, &request("family"), &plan(), "during-cleanup", 36)
+            .reserve(&p, &input, &plan(), "during-cleanup", 36)
             .is_err());
         assert!(sessions.finish_stop(&viewers[0].viewer.job_id));
         assert_eq!(sessions.job_count(), 0);
+    }
+    #[test]
+    fn live_jobs_stop_when_their_last_viewer_leaves_and_stalled_lookups_find_them() {
+        let p = principal("one", "family");
+        let mut sessions = Sessions::default();
+        let first = sessions
+            .reserve(&p, &request("family"), &plan(), "first", 0)
+            .unwrap();
+        assert!(sessions.ready(&first.viewer.job_id, 1));
+        assert_eq!(
+            sessions.joinable_live_job(&request("family"), &plan()),
+            Some((first.viewer.job_id.clone(), false))
+        );
+        sessions.release(&p, &first.viewer.id, 2).unwrap();
+        assert_eq!(
+            sessions.reap(2, &BTreeSet::new()),
+            vec![first.viewer.job_id.clone()]
+        );
+        assert_eq!(
+            sessions.joinable_live_job(&request("family"), &plan()),
+            Some((first.viewer.job_id.clone(), true))
+        );
+        assert!(sessions.finish_stop(&first.viewer.job_id));
+        assert_eq!(sessions.joinable_live_job(&request("family"), &plan()), None);
+    }
+    #[test]
+    fn a_new_live_source_stops_only_idle_live_jobs_of_other_sources() {
+        let p = principal("one", "family");
+        let mut sessions = Sessions::default();
+        let mut other = request("family");
+        other.input.url.push_str("/other");
+        let idle = sessions
+            .reserve(&p, &other, &plan(), "idle", 0)
+            .unwrap();
+        assert!(sessions.ready(&idle.viewer.job_id, 1));
+        sessions.release(&p, &idle.viewer.id, 2).unwrap();
+        let same = sessions
+            .reserve(&p, &request("family"), &plan(), "same", 2)
+            .unwrap();
+        assert!(sessions.ready(&same.viewer.job_id, 3));
+        sessions.release(&p, &same.viewer.id, 3).unwrap();
+        assert!(sessions.stop_idle_live_except(&request("family")));
+        assert_eq!(sessions.stopping_jobs(), vec![idle.viewer.job_id.clone()]);
+        assert!(!sessions.stop_idle_live_except(&request("family")));
     }
     #[test]
     fn namespaces_idempotency_and_revocation_are_independent() {

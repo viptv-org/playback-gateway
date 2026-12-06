@@ -61,6 +61,21 @@ impl PlaybackManager {
         }
         false
     }
+    pub async fn live_output_stalled(&self, id: &str) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get_mut(id) else {
+            return true;
+        };
+        let Some(ingest) = &session.ingest else {
+            return false;
+        };
+        !ingest.running()
+            || ingest.stalled()
+            || !matches!(
+                session.child.as_mut().map(|child| child.try_wait()),
+                Some(Ok(None))
+            )
+    }
     /// Call after draining HTTP requests, before shutting down the Tokio runtime.
     /// Dropping the manager kills children but only schedules best-effort deletion.
     pub async fn shutdown(&self) {

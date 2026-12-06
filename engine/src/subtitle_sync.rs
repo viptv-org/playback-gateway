@@ -431,6 +431,7 @@ mod fixture_tests {
                     _provider: None,
                 }),
                 cleanup_tasks: manager.cleanup_tasks.clone(),
+                upstream: None,
             },
         );
         let observations = manager.retained_subtitle_activity(id, &vad).await.unwrap();

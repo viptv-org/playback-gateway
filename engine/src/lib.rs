@@ -52,6 +52,8 @@ pub mod subtitle_sync;
 mod tests;
 #[cfg(feature = "media")]
 mod types;
+#[cfg(feature = "media")]
+mod upstream;
 
 #[cfg(feature = "media")]
 pub use manager::{PlaybackManager, SampleLimits};

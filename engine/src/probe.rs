@@ -295,6 +295,7 @@ impl PlaybackManager {
         .stderr(Stdio::null())
         .kill_on_drop(true);
         let mut child = cmd.spawn().ok()?;
+        let _upstream = self.upstreams.open(url, "seek_probe");
         let stdout = child.stdout.take()?;
         let mut owned = ProbeChild {
             child: Some(child),
@@ -579,6 +580,7 @@ impl PlaybackManager {
         ]);
         cmd.stdout(Stdio::piped());
         let child = cmd.spawn().map_err(|_| ProbeFailure::Spawn)?;
+        let _upstream = self.upstreams.open(url, "probe");
         let mut owned = ProbeChild {
             child: Some(child),
             permits,
