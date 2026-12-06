@@ -409,3 +409,35 @@ async fn subtitle_enabled_vod_stays_inside_the_cache_watchdog_during_long_consum
     assert!(!dir.path().join("index0.vtt").exists());
     assert!(dir.path().join("index599.vtt").exists());
 }
+
+#[test]
+fn caption_cleanup_does_not_delete_current_vtt_when_av_buffers_75s_ahead() {
+    // Reproduces the live ~2-minute failure: hls.js prefetches AV up to 75s
+    // ahead (segment 100 = 202s) while its subtitle loader is at ~128s
+    // (index64.vtt). index64.vtt must NOT be deleted out from under it.
+    let mut throttle = Throttle::on_demand();
+    let av = (0..120).fold(String::from("#EXTM3U\n"), |mut s, i| {
+        s.push_str(&format!("#EXTINF:2,\nsegment-{i:09}.ts\n"));
+        s
+    });
+    let captions = (0..120).fold(String::from("#EXTM3U\n"), |mut s, i| {
+        s.push_str(&format!("#EXTINF:2,\nindex{i}.vtt\n"));
+        s
+    });
+    throttle.apply_playlist(&av);
+    throttle.observe("segment-000000100.ts"); // 202s AV buffered
+    throttle.observe("index63.vtt"); // 128s captions consumed
+    throttle.apply_playlist(&av);
+    throttle.take_pending_deletions();
+    throttle.apply_caption_playlist(&captions);
+    let deleted = throttle.take_pending_deletions();
+    assert!(
+        !deleted.iter().any(|f| f == "index64.vtt"),
+        "next caption segment index64.vtt must not be deleted when AV is buffered 75s ahead: {deleted:?}"
+    );
+    assert!(
+        throttle.caption_deleted_below() <= 64,
+        "caption_deleted_below {} must remain <= 64",
+        throttle.caption_deleted_below()
+    );
+}

@@ -372,7 +372,7 @@ impl PlaybackManager {
         file: &str,
     ) -> Result<axum::response::Response, String> {
         let mime = media_type(file).ok_or_else(|| "Media not found".to_owned())?;
-        let (path, stable_target_duration, shared_caption, on_demand) = {
+        let (path, stable_target_duration, shared_caption, on_demand, caption_deleted_below) = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
                 .get_mut(id)
@@ -393,6 +393,7 @@ impl PlaybackManager {
                     .and_then(|ingest| ingest.captions.clone())
                     .zip(session.caption_track),
                 session.throttle.enabled,
+                session.throttle.caption_deleted_below(),
             )
         };
         if let Some((captions, track)) = shared_caption {
@@ -448,9 +449,29 @@ impl PlaybackManager {
                     .into_response());
             }
         }
-        let metadata = tokio::fs::symlink_metadata(&path)
-            .await
-            .map_err(|_| "Media not found".to_owned())?;
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                // VOD WebVTT playlists list every produced caption segment and
+                // never slide. If prefix cleanup already reclaimed an older
+                // caption file that a player later requests (e.g. after seeking
+                // back or toggling subtitles), serve a valid empty WebVTT
+                // segment rather than failing the request with 502.
+                if mime == "text/vtt"
+                    && hls::caption_number(file).is_some_and(|n| n < caption_deleted_below)
+                {
+                    return Ok((
+                        [
+                            (header::CONTENT_TYPE, mime),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n".to_vec(),
+                    )
+                        .into_response());
+                }
+                return Err("Media not found".to_owned());
+            }
+        };
         if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
             return Err("Media not found".into());
         }

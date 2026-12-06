@@ -6,6 +6,13 @@ pub(super) const HLS_INITIAL_SEGMENT_SECONDS: u32 = 1;
 pub(super) const HLS_SEGMENT_SECONDS: u32 = 2;
 pub(super) const HLS_WINDOW_SECONDS: u32 = 120;
 pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
+// WebVTT segments are tiny (~200 bytes) and players like hls.js buffer AV up to
+// 75s ahead while fetching subtitle segments near currentTime. Keep a wider
+// caption retention window so AV prefetch never deletes the viewer's current
+// .vtt segment out from under them, while staying well inside the 256-file
+// cache watchdog.
+pub(super) const HLS_CAPTION_DELETE_GRACE_SECONDS: u32 = 120;
+pub(super) const HLS_CAPTION_MAX_LAG_SECONDS: u32 = 180;
 /// At 24 Mbit/s the 40s production lead plus 60s deletion grace uses about
 /// 300 MB, leaving room for audio and open fragments under the 384 MiB guard.
 /// Higher-rate VOD HLS uses the existing 5 Mbit/s bounded encoder instead.
@@ -71,11 +78,15 @@ pub(super) struct Throttle {
     pub(super) enabled: bool,
     /// Furthest AV segment a viewer fetched.
     requested: u64,
+    /// Furthest WebVTT caption segment a viewer fetched (if captions were ever requested).
+    caption_requested: Option<u64>,
     paused: bool,
     resumed: Option<Instant>,
     timeline: HashMap<u64, f64>,
+    caption_timeline: HashMap<u64, f64>,
     produced_seconds: f64,
     consumed_seconds: f64,
+    caption_consumed_seconds: f64,
     last_segment: Option<u64>,
     deleted_below: u64,
     caption_deleted_below: u64,
@@ -89,11 +100,22 @@ impl Throttle {
             ..Default::default()
         }
     }
+    pub(super) fn caption_deleted_below(&self) -> u64 {
+        self.caption_deleted_below
+    }
     pub(super) fn observe(&mut self, file: &str) {
         if let Some(segment) = segment_number(file) {
             self.requested = self.requested.max(segment);
             if let Some(end) = self.timeline.get(&segment) {
                 self.consumed_seconds = self.consumed_seconds.max(*end);
+            }
+        } else if let Some(caption) = caption_number(file) {
+            self.caption_requested = Some(
+                self.caption_requested
+                    .map_or(caption, |prev| prev.max(caption)),
+            );
+            if let Some(end) = self.caption_timeline.get(&caption) {
+                self.caption_consumed_seconds = self.caption_consumed_seconds.max(*end);
             }
         }
     }
@@ -153,11 +175,13 @@ impl Throttle {
         self.last_ahead = self.produced_seconds - self.consumed_seconds;
     }
     /// Caption segment durations may differ from AV cuts. Reclaim only the
-    /// caption prefix ending behind the same consumed-time grace boundary.
+    /// caption prefix ending behind the viewer's caption consumption (or a wider
+    /// AV grace window when captions have not been fetched yet), bounded so
+    /// retained caption files never exceed the cache watchdog.
     pub(super) fn apply_caption_playlist(&mut self, playlist: &str) {
-        let below = self.consumed_seconds - f64::from(HLS_DELETE_GRACE_SECONDS);
         let mut end = 0.0;
         let mut duration = None;
+        let mut listed: Vec<(u64, f64, &str)> = Vec::new();
         for line in playlist.lines() {
             if let Some(value) = line.strip_prefix("#EXTINF:") {
                 duration = value
@@ -173,15 +197,28 @@ impl Throttle {
                     return;
                 };
                 end += seconds;
-                if index < self.caption_deleted_below {
-                    continue;
+                self.caption_timeline.insert(index, end);
+                if self.caption_requested.is_some_and(|req| index <= req) {
+                    self.caption_consumed_seconds = self.caption_consumed_seconds.max(end);
                 }
-                if end >= below {
-                    break;
-                }
-                self.pending_deletions.push(line.to_owned());
-                self.caption_deleted_below = index + 1;
+                listed.push((index, end, line));
             }
+        }
+        let below = if self.caption_requested.is_some() {
+            (self.caption_consumed_seconds - f64::from(HLS_DELETE_GRACE_SECONDS))
+                .max(self.consumed_seconds - f64::from(HLS_CAPTION_MAX_LAG_SECONDS))
+        } else {
+            self.consumed_seconds - f64::from(HLS_CAPTION_DELETE_GRACE_SECONDS)
+        };
+        for (index, segment_end, file) in listed {
+            if index < self.caption_deleted_below {
+                continue;
+            }
+            if segment_end >= below {
+                break;
+            }
+            self.pending_deletions.push(file.to_owned());
+            self.caption_deleted_below = index + 1;
         }
     }
     pub(super) fn ahead(&self) -> f64 {
@@ -259,7 +296,7 @@ pub(super) fn segment_number(file: &str) -> Option<u64> {
         .ok()
 }
 
-fn caption_number(file: &str) -> Option<u64> {
+pub(super) fn caption_number(file: &str) -> Option<u64> {
     if media_type(file) != Some("text/vtt") {
         return None;
     }
