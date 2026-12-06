@@ -43,6 +43,7 @@ pub(super) struct Session {
     pub(super) throttle: Throttle,
     pub(super) permits: Arc<InputPermits>,
     pub(super) cleanup_tasks: CleanupTasks,
+    pub(super) upstream: Option<upstream::Upstream>,
 }
 impl Session {
     pub(super) async fn cleanup(mut self) {
@@ -59,6 +60,7 @@ impl Session {
             let _ = child.wait().await;
         }
         self.child.take();
+        self.upstream.take();
         self.ingest.take();
         if tokio::fs::remove_dir_all(&self.dir).await.is_ok() {
             self.dir = PathBuf::new();
@@ -86,6 +88,7 @@ impl Drop for Session {
         let dir = self.dir.clone();
         let permits = self.permits.clone();
         let ingest = self.ingest.take();
+        let upstream = self.upstream.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let task = runtime.spawn(async move {
                 if let Some(mut child) = child {
@@ -94,6 +97,7 @@ impl Drop for Session {
                 if !dir.as_os_str().is_empty() {
                     let _ = tokio::fs::remove_dir_all(dir).await;
                 }
+                drop(upstream);
                 drop(permits);
                 drop(ingest);
             });

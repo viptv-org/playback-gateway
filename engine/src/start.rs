@@ -213,6 +213,7 @@ impl PlaybackManager {
                         throttle: Throttle::default(),
                         permits,
                         cleanup_tasks: self.cleanup_tasks.clone(),
+                        upstream: None,
                     },
                 );
                 tracing::info!(
@@ -497,6 +498,7 @@ impl PlaybackManager {
                                 throttle: Throttle::default(),
                                 permits,
                                 cleanup_tasks: self.cleanup_tasks.clone(),
+                                upstream: None,
                             },
                         );
                         tracing::info!(
@@ -786,6 +788,7 @@ impl PlaybackManager {
                 },
                 permits,
                 cleanup_tasks: self.cleanup_tasks.clone(),
+                upstream: None,
             };
             tokio::fs::create_dir(&dir)
                 .await
@@ -1098,6 +1101,10 @@ impl PlaybackManager {
                     let stream =
                         fmp4::Stream::new(output, progress, position, session.permits.clone());
                     session.child = Some(child);
+                    session.upstream = session
+                        .ingest
+                        .is_none()
+                        .then(|| self.upstreams.open(validated.as_str(), "output"));
                     session.stream = Some(stream.clone());
                     session.throttle = if live {
                         Throttle::default()
@@ -1232,6 +1239,10 @@ impl PlaybackManager {
                     cmd.spawn()
                         .map_err(|_| "Playback engine unavailable".to_owned())?,
                 );
+                session.upstream = session
+                    .ingest
+                    .is_none()
+                    .then(|| self.upstreams.open(validated.as_str(), "output"));
                 let started_wall_ns = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1298,6 +1309,7 @@ impl PlaybackManager {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                     }
+                    session.upstream.take();
                     // A failed attempt may have emitted a partial playlist. Never reuse it.
                     tokio::fs::remove_dir_all(&dir)
                         .await

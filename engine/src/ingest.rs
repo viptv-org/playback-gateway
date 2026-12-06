@@ -155,6 +155,150 @@ pub(super) fn matroska_replay_args(cmd: &mut Command, dir: &std::path::Path) {
     .arg(dir.join("segment-%09d.mkv"));
 }
 
+#[cfg(not(test))]
+const INGEST_STALL: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const INGEST_STALL: Duration = Duration::from_millis(1500);
+#[cfg(not(test))]
+const ADOPT_STALL: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const ADOPT_STALL: Duration = Duration::from_millis(1000);
+const INGEST_RECONNECTS: u32 = 5;
+// EXTINF rounds away the last audio frame; keep a resumed clock strictly ahead.
+const RESUME_MARGIN_SECONDS: f64 = 0.1;
+const RETIRE_WAIT: Duration = Duration::from_secs(5);
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_millis(500 << attempt.min(3))
+}
+
+struct IngestCommand {
+    ffmpeg: PathBuf,
+    source: String,
+    headers: String,
+    maps: Vec<u32>,
+    kind: ReplayKind,
+    dir: PathBuf,
+    playlist: PathBuf,
+    copyts: bool,
+}
+impl IngestCommand {
+    /// A resumed run appends to the existing playlist and continues the
+    /// replay clock where the previous run's segments ended.
+    fn build(&self, sanitizer: Option<&sanitize::HlsSanitizer>, resume_at: Option<f64>) -> Command {
+        let mut cmd = Command::new(&self.ffmpeg);
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+        if self.copyts {
+            cmd.arg("-copyts");
+        }
+        let input = source_input(&mut cmd, &self.source, &self.headers, sanitizer);
+        cmd.arg("-i").arg(input);
+        for original in &self.maps {
+            cmd.arg("-map").arg(format!("0:{original}"));
+        }
+        cmd.args([
+            "-c",
+            "copy",
+            "-dn",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+        ]);
+        if self.copyts {
+            cmd.args(["-max_interleave_delta", "1000000"]);
+        }
+        if let Some(offset) = resume_at {
+            let offset = offset + RESUME_MARGIN_SECONDS;
+            cmd.arg("-output_ts_offset").arg(format!("{offset:.6}"));
+        }
+        match self.kind {
+            ReplayKind::Ts => {
+                cmd.args([
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    "2",
+                    "-hls_list_size",
+                    "12",
+                    "-hls_delete_threshold",
+                    "3",
+                    "-hls_flags",
+                    if resume_at.is_some() {
+                        "delete_segments+temp_file+independent_segments+omit_endlist+append_list"
+                    } else {
+                        "delete_segments+temp_file+independent_segments+omit_endlist"
+                    },
+                    "-hls_segment_filename",
+                ])
+                .arg(self.dir.join("segment-%09d.ts"))
+                .arg(&self.playlist);
+            }
+            ReplayKind::Matroska => matroska_replay_args(&mut cmd, &self.dir),
+        }
+        cmd
+    }
+}
+
+/// Every replay segment seen so far, by its generated sequence number.
+#[derive(Default)]
+struct ReplayProgress {
+    newest: Option<u64>,
+    segments: u64,
+    produced_seconds: f64,
+    longest_seconds: f64,
+}
+impl ReplayProgress {
+    fn apply(&mut self, playlist: &str) -> bool {
+        let mut duration = 0.0;
+        let mut advanced = false;
+        for line in playlist.lines() {
+            if let Some(value) = line.strip_prefix("#EXTINF:") {
+                duration = value
+                    .split(',')
+                    .next()
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .unwrap_or(0.0);
+            } else if !line.is_empty() && !line.starts_with('#') {
+                let number = line
+                    .strip_prefix("segment-")
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(|digits| digits.parse::<u64>().ok());
+                if let Some(number) = number.filter(|n| self.newest.is_none_or(|newest| *n > newest)) {
+                    self.newest = Some(number);
+                    self.segments += 1;
+                    self.produced_seconds += duration;
+                    self.longest_seconds = self.longest_seconds.max(duration);
+                    advanced = true;
+                }
+                duration = 0.0;
+            }
+        }
+        advanced
+    }
+    /// Copied segments end at keyframes, so a long-GOP channel legitimately
+    /// publishes less often than the nominal segment length.
+    fn cadence(&self) -> Duration {
+        Duration::from_secs_f64(self.longest_seconds.clamp(0.0, 30.0))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Liveness {
+    progressed: Instant,
+    cadence: Duration,
+}
+impl Liveness {
+    fn stalled_for(&self, base: Duration, cadences: u32) -> bool {
+        self.progressed.elapsed() >= base.max(self.cadence * cadences)
+    }
+}
+
 pub(super) struct SharedIngest {
     pub(super) playlist: PathBuf,
     indices: BTreeMap<u32, u32>,
@@ -162,6 +306,8 @@ pub(super) struct SharedIngest {
     pub(super) captions: Option<Arc<captions::Captions>>,
     initial_segments: BTreeMap<u32, u32>,
     running: Arc<std::sync::atomic::AtomicBool>,
+    liveness: Arc<std::sync::Mutex<Liveness>>,
+    retire: Arc<tokio::sync::Notify>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     cleanup_tasks: CleanupTasks,
@@ -189,6 +335,15 @@ impl SharedIngest {
     }
     pub(super) fn running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) fn stalled(&self) -> bool {
+        self.liveness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stalled_for(ADOPT_STALL, 2)
+    }
+    fn retire(&self) {
+        self.retire.notify_one();
     }
 }
 impl Drop for SharedIngest {
@@ -262,6 +417,17 @@ pub(super) struct IngestEntry {
     ingest: Weak<SharedIngest>,
     terminated: Arc<std::sync::atomic::AtomicBool>,
 }
+impl IngestEntry {
+    async fn wait_terminated(&self, limit: Duration) -> bool {
+        timeout(limit, async {
+            while !self.terminated.load(std::sync::atomic::Ordering::Acquire) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
 pub(super) type IngestRegistry = Mutex<HashMap<[u8; 32], IngestEntry>>;
 pub(super) type IngestFlights = Mutex<HashMap<[u8; 32], Weak<Mutex<()>>>>;
 
@@ -322,14 +488,23 @@ impl PlaybackManager {
         let _flight = flight.lock().await;
         let entry = self.ingests.lock().await.get(&key).cloned();
         if let Some(existing) = entry.as_ref().and_then(|entry| entry.ingest.upgrade()) {
-            if existing.indices != indices || existing.kind != kind || !existing.running() {
-                // A dead generation remains owned until every output is reaped.
+            if existing.indices != indices || existing.kind != kind {
                 return Err("Input cleanup pending".into());
             }
-            return Ok(existing);
+            if existing.running() && !existing.stalled() {
+                return Ok(existing);
+            }
+            tracing::warn!(
+                ingest_id = existing.playlist.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str()),
+                running = existing.running(),
+                "Retiring a stalled live ingest before starting a fresh one"
+            );
+            existing.retire();
         }
-        if entry.is_some_and(|entry| !entry.terminated.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err("Input cleanup pending".into());
+        if let Some(entry) = &entry {
+            if !entry.wait_terminated(RETIRE_WAIT).await {
+                return Err("Input cleanup pending".into());
+            }
         }
         let permit = self
             .ingest_slots
@@ -365,6 +540,7 @@ impl PlaybackManager {
             throttle: Throttle::default(),
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
         };
         let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut startup = StartingIngest {
@@ -387,56 +563,21 @@ impl PlaybackManager {
             );
         }
         let session = startup.session.as_mut().expect("startup session");
-        let mut cmd = Command::new(&self.config.ffmpeg);
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-        if captions.is_some() {
-            cmd.arg("-copyts");
-        }
         session.sanitizer =
             sanitize::for_reader(&probe, source, headers, Some(session.permits.clone())).await?;
-        let input = source_input(&mut cmd, source, headers, session.sanitizer.as_deref());
-        cmd.arg("-i").arg(input);
         let mut ordered: Vec<_> = indices.iter().collect();
         ordered.sort_by_key(|(_, replay)| **replay);
-        for (original, _) in ordered {
-            cmd.arg("-map").arg(format!("0:{original}"));
-        }
-        cmd.args([
-            "-c",
-            "copy",
-            "-dn",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-        ]);
-        if captions.is_some() {
-            cmd.args(["-max_interleave_delta", "1000000"]);
-        }
-        match kind {
-            ReplayKind::Ts => {
-                cmd.args([
-                    "-f",
-                    "hls",
-                    "-hls_time",
-                    "2",
-                    "-hls_list_size",
-                    "12",
-                    "-hls_delete_threshold",
-                    "3",
-                    "-hls_flags",
-                    "delete_segments+temp_file+independent_segments",
-                    "-hls_segment_filename",
-                ])
-                .arg(dir.join("segment-%09d.ts"))
-                .arg(&playlist);
-            }
-            ReplayKind::Matroska => matroska_replay_args(&mut cmd, &dir),
-        }
+        let command = IngestCommand {
+            ffmpeg: self.config.ffmpeg.clone(),
+            source: source.to_owned(),
+            headers: headers.to_owned(),
+            maps: ordered.into_iter().map(|(original, _)| *original).collect(),
+            kind,
+            dir: dir.clone(),
+            playlist: playlist.clone(),
+            copyts: captions.is_some(),
+        };
+        let mut cmd = command.build(session.sanitizer.as_deref(), None);
         #[cfg(target_os = "linux")]
         let mut caption_pipes = match &captions {
             Some(cache) => Some(captions::Pipes::attach(&mut cmd, &probe, cache.clone())?),
@@ -444,6 +585,8 @@ impl PlaybackManager {
         };
         let mut changes = output_changes::OutputChanges::new(&dir);
         session.child = Some(cmd.spawn().map_err(|_| "Playback engine unavailable")?);
+        session.upstream = Some(self.upstreams.open(source, "ingest"));
+        let mut progress = ReplayProgress::default();
         let started_wall_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -467,6 +610,9 @@ impl PlaybackManager {
                 }
                 if captions.as_ref().is_some_and(|cache| !cache.healthy()) {
                     return false;
+                }
+                if let Ok(text) = tokio::fs::read_to_string(&playlist).await {
+                    progress.apply(&text);
                 }
                 let ready = match kind {
                     ReplayKind::Ts => playback_ready(&dir, None).await,
@@ -580,36 +726,119 @@ impl PlaybackManager {
             .collect();
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive = running.clone();
+        let liveness = Arc::new(std::sync::Mutex::new(Liveness {
+            progressed: Instant::now(),
+            cadence: progress.cadence(),
+        }));
+        let observed = liveness.clone();
+        let retire = Arc::new(tokio::sync::Notify::new());
+        let retired = retire.clone();
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
         let mut session = startup.session.take().expect("prepared ingest session");
         let active_captions = captions.clone();
+        let upstreams = self.upstreams.clone();
+        let reconnects = kind == ReplayKind::Ts && captions.is_none();
+        let ingest_id = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
         // Count bytes as well as segments: a hostile source with rare keyframes
         // must not grow a nominally time-bounded replay without a storage limit.
         let task = tokio::spawn(async move {
             #[cfg(target_os = "linux")]
             let _caption_pipes = caption_pipes;
-            loop {
+            let started = Instant::now();
+            let mut last_progress = Instant::now();
+            let mut attempts = 0u32;
+            let reason = loop {
                 tokio::select! {
-                    _ = &mut cancelled => break,
+                    _ = &mut cancelled => break "released",
+                    _ = retired.notified() => break "retired",
                     _ = sleep(Duration::from_millis(100)) => {}
                 }
-                if !matches!(session.child.as_mut().map(|c| c.try_wait()), Some(Ok(None))) {
-                    break;
-                }
                 if kind == ReplayKind::Matroska && matroska_window(&session.dir).await.is_err() {
-                    break;
+                    break "replay_invalid";
                 }
                 if !within_budget(&session.dir, replay_max_bytes).await {
-                    break;
+                    break "replay_budget";
                 }
                 if active_captions
                     .as_ref()
                     .is_some_and(|cache| !cache.healthy())
                 {
-                    break;
+                    break "captions_failed";
                 }
-            }
+                if let Ok(text) = tokio::fs::read_to_string(&command.playlist).await {
+                    if progress.apply(&text) {
+                        last_progress = Instant::now();
+                        attempts = 0;
+                    }
+                }
+                let current = Liveness {
+                    progressed: last_progress,
+                    cadence: progress.cadence(),
+                };
+                *observed.lock().unwrap_or_else(|e| e.into_inner()) = current;
+                let exit = match session.child.as_mut().map(|child| child.try_wait()) {
+                    Some(Ok(None)) if !current.stalled_for(INGEST_STALL, 3) => continue,
+                    Some(Ok(None)) => None,
+                    Some(Ok(Some(status))) => Some(status),
+                    _ => None,
+                };
+                tracing::warn!(
+                    ingest_id = %ingest_id,
+                    exit_code = ?exit.and_then(|status| status.code()),
+                    clean_exit = exit.is_some_and(|status| status.success()),
+                    stalled = exit.is_none(),
+                    segments = progress.segments,
+                    produced_seconds = progress.produced_seconds,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    attempt = attempts,
+                    "Live ingest upstream ended"
+                );
+                if let Some(mut child) = session.child.take() {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                session.upstream.take();
+                if !reconnects {
+                    break "upstream_ended";
+                }
+                if attempts >= INGEST_RECONNECTS {
+                    break "reconnects_exhausted";
+                }
+                tokio::select! {
+                    _ = &mut cancelled => break "released",
+                    _ = retired.notified() => break "retired",
+                    _ = sleep(reconnect_delay(attempts)) => {}
+                }
+                attempts += 1;
+                let mut cmd = command.build(session.sanitizer.as_deref(), Some(progress.produced_seconds));
+                match cmd.spawn() {
+                    Ok(child) => {
+                        session.child = Some(child);
+                        session.upstream = Some(upstreams.open(&command.source, "ingest"));
+                        last_progress = Instant::now();
+                        tracing::info!(
+                            ingest_id = %ingest_id,
+                            attempt = attempts,
+                            resume_seconds = progress.produced_seconds,
+                            "Live ingest reconnected"
+                        );
+                    }
+                    Err(_) => break "spawn_failed",
+                }
+            };
             alive.store(false, std::sync::atomic::Ordering::Release);
+            tracing::info!(
+                ingest_id = %ingest_id,
+                reason,
+                segments = progress.segments,
+                produced_seconds = progress.produced_seconds,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Live ingest stopped"
+            );
             session.cleanup().await;
             terminated.store(true, std::sync::atomic::Ordering::Release);
         });
@@ -620,6 +849,8 @@ impl PlaybackManager {
             captions,
             initial_segments,
             running,
+            liveness,
+            retire,
             cancel: Some(cancel),
             task: Some(task),
             cleanup_tasks: self.cleanup_tasks.clone(),

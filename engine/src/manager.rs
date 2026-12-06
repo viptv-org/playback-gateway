@@ -25,6 +25,7 @@ pub struct PlaybackManager {
     /// path instead of paying the same failing pipeline first every time.
     pub(super) vaapi_failed: AtomicBool,
     pub(super) cleanup_tasks: CleanupTasks,
+    pub(super) upstreams: Arc<upstream::Upstreams>,
 }
 pub struct SampleLimits {
     pub seconds: u64,
@@ -36,6 +37,9 @@ pub struct SampleLimits {
 impl PlaybackManager {
     pub fn new(config: Config) -> Arc<Self> {
         Self::new_with_qsv(config, None)
+    }
+    pub fn upstream_connections(&self) -> usize {
+        self.upstreams.total()
     }
     pub fn available_output_slots(&self) -> usize {
         self.slots.available_permits()
@@ -122,6 +126,7 @@ impl PlaybackManager {
             vaapi_ready: OnceCell::new(),
             vaapi_failed: AtomicBool::new(false),
             cleanup_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            upstreams: Arc::default(),
         });
         let weak = Arc::downgrade(&manager);
         tokio::spawn(async move {

@@ -275,6 +275,7 @@ impl PlaybackManager {
             throttle: Throttle::default(),
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
         };
         stream.ready().await?;
         self.sessions.lock().await.insert(id.clone(), session);

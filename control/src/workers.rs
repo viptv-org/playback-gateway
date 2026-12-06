@@ -345,6 +345,18 @@ impl Workers {
             return Err("source_preparation_cancelled");
         }
         self.reclaim_idle_for_admission(principal, now).await?;
+        if request.input.live {
+            let stopped = self
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_unavailable")?
+                .stop_idle_live_except(request);
+            if stopped {
+                if let Err(error) = self.reap(now).await {
+                    tracing::warn!(error, "Idle live teardown before a new source is still pending");
+                }
+            }
+        }
         let observation = if request.input.torrent() {
             let key = (principal.key.id.clone(), idempotency.to_owned());
             let mut pending = self
@@ -540,6 +552,7 @@ impl Workers {
         }
         let timestamp = now.saturating_add(started.elapsed().as_secs());
         self.require_active(principal, timestamp).await?;
+        self.retire_unjoinable_live_job(request, plan, timestamp).await?;
         let reservation = {
             let mut sessions = self
                 .sessions
@@ -674,6 +687,47 @@ impl Workers {
             .lock()
             .map_err(|_| "session_store_unavailable")?
             .get(principal, &reservation.viewer.id, timestamp)
+    }
+
+    /// A new live viewer never joins a job that is tearing down or whose shared
+    /// ingest stalled; the job is stopped first so the viewer starts fresh.
+    async fn retire_unjoinable_live_job(
+        &self,
+        request: &CreateSession,
+        plan: &playback_engine::OutputPlan,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        let Some((job, stopping)) = self
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .joinable_live_job(request, plan)
+        else {
+            return Ok(());
+        };
+        if !stopping {
+            let engine_id = self
+                .active
+                .lock()
+                .map_err(|_| "session_store_unavailable")?
+                .get(&job)
+                .map(|response| response.id.clone());
+            let Some(engine_id) = engine_id else {
+                return Ok(());
+            };
+            if !self.engine.live_output_stalled(&engine_id).await {
+                return Ok(());
+            }
+            tracing::warn!(job_tag = %crate::diagnostics::tag(&job), "Live output stalled; replacing it instead of adding a viewer");
+            self.sessions
+                .lock()
+                .map_err(|_| "session_store_unavailable")?
+                .fail(&job, Failure::ProcessingFailed, now);
+        }
+        if let Err(error) = self.reap(now).await {
+            tracing::warn!(error, "Live job teardown before a fresh start is still pending");
+        }
+        Ok(())
     }
 
     fn start_budget(&self, request: &CreateSession) -> Duration {

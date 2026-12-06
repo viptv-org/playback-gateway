@@ -54,6 +54,7 @@ async fn open_segment_growth_and_stalled_leased_process_are_reaped() {
                 _provider: None,
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
+            upstream: None,
         },
     );
     assert!(manager.heartbeat("id").await);
@@ -458,6 +459,7 @@ async fn capabilities_expiry_and_cleanup_are_enforced() {
                 _provider: None,
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
+            upstream: None,
         },
     );
     assert_eq!(manager.active_count().await, 1);
@@ -574,6 +576,7 @@ async fn shutdown_reaps_children_and_cancelled_start_artifacts() {
                 _provider: Some(provider_slots.clone().try_acquire_owned().unwrap()),
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
+            upstream: None,
         };
         if index == 0 {
             manager.sessions.lock().await.insert("id".into(), session);
@@ -642,6 +645,7 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
             _provider: None,
         }),
         cleanup_tasks: manager.cleanup_tasks.clone(),
+        upstream: None,
     };
     manager.sessions.lock().await.insert("gop".into(), session);
     assert!(manager.serve("gop", "capability", "index.m3u8").await.is_ok());
