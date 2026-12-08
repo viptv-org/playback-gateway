@@ -390,6 +390,12 @@ impl Probe {
                 .height
                 .is_some_and(|h| h >= 2 && h <= height && h % 2 == 0)
     }
+    pub(super) fn receiver_h264(&self, receiver: &Receiver, width: u32, height: u32) -> bool {
+        let Some(limit) = receiver.video_limit("h264", width, height) else {
+            return false;
+        };
+        self.compatible_video(limit.max_width, limit.max_height, H264_COPY_LEVEL)
+    }
     pub(super) fn receiver_video(
         &self,
         receiver: &Receiver,
@@ -400,26 +406,32 @@ impl Probe {
         let (Ok(video), Ok(hdr)) = (self.video(), self.hdr_transfer()) else {
             return false;
         };
+        let Some(codec) = video.codec_name.as_deref() else {
+            return false;
+        };
+        let Some(limit) = receiver.video_limit(codec, width, height) else {
+            return false;
+        };
         let ten_bit = video.pix_fmt.as_deref() == Some("yuv420p10le");
-        let profile = match video.codec_name.as_deref() {
-            Some("hevc") => matches!(video.profile.as_deref(), Some("Main" | "Main 10")),
-            Some("vp9") => matches!(video.profile.as_deref(), Some("Profile 0" | "Profile 2")),
-            Some("av1") => video.profile.as_deref() == Some("Main"),
+        let profile = match codec {
+            "hevc" => matches!(video.profile.as_deref(), Some("Main" | "Main 10")),
+            "vp9" => matches!(video.profile.as_deref(), Some("Profile 0" | "Profile 2")),
+            "av1" => video.profile.as_deref() == Some("Main"),
             _ => false,
         };
         profile
             && !self.interlaced()
-            && (hdr.is_none() || receiver.hdr)
-            && (video.pix_fmt.as_deref() == Some("yuv420p") || ten_bit && receiver.ten_bit)
-            && direct_gate::declared_codec(declared, video.codec_name.as_deref())
+            && (hdr.is_none() || limit.hdr)
+            && (video.pix_fmt.as_deref() == Some("yuv420p") || ten_bit && limit.ten_bit)
+            && direct_gate::declared_codec(declared, Some(codec))
             && conservative_frame_rate(video.avg_frame_rate.as_deref())
             && conservative_frame_rate(video.r_frame_rate.as_deref())
             && video
                 .width
-                .is_some_and(|w| w >= 2 && w <= width && w % 2 == 0)
+                .is_some_and(|w| w >= 2 && w <= limit.max_width && w % 2 == 0)
             && video
                 .height
-                .is_some_and(|h| h >= 2 && h <= height && h % 2 == 0)
+                .is_some_and(|h| h >= 2 && h <= limit.max_height && h % 2 == 0)
     }
     pub(super) fn receiver_audio(&self, audio: Option<&ProbeStream>, declared: &[String]) -> bool {
         audio.is_some_and(|stream| {

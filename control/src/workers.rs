@@ -458,9 +458,22 @@ impl Workers {
             direct_hls: Some(!progressive && !native_mp4),
             direct_video_codecs: Some(request.output.video_codecs.clone()),
             direct_audio_codecs: Some(request.output.audio_codecs.clone()),
-            receiver: request.output.receiver.map(|receiver| playback_engine::Receiver {
-                ten_bit: receiver.ten_bit,
-                hdr: receiver.hdr,
+            receiver: request.output.receiver.as_ref().map(|receiver| {
+                playback_engine::Receiver {
+                    ten_bit: receiver.ten_bit,
+                    hdr: receiver.hdr,
+                    video: receiver
+                        .video
+                        .iter()
+                        .map(|video| playback_engine::ReceiverVideo {
+                            codec: video.codec.clone(),
+                            max_width: video.max_width,
+                            max_height: video.max_height,
+                            ten_bit: video.ten_bit,
+                            hdr: video.hdr,
+                        })
+                        .collect(),
+                }
             }),
             ..Capabilities::default()
         };

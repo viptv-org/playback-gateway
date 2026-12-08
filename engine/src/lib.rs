@@ -63,8 +63,8 @@ pub use prepared::{OutputPlan, PreparedPlayback};
 pub use process::contain_media_process;
 #[cfg(feature = "media")]
 pub use types::{
-    Capabilities, Config, MediaTrack, PlaybackResponse, Receiver, SelectedAudio, SelectedSubtitle,
-    TrackDisposition, TrackSelection,
+    Capabilities, Config, MediaTrack, PlaybackResponse, Receiver, ReceiverVideo, SelectedAudio,
+    SelectedSubtitle, TrackDisposition, TrackSelection,
 };
 
 #[cfg(feature = "media")]

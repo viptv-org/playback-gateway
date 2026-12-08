@@ -188,13 +188,66 @@ pub struct Output {
     pub receiver: Option<Receiver>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Receiver {
     #[serde(default)]
     pub ten_bit: bool,
     #[serde(default)]
     pub hdr: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video: Vec<ReceiverVideo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverVideo {
+    pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    pub max_height: u32,
+    #[serde(default)]
+    pub ten_bit: bool,
+    #[serde(default)]
+    pub hdr: bool,
+}
+
+fn valid_codec_name(codec: &str) -> bool {
+    !codec.is_empty()
+        && codec.len() <= 32
+        && codec
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn canonical_video_codec(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "avc" | "h264" => "h264".into(),
+        "h265" | "hevc" => "hevc".into(),
+        other => other.into(),
+    }
+}
+
+impl Receiver {
+    fn validate(&self) -> Result<(), &'static str> {
+        if (self.hdr && !self.ten_bit) || self.video.len() > 16 {
+            return Err("invalid_output");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &self.video {
+            if !valid_codec_name(&entry.codec)
+                || entry
+                    .max_width
+                    .is_some_and(|width| !(2..=16384).contains(&width))
+                || !(2..=16384).contains(&entry.max_height)
+                || (entry.hdr && !entry.ten_bit)
+                || !seen.insert(canonical_video_codec(&entry.codec))
+            {
+                return Err("invalid_output");
+            }
+        }
+        Ok(())
+    }
 }
 impl Output {
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -220,18 +273,20 @@ impl Output {
             })
             || !(2..=16384).contains(&self.max_height)
             || (self.receiver.is_some() && self.protocol == OutputProtocol::Progressive)
-            || self.receiver.is_some_and(|receiver| receiver.hdr && !receiver.ten_bit)
             || self.video_codecs.is_empty()
             || self.audio_codecs.is_empty()
             || self.video_codecs.len() > 16
             || self.audio_codecs.len() > 16
-            || self.video_codecs.iter().chain(&self.audio_codecs).any(|c| {
-                c.is_empty()
-                    || c.len() > 32
-                    || !c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
+            || self
+                .video_codecs
+                .iter()
+                .chain(&self.audio_codecs)
+                .any(|c| !valid_codec_name(c))
         {
             return Err("invalid_output");
+        }
+        if let Some(receiver) = &self.receiver {
+            receiver.validate()?;
         }
         Ok(())
     }
@@ -413,12 +468,33 @@ mod tests {
         }
         let mut receiver = base.clone();
         receiver["receiver"] = serde_json::json!({"ten_bit": true, "hdr": true});
-        assert!(serde_json::from_value::<Output>(receiver.clone())
+        let flat_receiver: Output = serde_json::from_value(receiver.clone()).unwrap();
+        assert!(flat_receiver.validate().is_ok());
+        assert!(!serde_json::to_string(&flat_receiver).unwrap().contains("\"video\""));
+        let mut per_codec = base.clone();
+        per_codec["receiver"] = serde_json::json!({
+            "ten_bit": true,
+            "hdr": true,
+            "video": [
+                {"codec": "h264", "max_width": 1920, "max_height": 1080, "ten_bit": false, "hdr": false},
+                {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": true}
+            ]
+        });
+        assert!(serde_json::from_value::<Output>(per_codec.clone())
             .unwrap()
             .validate()
             .is_ok());
         for (field, bad) in [
             ("receiver", serde_json::json!({"ten_bit": false, "hdr": true})),
+            ("receiver", serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": false, "hdr": true}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "h264", "max_height": 1080}, {"codec": "avc", "max_height": 2160}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "hevc", "max_height": 1080}, {"codec": "H265", "max_height": 2160}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "h264", "max_width": 1, "max_height": 1080}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "h264", "max_width": 16385, "max_height": 1080}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "h264", "max_height": 1}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "h264", "max_height": 16385}]})),
+            ("receiver", serde_json::json!({"video": [{"codec": "h264-bad", "max_height": 1080}]})),
+            ("receiver", serde_json::json!({"video": (0..17).map(|i| serde_json::json!({"codec": format!("c{i}"), "max_height": 1080})).collect::<Vec<_>>()})),
             ("protocol", serde_json::json!("progressive")),
         ] {
             let mut value = receiver.clone();
@@ -428,6 +504,8 @@ mod tests {
                 .validate()
                 .is_err());
         }
+        receiver["receiver"] = serde_json::json!({"video": [{"codec": "h264", "max_height": 1080, "unknown": true}]});
+        assert!(serde_json::from_value::<Output>(receiver.clone()).is_err());
         receiver["receiver"] = serde_json::json!({"airplay": true});
         assert!(serde_json::from_value::<Output>(receiver).is_err());
         assert!(!serde_json::to_string(&automatic).unwrap().contains("receiver"));

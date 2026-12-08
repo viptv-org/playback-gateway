@@ -123,25 +123,47 @@ pub(super) fn direct_format(
         }
     }
     let video = probe.video().ok()?;
-    let width = caps.max_width;
-    let height = caps.max_height;
-    let h264 = probe.compatible_video(width, height, H264_COPY_LEVEL);
-    let hevc = caps.hevc
-        && caps.hevc_sdr
-        && video.codec_name.as_deref() == Some("hevc")
-        && video.profile.as_deref() == Some("Main")
-        && video.pix_fmt.as_deref() == Some("yuv420p")
-        && video.level.is_some_and(|l| l > 0 && l <= 150)
-        && video
-            .width
-            .is_some_and(|w| w >= 2 && w <= width && w % 2 == 0)
-        && video
-            .height
-            .is_some_and(|h| h >= 2 && h <= height && h % 2 == 0)
-        && conservative_frame_rate(video.avg_frame_rate.as_deref())
-        && conservative_frame_rate(video.r_frame_rate.as_deref())
-        && !probe.interlaced()
-        && matches!(probe.hdr_transfer(), Ok(None));
+    let (h264_limit, hevc_limit) = match &caps.receiver {
+        Some(receiver) => (
+            receiver.video_limit("h264", caps.max_width, caps.max_height),
+            receiver.video_limit("hevc", caps.max_width, caps.max_height),
+        ),
+        None => (
+            Some(types::VideoLimit {
+                max_width: caps.max_width,
+                max_height: caps.max_height,
+                ten_bit: false,
+                hdr: false,
+            }),
+            Some(types::VideoLimit {
+                max_width: caps.max_width,
+                max_height: caps.max_height,
+                ten_bit: false,
+                hdr: false,
+            }),
+        ),
+    };
+    let h264 = h264_limit.is_some_and(|limit| {
+        probe.compatible_video(limit.max_width, limit.max_height, H264_COPY_LEVEL)
+    });
+    let hevc = hevc_limit.is_some_and(|limit| {
+        caps.hevc
+            && caps.hevc_sdr
+            && video.codec_name.as_deref() == Some("hevc")
+            && video.profile.as_deref() == Some("Main")
+            && video.pix_fmt.as_deref() == Some("yuv420p")
+            && video.level.is_some_and(|l| l > 0 && l <= 150)
+            && video
+                .width
+                .is_some_and(|w| w >= 2 && w <= limit.max_width && w % 2 == 0)
+            && video
+                .height
+                .is_some_and(|h| h >= 2 && h <= limit.max_height && h % 2 == 0)
+            && conservative_frame_rate(video.avg_frame_rate.as_deref())
+            && conservative_frame_rate(video.r_frame_rate.as_deref())
+            && !probe.interlaced()
+            && matches!(probe.hdr_transfer(), Ok(None))
+    });
     if !h264 && !hevc {
         return None;
     }

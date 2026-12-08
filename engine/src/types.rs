@@ -33,11 +33,88 @@ pub struct Capabilities {
     pub hevc_sdr: bool,
     pub receiver: Option<Receiver>,
 }
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Receiver {
     pub ten_bit: bool,
     pub hdr: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video: Vec<ReceiverVideo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverVideo {
+    pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    pub max_height: u32,
+    #[serde(default)]
+    pub ten_bit: bool,
+    #[serde(default)]
+    pub hdr: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VideoLimit {
+    pub(super) max_width: u32,
+    pub(super) max_height: u32,
+    pub(super) ten_bit: bool,
+    pub(super) hdr: bool,
+}
+
+fn canonical_video_codec(codec: &str) -> String {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "avc" | "h264" => "h264".into(),
+        "h265" | "hevc" => "hevc".into(),
+        other => other.into(),
+    }
+}
+
+impl ReceiverVideo {
+    pub(super) fn effective_width(&self) -> u32 {
+        self.max_width
+            .unwrap_or_else(|| self.max_height.div_ceil(9).saturating_mul(16).min(16384))
+    }
+}
+
+impl Receiver {
+    pub(super) fn video_limit(
+        &self,
+        codec: &str,
+        fallback_width: u32,
+        fallback_height: u32,
+    ) -> Option<VideoLimit> {
+        if self.video.is_empty() {
+            return Some(VideoLimit {
+                max_width: fallback_width / 2 * 2,
+                max_height: fallback_height / 2 * 2,
+                ten_bit: self.ten_bit,
+                hdr: self.hdr && self.ten_bit,
+            });
+        }
+        let target = canonical_video_codec(codec);
+        let entry = self
+            .video
+            .iter()
+            .find(|entry| canonical_video_codec(&entry.codec) == target)?;
+        let max_width = entry.effective_width() / 2 * 2;
+        let max_height = entry.max_height / 2 * 2;
+        (max_width >= 2 && max_height >= 2).then_some(VideoLimit {
+            max_width,
+            max_height,
+            ten_bit: entry.ten_bit,
+            hdr: entry.hdr && entry.ten_bit,
+        })
+    }
+
+    pub(super) fn h264_encode_bounds(&self, fallback_width: u32, fallback_height: u32) -> (u32, u32) {
+        let (width, height) = self
+            .video_limit("h264", fallback_width, fallback_height)
+            .map(|limit| (limit.max_width, limit.max_height))
+            .unwrap_or((fallback_width / 2 * 2, fallback_height / 2 * 2));
+        (width.min(1920), height.min(1080))
+    }
 }
 impl Default for Capabilities {
     fn default() -> Self {

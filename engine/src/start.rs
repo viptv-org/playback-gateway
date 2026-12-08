@@ -224,7 +224,7 @@ impl PlaybackManager {
                 Ok(response)
             }));
         }
-        let (width, height) = dimensions(&caps)?;
+        let (cap_width, cap_height) = dimensions(&caps)?;
         // A scoped progressive request declares the decoders it will use for
         // the original codecs; it never falls back to the managed H264/AAC path.
         let progressive_request = scope.is_some()
@@ -526,32 +526,34 @@ impl PlaybackManager {
         let video_bit_rate = probe.video_bit_rate();
         let rate_limited = !live && !continuous
             && video_bit_rate.is_some_and(|rate| rate > hls::HLS_VOD_COPY_MAX_BIT_RATE);
+        let receiver_fmp4 = caps.receiver.is_some() && !(live && selected_subtitle.is_some());
+        let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
+        let receiver_copy = !force_video
+            && !rate_limited
+            && caps
+                .receiver
+                .as_ref()
+                .filter(|_| receiver_fmp4)
+                .is_some_and(|receiver| {
+                    probe.receiver_video(receiver, declared_video, cap_width, cap_height)
+                });
+        let h264_copy = match &caps.receiver {
+            Some(receiver) => probe.receiver_h264(receiver, cap_width, cap_height),
+            None => probe.compatible_video(cap_width, cap_height, H264_COPY_LEVEL),
+        };
         // The bounded encoders advertise H.264 level 4.0 at up to 30 fps.
-        // Keep this cache fallback inside that envelope, including 4K inputs.
-        let (width, height) = if rate_limited {
-            (width.min(1920), height.min(1080))
+        // Keep receiver and high-rate fallback encodes inside that envelope.
+        let (width, height) = if let Some(receiver) = &caps.receiver {
+            receiver.h264_encode_bounds(cap_width, cap_height)
+        } else if rate_limited {
+            (cap_width.min(1920), cap_height.min(1080))
         } else {
-            (width, height)
+            (cap_width, cap_height)
         };
         // Encoders never upscale. Normalize excess capability headroom before
         // computing transforms so equivalent output requests share one plan.
         let width = width.min(probe.video()?.width.unwrap_or(width)) / 2 * 2;
         let height = height.min(probe.video()?.height.unwrap_or(height)) / 2 * 2;
-        let receiver_fmp4 = caps.receiver.is_some() && !(live && selected_subtitle.is_some());
-        let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
-        let receiver_copy = caps
-            .receiver
-            .as_ref()
-            .filter(|_| receiver_fmp4)
-            .is_some_and(|receiver| probe.receiver_video(receiver, declared_video, width, height));
-        let (width, height) = if caps.receiver.is_some()
-            && !receiver_copy
-            && !probe.compatible_video(width, height, H264_COPY_LEVEL)
-        {
-            (width.min(1920), height.min(1080))
-        } else {
-            (width, height)
-        };
         let hdr_transfer = probe.hdr_transfer()?;
         let hdr = hdr_transfer.is_some();
         let interlaced = probe.interlaced();
@@ -638,9 +640,7 @@ impl PlaybackManager {
                     })
                 });
         let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
-        let compatible_video = probe.compatible_video(width, height, H264_COPY_LEVEL)
-            || hevc_copy
-            || receiver_copy;
+        let compatible_video = h264_copy || hevc_copy || receiver_copy;
         // A disguised HLS source is read through one loopback sanitizer per
         // output job: the seek probe and the job's FFmpeg input share it, and
         // it closes with the session. A shared replay owns its own instead.

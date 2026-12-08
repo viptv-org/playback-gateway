@@ -1047,6 +1047,151 @@ mod tests {
         workers.reap(now().unwrap() + 16).await.unwrap();
         workers.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn cast_receiver_per_codec_limits_control_http_session_planning() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, workers, p) = fixture(false).await;
+        let encoder = root.path().join("encoder");
+        std::fs::write(
+            &encoder,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+for last do :; done
+dir=${last%/*}
+printf 'init' > "$dir/init.mp4"
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.mp4"\n' > "$last.tmp"
+for n in 000000000 000000001; do
+    printf 'fixture' > "$dir/segment-$n.m4s"
+    printf '#EXTINF:2,\nsegment-%s.m4s\n' "$n" >> "$last.tmp"
+done
+mv "$last.tmp" "$last"
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let app = router(Api {
+            media_origins: Arc::from([]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+        });
+        let (status, _, issued) = call(
+            &app,
+            "POST",
+            "/v1/keys",
+            BOOTSTRAP,
+            None,
+            serde_json::to_string(&p.key.spec).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let key = serde_json::from_slice::<Value>(&issued).unwrap()["secret"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let receiver = json!({
+            "ten_bit": true,
+            "hdr": true,
+            "video": [
+                {"codec": "h264", "max_width": 1920, "max_height": 1080, "ten_bit": false, "hdr": false},
+                {"codec": "hevc", "max_width": 3840, "max_height": 2160, "ten_bit": true, "hdr": true}
+            ]
+        });
+
+        for (case, url, probe_json, expected_video_mode, expected_scale) in [
+            (
+                "4k-h264-scales-to-1080p",
+                "https://fixture.invalid/cast-4k-h264.mkv",
+                r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":3840,"height":2160,"pix_fmt":"yuv420p","profile":"High","level":51,"avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"duration":"180","format_name":"matroska,webm"}}"#,
+                "encode",
+                true,
+            ),
+            (
+                "4k-hevc-hdr-copies",
+                "https://fixture.invalid/cast-4k-hevc.mkv",
+                r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","profile":"Main 10","level":153,"color_transfer":"smpte2084","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"duration":"180","format_name":"matroska,webm"}}"#,
+                "copy",
+                false,
+            ),
+        ] {
+            std::fs::write(
+                root.path().join("probe"),
+                format!("#!/bin/sh\nprintf '%s' '{probe_json}'\n"),
+            )
+            .unwrap();
+            let body = json!({
+                "namespace": "fixture",
+                "input": {"url": url, "live": false},
+                "output": {
+                    "protocol": "hls",
+                    "video_codecs": ["h264", "hevc"],
+                    "audio_codecs": ["aac"],
+                    "max_width": 3840,
+                    "max_height": 2160,
+                    "audio_track": null,
+                    "subtitle_track": null,
+                    "receiver": receiver
+                },
+                "position_seconds": 0
+            });
+            let (status, _, created) = call(
+                &app,
+                "POST",
+                "/v1/sessions",
+                &key,
+                Some(case),
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{case}");
+            let created: Value = serde_json::from_slice(&created).unwrap();
+            assert_eq!(created["playback"]["video_mode"], expected_video_mode, "{case}");
+            let args = std::fs::read_to_string(root.path().join("encoder.args")).unwrap();
+            if expected_scale {
+                assert!(args.contains("min(iw,1920)"), "{case}: {args}");
+                assert!(args.contains("min(ih,1080)"), "{case}: {args}");
+            } else {
+                assert!(args.contains("-tag:v\nhvc1\n"), "{case}: {args}");
+            }
+            let id = created["id"].as_str().unwrap();
+            let (status, _, _) =
+                call(&app, "DELETE", &format!("/v1/sessions/{id}"), &key, None, String::new()).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{case}");
+            workers.reap(now().unwrap() + 16).await.unwrap();
+        }
+
+        let invalid = json!({
+            "namespace": "fixture",
+            "input": {"url": "https://fixture.invalid/bad.mkv", "live": false},
+            "output": {
+                "protocol": "hls",
+                "video_codecs": ["h264", "hevc"],
+                "audio_codecs": ["aac"],
+                "max_width": 3840,
+                "max_height": 2160,
+                "audio_track": null,
+                "subtitle_track": null,
+                "receiver": {
+                    "video": [{"codec": "hevc", "max_height": 2160, "ten_bit": false, "hdr": true}]
+                }
+            },
+            "position_seconds": 0
+        });
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            "/v1/sessions",
+            &key,
+            Some("invalid-receiver"),
+            invalid.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        workers.shutdown().await;
+    }
 }
 
 async fn start_subtitle_sync(State(state):State<Api>,Extension(principal):Extension<Principal>,Path(id):Path<String>,body:Result<Json<crate::subtitle_sync::Start>,JsonRejection>)->Result<Json<crate::subtitle_sync::Record>,ApiError>{
