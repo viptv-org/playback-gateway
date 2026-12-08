@@ -132,27 +132,38 @@ pub(super) fn direct_format(
             Some(types::VideoLimit {
                 max_width: caps.max_width,
                 max_height: caps.max_height,
+                max_level: None,
                 ten_bit: false,
-                hdr: false,
+                hdr10: false,
+                hlg: false,
+                dolby_vision: false,
             }),
             Some(types::VideoLimit {
                 max_width: caps.max_width,
                 max_height: caps.max_height,
+                max_level: None,
                 ten_bit: false,
-                hdr: false,
+                hdr10: false,
+                hlg: false,
+                dolby_vision: false,
             }),
         ),
     };
     let h264 = h264_limit.is_some_and(|limit| {
-        probe.compatible_video(limit.max_width, limit.max_height, H264_COPY_LEVEL)
+        let max_level = limit
+            .max_level
+            .unwrap_or(H264_COPY_LEVEL)
+            .min(H264_COPY_LEVEL);
+        probe.compatible_video(limit.max_width, limit.max_height, max_level)
     });
     let hevc = hevc_limit.is_some_and(|limit| {
+        let max_level = limit.max_level.unwrap_or(150).min(150);
         caps.hevc
             && caps.hevc_sdr
             && video.codec_name.as_deref() == Some("hevc")
             && video.profile.as_deref() == Some("Main")
             && video.pix_fmt.as_deref() == Some("yuv420p")
-            && video.level.is_some_and(|l| l > 0 && l <= 150)
+            && video.level.is_some_and(|l| l > 0 && l <= max_level)
             && video
                 .width
                 .is_some_and(|w| w >= 2 && w <= limit.max_width && w % 2 == 0)
@@ -162,7 +173,7 @@ pub(super) fn direct_format(
             && conservative_frame_rate(video.avg_frame_rate.as_deref())
             && conservative_frame_rate(video.r_frame_rate.as_deref())
             && !probe.interlaced()
-            && matches!(probe.hdr_transfer(), Ok(None))
+            && matches!(probe.hdr_kind(), Ok(HdrKind::Sdr))
     });
     if !h264 && !hevc {
         return None;

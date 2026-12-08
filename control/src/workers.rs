@@ -471,6 +471,8 @@ impl Workers {
                             max_height: video.max_height,
                             ten_bit: video.ten_bit,
                             hdr: video.hdr,
+                            hdr_formats: video.hdr_formats.clone(),
+                            max_level: video.max_level,
                         })
                         .collect(),
                 }

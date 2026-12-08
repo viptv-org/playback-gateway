@@ -69,7 +69,7 @@ pub use types::{
 
 #[cfg(feature = "media")]
 use compat::{
-    conservative_frame_rate, normalize_audio_language, Probe, ProbeStream, H264_COPY_LEVEL,
+    conservative_frame_rate, normalize_audio_language, HdrKind, Probe, ProbeStream, H264_COPY_LEVEL,
 };
 #[cfg(test)]
 #[cfg(feature = "media")]
