@@ -100,6 +100,7 @@ impl PlaybackManager {
             child: Some(child),
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
         };
         let result = timeout(Duration::from_secs(15), async {
             let bytes = probe_output(stdout, 2 * 1024 * 1024)

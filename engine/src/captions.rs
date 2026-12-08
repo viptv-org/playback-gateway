@@ -276,6 +276,7 @@ impl PlaybackManager {
             child: Some(child),
             permits: Some(permits),
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
         };
         let stdout = guard
             .child

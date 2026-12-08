@@ -41,6 +41,9 @@ impl PlaybackManager {
     pub fn upstream_connections(&self) -> usize {
         self.upstreams.total()
     }
+    pub fn source_upstream_connections(&self, source: &str) -> usize {
+        self.upstreams.source_open(source)
+    }
     pub fn available_output_slots(&self) -> usize {
         self.slots.available_permits()
     }

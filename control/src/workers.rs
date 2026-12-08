@@ -1998,11 +1998,9 @@ pub(crate) mod tests {
                         if !request.starts_with(b"GET ") {
                             return;
                         }
-                        let probe = requests.fetch_add(1, Ordering::SeqCst) == 0;
-                        let _count = (!probe).then(|| {
-                            peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                            ConnectionCount(active)
-                        });
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        let _count = ConnectionCount(active);
                         let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
                         if socket.write_all(head.as_bytes()).await.is_err() {
                             return;
@@ -3297,7 +3295,25 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
 "#).unwrap();
         let encoder = root.path().join("encoder");
         let script = if stall {
-            "#!/bin/sh\nprintf x >> \"$0.count\"\nexec sleep 30\n"
+            r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        *omit_endlist*)
+            for last do :; done
+            dir=${last%/*}
+            printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
+            for n in 000000000 000000001 000000002; do
+                printf 'fixture' > "$dir/segment-$n.ts"
+                printf '#EXTINF:2,\nsegment-%s.ts\n' "$n" >> "$last.tmp"
+            done
+            mv "$last.tmp" "$last"
+            exec sleep 30
+            ;;
+    esac
+done
+printf x >> "$0.count"
+exec sleep 30
+"#
         } else {
             r#"#!/bin/sh
 printf x >> "$0.count"
@@ -4033,6 +4049,121 @@ exec sleep 30
         assert_eq!(workers.reap(1).await, Err("cleanup_pending"));
         assert!(workers.can_admit());
         assert_eq!(workers.pending_teardowns(), 1);
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_start_uses_one_upstream_connection_and_reuses_ingest_facts_across_joiners() {
+        let (root, workers, principal) = fixture_with_outputs(false, 2).await;
+        std::fs::write(
+            root.path().join("probe"),
+            r#"#!/bin/sh
+prev=""
+for arg do
+    if [ "$prev" = "-i" ]; then
+        printf '%s\n' "$arg" >> "$0.inputs"
+    fi
+    prev="$arg"
+done
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"eng"}}],"format":{"format_name":"mpegts"}}'
+"#,
+        )
+        .unwrap();
+        let req = request(1920);
+        let first = workers
+            .create(&principal, &req, "first", 0)
+            .await
+            .unwrap();
+        assert_eq!(workers.engine.upstream_connections(), 1);
+        assert_eq!(
+            workers.engine.source_upstream_connections(&req.input.url),
+            1
+        );
+        let joined = workers
+            .create(&principal, &request(3840), "joined", 0)
+            .await
+            .unwrap();
+        assert_eq!(joined.job_id, first.job_id);
+        let resized = workers
+            .create(&principal, &request(320), "resized", 0)
+            .await
+            .unwrap();
+        assert_ne!(resized.job_id, first.job_id);
+        assert_eq!(workers.engine.upstream_connections(), 1);
+        assert_eq!(
+            workers.engine.source_upstream_connections(&req.input.url),
+            1
+        );
+        let inputs = std::fs::read_to_string(root.path().join("probe.inputs")).unwrap();
+        let lines: Vec<_> = inputs.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].starts_with("http"));
+        assert!(lines[0].ends_with(".ts"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("encoder.count")).unwrap(),
+            "xxx"
+        );
+        let first_delivery = workers.delivery(&principal, &first, 1).unwrap().unwrap();
+        assert_eq!(first_delivery.video_mode, "copy");
+        assert_eq!(first_delivery.audio_tracks.len(), 1);
+        assert_eq!(first_delivery.selected_audio.unwrap().input_index, 1);
+        let resized_delivery = workers.delivery(&principal, &resized, 1).unwrap().unwrap();
+        assert_eq!(resized_delivery.video_mode, "encode");
+        assert_eq!(resized_delivery.audio_tracks.len(), 1);
+        for viewer in [&first, &joined, &resized] {
+            workers
+                .sessions
+                .lock()
+                .unwrap()
+                .release(&principal, &viewer.id, 2)
+                .unwrap();
+        }
+        workers.reap(3).await.unwrap();
+        assert_eq!(workers.engine.upstream_connections(), 0);
+        assert_eq!(
+            workers.engine.source_upstream_connections(&req.input.url),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("media"))
+                .unwrap()
+                .count(),
+            0
+        );
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_live_ingest_before_first_segment_cleans_up_without_separate_probe() {
+        let (root, workers, principal) = fixture(false).await;
+        std::fs::write(
+            root.path().join("probe"),
+            "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("encoder"),
+            "#!/bin/sh\nprintf 'HTTP error 503 Service Unavailable\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let req = request(1920);
+        assert_eq!(
+            workers.create(&principal, &req, "fail", 0).await.unwrap_err(),
+            "source_preparation_failed"
+        );
+        assert!(!root.path().join("probe.count").exists());
+        assert_eq!(workers.engine.upstream_connections(), 0);
+        assert_eq!(
+            workers.engine.source_upstream_connections(&req.input.url),
+            0
+        );
+        assert_eq!(workers.sessions.lock().unwrap().job_count(), 0);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("media"))
+                .unwrap()
+                .count(),
+            0
+        );
         workers.shutdown().await;
     }
 

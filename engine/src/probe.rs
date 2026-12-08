@@ -24,7 +24,9 @@ struct ProbeFrame {
     top_field_first: Option<u8>,
 }
 
-fn decoded_field_order(bytes: &[u8]) -> Result<Probe, ProbeFailure> {
+pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic";
+
+pub(super) fn decoded_field_order(bytes: &[u8]) -> Result<Probe, ProbeFailure> {
     let mut document: ProbeDocument =
         serde_json::from_slice(bytes).map_err(|_| ProbeFailure::InvalidJson)?;
     for video in document
@@ -56,11 +58,24 @@ fn decoded_field_order(bytes: &[u8]) -> Result<Probe, ProbeFailure> {
     Ok(document.metadata)
 }
 
-fn hls_path(url: &str) -> bool {
+pub(super) fn hls_path(url: &str) -> bool {
     url::Url::parse(url).ok().is_some_and(|url| {
         let path = url.path().to_ascii_lowercase();
         path.ends_with(".m3u8") || path.ends_with(".m3u")
     })
+}
+
+pub(super) fn needs_hls_sanitizer(url: &str, headers: &str) -> bool {
+    let fields = sanitize::header_map(headers);
+    fields
+        .get(crate::NORMALIZE_HLS_HEADER)
+        .is_some_and(|v| v == "1")
+        || (hls_path(url)
+            && fields.keys().any(|name| {
+                name != crate::EGRESS_PROXY_HEADER
+                    && name != crate::VALIDATED_EGRESS_PROXY_HEADER
+                    && name != crate::NORMALIZE_HLS_HEADER
+            }))
 }
 
 fn hls_field_order_missing(probe: &Probe) -> bool {
@@ -106,6 +121,7 @@ pub(super) struct ProbeChild {
     pub(super) child: Option<Child>,
     pub(super) permits: Option<Arc<InputPermits>>,
     pub(super) cleanup_tasks: CleanupTasks,
+    pub(super) upstream: Option<upstream::Upstream>,
 }
 impl ProbeChild {
     pub(super) async fn reap(&mut self) {
@@ -114,6 +130,7 @@ impl ProbeChild {
             let _ = child.wait().await;
         }
         self.child.take();
+        self.upstream.take();
     }
 }
 impl Drop for ProbeChild {
@@ -123,9 +140,11 @@ impl Drop for ProbeChild {
         };
         let _ = child.start_kill();
         let permits = self.permits.take();
+        let upstream = self.upstream.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let task = runtime.spawn(async move {
                 let _ = child.wait().await;
+                drop(upstream);
                 drop(permits);
             });
             let mut tasks = self.cleanup_tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,12 +314,13 @@ impl PlaybackManager {
         .stderr(Stdio::null())
         .kill_on_drop(true);
         let mut child = cmd.spawn().ok()?;
-        let _upstream = self.upstreams.open(url, "seek_probe");
+        let upstream = self.upstreams.open(url, "seek_probe");
         let stdout = child.stdout.take()?;
         let mut owned = ProbeChild {
             child: Some(child),
             permits: Some(permits),
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: Some(upstream),
         };
         let result = timeout(Duration::from_secs(5), async {
             let bytes = probe_output(stdout, 64 * 1024).await.ok()?;
@@ -338,14 +358,12 @@ impl PlaybackManager {
         self.cached_probe_scoped(url, headers, live, permits, None)
             .await
     }
-    pub(super) async fn cached_probe_scoped(
-        &self,
+    pub(super) fn probe_cache_key(
         url: &str,
         headers: &str,
         live: bool,
-        permits: Option<Arc<InputPermits>>,
         scope: Option<&str>,
-    ) -> Option<Arc<Probe>> {
+    ) -> [u8; 32] {
         let mut digest = Sha256::new();
         if let Some(scope) = scope {
             digest.update((scope.len() as u64).to_be_bytes());
@@ -355,15 +373,73 @@ impl PlaybackManager {
         digest.update([0]);
         digest.update(headers.as_bytes());
         digest.update([live as u8]);
-        let key: [u8; 32] = digest.finalize().into();
+        digest.finalize().into()
+    }
+    pub(super) async fn cached_probe_hit(
+        &self,
+        url: &str,
+        headers: &str,
+        live: bool,
+        scope: Option<&str>,
+    ) -> Option<Arc<Probe>> {
+        let key = Self::probe_cache_key(url, headers, live, scope);
         let now = Instant::now();
-        {
-            let mut cache = self.probe_cache.lock().await;
-            prune_probe_cache(&mut cache, now);
-            if let Some(entry) = cache.get(&key) {
-                tracing::info!(live, "Source inspection cache hit");
-                return Some(entry.probe.clone());
+        let mut cache = self.probe_cache.lock().await;
+        prune_probe_cache(&mut cache, now);
+        cache.get(&key).map(|entry| entry.probe.clone())
+    }
+    pub(super) async fn store_probe_cache(
+        &self,
+        url: &str,
+        headers: &str,
+        live: bool,
+        scope: Option<&str>,
+        probe: Arc<Probe>,
+    ) {
+        let key = Self::probe_cache_key(url, headers, live, scope);
+        let now = Instant::now();
+        let mut cache = self.probe_cache.lock().await;
+        prune_probe_cache(&mut cache, now);
+        if cache.len() >= PROBE_CACHE_CAP {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| (Arc::strong_count(&entry.probe) > 1, entry.inserted))
+                .map(|(key, _)| *key)
+            {
+                cache.remove(&oldest);
             }
+        }
+        cache.insert(
+            key,
+            ProbeCacheEntry {
+                probe,
+                inserted: Instant::now(),
+                live,
+            },
+        );
+    }
+    pub(super) async fn evict_probe_cache(
+        &self,
+        url: &str,
+        headers: &str,
+        live: bool,
+        scope: Option<&str>,
+    ) {
+        let key = Self::probe_cache_key(url, headers, live, scope);
+        self.probe_cache.lock().await.remove(&key);
+    }
+    pub(super) async fn cached_probe_scoped(
+        &self,
+        url: &str,
+        headers: &str,
+        live: bool,
+        permits: Option<Arc<InputPermits>>,
+        scope: Option<&str>,
+    ) -> Option<Arc<Probe>> {
+        let key = Self::probe_cache_key(url, headers, live, scope);
+        if let Some(probe) = self.cached_probe_hit(url, headers, live, scope).await {
+            tracing::info!(live, "Source inspection cache hit");
+            return Some(probe);
         }
         let flight = {
             let mut flights = self.probe_flights.lock().await;
@@ -383,25 +459,8 @@ impl PlaybackManager {
         }
         tracing::info!(live, "Source inspection cache miss");
         let probe = Arc::new(self.probe(url, headers, permits).await?);
-        let mut cache = self.probe_cache.lock().await;
-        prune_probe_cache(&mut cache, now);
-        if cache.len() >= PROBE_CACHE_CAP {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, entry)| (Arc::strong_count(&entry.probe) > 1, entry.inserted))
-                .map(|(key, _)| *key)
-            {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(
-            key,
-            ProbeCacheEntry {
-                probe: probe.clone(),
-                inserted: Instant::now(),
-                live,
-            },
-        );
+        self.store_probe_cache(url, headers, live, scope, probe.clone())
+            .await;
         Some(probe)
     }
 
@@ -464,16 +523,7 @@ impl PlaybackManager {
         reduced: bool,
     ) -> Result<Probe, ProbeFailure> {
         let sample_frames = hls_path(url);
-        let fields = sanitize::header_map(headers);
-        let authenticated_hls = fields
-            .get(crate::NORMALIZE_HLS_HEADER)
-            .is_some_and(|v| v == "1")
-            || (sample_frames
-                && fields.keys().any(|name| {
-                    name != crate::EGRESS_PROXY_HEADER
-                        && name != crate::VALIDATED_EGRESS_PROXY_HEADER
-                        && name != crate::NORMALIZE_HLS_HEADER
-                }));
+        let authenticated_hls = needs_hls_sanitizer(url, headers);
         if authenticated_hls {
             // Credentials belong to the HTTP transport, never FFmpeg's global
             // header block (which may otherwise follow cross-origin children).
@@ -548,7 +598,7 @@ impl PlaybackManager {
         let entries = if reduced {
             "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,channels,avg_frame_rate,color_transfer:stream_tags=BPS,BPS-eng"
         } else {
-            "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic"
+            FULL_PROBE_ENTRIES
         };
         let entries = if sample_frames {
             cmd.args([
@@ -580,11 +630,12 @@ impl PlaybackManager {
         ]);
         cmd.stdout(Stdio::piped());
         let child = cmd.spawn().map_err(|_| ProbeFailure::Spawn)?;
-        let _upstream = self.upstreams.open(url, "probe");
+        let upstream = self.upstreams.open(url, "probe");
         let mut owned = ProbeChild {
             child: Some(child),
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: Some(upstream),
         };
         let child = owned.child.as_mut().ok_or(ProbeFailure::Spawn)?;
         let stdout = child.stdout.take().ok_or(ProbeFailure::OutputRead)?;

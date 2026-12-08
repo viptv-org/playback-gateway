@@ -248,19 +248,82 @@ impl PlaybackManager {
         });
         self.initialize().await?;
         let probe_started = Instant::now();
-        let probe = self
-            .cached_probe_scoped(
-                validated.as_str(),
-                &header_block,
-                live,
-                Some(permits.clone()),
-                scope.as_deref(),
-            )
-            .await
-            .ok_or_else(|| {
-                tracing::warn!(live, "Playback source inspection failed");
-                "Could not inspect source video safely; try another stream".to_owned()
-            })?;
+        let (probe, preopened_ingest) = match scope.as_deref().filter(|_| live) {
+            Some(scope_name)
+                if !progressive_request
+                    && caps.direct_hls != Some(false)
+                    && selection.subtitle_track_index.is_none()
+                    && selection.preferred_subtitle_language.is_none() =>
+            {
+                match self
+                    .prepare_live_ingest(scope_name, validated.as_str(), &header_block)
+                    .await?
+                {
+                    ingest::LiveIngestProbe::Ready(ingest) => {
+                        let probe = ingest.probe.clone();
+                        (probe, Some(ingest))
+                    }
+                    ingest::LiveIngestProbe::Fallback => {
+                        let probe = self
+                            .cached_probe_scoped(
+                                validated.as_str(),
+                                &header_block,
+                                live,
+                                Some(permits.clone()),
+                                scope.as_deref(),
+                            )
+                            .await
+                            .ok_or_else(|| {
+                                tracing::warn!(live, "Playback source inspection failed");
+                                "Could not inspect source video safely; try another stream"
+                                    .to_owned()
+                            })?;
+                        (probe, None)
+                    }
+                }
+            }
+            Some(scope_name) => match self
+                .reuse_live_ingest(scope_name, validated.as_str(), &header_block)
+                .await?
+            {
+                Some(ingest) => {
+                    let probe = ingest.probe.clone();
+                    (probe, Some(ingest))
+                }
+                None => {
+                    let probe = self
+                        .cached_probe_scoped(
+                            validated.as_str(),
+                            &header_block,
+                            live,
+                            Some(permits.clone()),
+                            scope.as_deref(),
+                        )
+                        .await
+                        .ok_or_else(|| {
+                            tracing::warn!(live, "Playback source inspection failed");
+                            "Could not inspect source video safely; try another stream".to_owned()
+                        })?;
+                    (probe, None)
+                }
+            },
+            None => {
+                let probe = self
+                    .cached_probe_scoped(
+                        validated.as_str(),
+                        &header_block,
+                        live,
+                        Some(permits.clone()),
+                        scope.as_deref(),
+                    )
+                    .await
+                    .ok_or_else(|| {
+                        tracing::warn!(live, "Playback source inspection failed");
+                        "Could not inspect source video safely; try another stream".to_owned()
+                    })?;
+                (probe, None)
+            }
+        };
         let probe_ms = probe_started.elapsed().as_millis() as u64;
         let shared_scope = scope.clone().filter(|_| {
             live && caps.direct_hls != Some(false) && ingest::replay_indices(&probe).is_some()
@@ -382,6 +445,7 @@ impl PlaybackManager {
                 source: validated.to_string(),
                 headers: header_block,
                 probe: probe.clone(),
+                ingest: preopened_ingest,
                 permits,
                 audio_index: selected_audio.as_ref().map(|s| s.input_index),
                 response: PlaybackResponse {
@@ -795,9 +859,21 @@ impl PlaybackManager {
                 .map_err(|_| "Media storage unavailable".to_owned())?;
             if let Some(scope) = &shared_scope {
                 session.ingest = Some(
-                    self.shared_ingest(scope, validated.as_str(), &header_block, probe.clone())
-                        .await?,
+                    match preopened_ingest.filter(|ingest| ingest.running() && !ingest.stalled()) {
+                        Some(ingest) => ingest,
+                        None => {
+                            self.shared_ingest(
+                                scope,
+                                validated.as_str(),
+                                &header_block,
+                                probe.clone(),
+                            )
+                            .await?
+                        }
+                    },
                 );
+            } else if live {
+                self.upstreams.settle_probe(validated.as_str()).await;
             }
             let accel = if copy_video {
                 hardware::Accel::default()
