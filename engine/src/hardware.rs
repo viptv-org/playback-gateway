@@ -10,6 +10,8 @@ use super::*;
 /// proves a tone-mapping path. Generated with:
 /// `ffmpeg -f lavfi -i "testsrc2=size=128x128:rate=24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv" -frames:v 2 -c:v libx265 -preset ultrafast -x265-params "profile=main10:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400:keyint=24:info=0:qp=40" -f hevc hdr10-probe.hevc`
 const HDR10_PROBE: &[u8] = include_bytes!("../assets/hdr10-probe.hevc");
+const PQ_MOBIUS_LUT: &[u8] = include_bytes!("../assets/pq-mobius-33.cube");
+const PQ_MOBIUS_LUT_NAME: &str = "pq-mobius-33.cube";
 
 /// Intel VPP HDR10 -> BT.709. The brightness lift before tone mapping is
 /// Jellyfin's default (VppTonemappingBrightness = 16): without it the iHD
@@ -188,16 +190,67 @@ pub(super) fn device_args(cmd: &mut Command, device: &std::path::Path) {
         .args(["-filter_hw_device", "viptv"]);
 }
 
-/// Preserve the CPU tone mapper's linear-light resize and color transforms.
-/// QSV surfaces need one explicit download in their native bit depth; uploading
-/// the converted SDR frames reuses the existing bounded encoder frame pool.
-pub(super) fn qsv_hdr_filter(video: &ProbeStream, software: &str) -> String {
+pub(super) async fn ensure_pq_mobius_lut(root: &std::path::Path) -> Option<PathBuf> {
+    let dir = root.join(".luts");
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    let path = dir.join(PQ_MOBIUS_LUT_NAME);
+    if tokio::fs::metadata(&path)
+        .await
+        .ok()
+        .is_some_and(|meta| meta.len() == PQ_MOBIUS_LUT.len() as u64)
+        && tokio::fs::read(&path).await.ok().as_deref() == Some(PQ_MOBIUS_LUT)
+    {
+        return Some(path);
+    }
+    let tmp = dir.join(format!("{PQ_MOBIUS_LUT_NAME}.{}.tmp", Uuid::new_v4()));
+    if tokio::fs::write(&tmp, PQ_MOBIUS_LUT).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    if tokio::fs::rename(&tmp, &path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    Some(path)
+}
+
+fn escape_filter_path(path: &std::path::Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            ':' => escaped.push_str(r"\:"),
+            '\'' => escaped.push_str(r"'\\\''"),
+            _ => escaped.push(ch),
+        }
+    }
+    Some(escaped)
+}
+
+pub(super) fn qsv_hdr_filter(
+    video: &ProbeStream,
+    width: u32,
+    height: u32,
+    hdr_transfer: Option<&str>,
+    lut_path: Option<&std::path::Path>,
+) -> String {
+    let (w, h) = fit(video, width, height);
+    if hdr_transfer == Some("smpte2084") {
+        if let Some(escaped) = lut_path.and_then(escape_filter_path) {
+            return format!(
+                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+            );
+        }
+    }
     let format = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
         "p010le"
     } else {
         "nv12"
     };
-    format!("hwdownload,format={format},{software},format=nv12,hwupload=extra_hw_frames=64")
+    format!(
+        "vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format},zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64"
+    )
 }
 
 pub(super) fn vaapi_device_args(cmd: &mut Command, device: &std::path::Path, decode: bool) {
@@ -446,17 +499,57 @@ mod tests {
     };
 
     #[test]
-    fn qsv_hdr_download_preserves_bit_depth_and_existing_color_filter_order() {
+    fn qsv_hdr_uses_lut3d_for_pq_and_prescaled_zscale_for_hlg_or_fallback() {
+        let video_10bit = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":1600}),
+        );
+        let lut = std::path::Path::new("/tmp/a:b'c\\d/pq-mobius-33.cube");
+        let pq_lut = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut));
+        assert_eq!(
+            pq_lut,
+            r"vpp_qsv=w=1920:h=800:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='/tmp/a\:b'\\\''c\\d/pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+        );
+        assert_eq!(pq_lut.matches("hwdownload").count(), 1);
+        assert_eq!(pq_lut.matches("hwupload").count(), 1);
+
+        let hlg = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("arib-std-b67"), Some(lut));
+        assert_eq!(
+            hlg,
+            "vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64"
+        );
+
         for (pix_fmt, download) in [("yuv420p10le", "p010le"), ("yuv420p", "nv12")] {
             let video = stream(
                 serde_json::json!({"codec_name":"hevc","pix_fmt":pix_fmt,"width":3840,"height":2160}),
             );
-            let software = "zscale=transfer=linear,format=gbrpf32le,zscale=w=1920:h=1080,tonemap=mobius,format=yuv420p";
-            let filter = qsv_hdr_filter(&video, software);
-            assert_eq!(filter, format!("hwdownload,format={download},{software},format=nv12,hwupload=extra_hw_frames=64"));
+            let filter = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), None);
+            assert_eq!(
+                filter,
+                format!("vpp_qsv=w=1920:h=1080:format={download}:scale_mode=low_power,hwdownload,format={download},zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64")
+            );
             assert_eq!(filter.matches("hwdownload").count(), 1);
             assert_eq!(filter.matches("hwupload").count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn pq_mobius_lut_materializes_atomically_and_repairs_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let path = ensure_pq_mobius_lut(root.path()).await.unwrap();
+        assert_eq!(path, root.path().join(".luts").join("pq-mobius-33.cube"));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), PQ_MOBIUS_LUT);
+        let digest: String = Sha256::digest(PQ_MOBIUS_LUT)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "8473f182d50b792f5f9301de41e1872717f2ff69f9436faf16b3169959a60af5"
+        );
+        tokio::fs::write(&path, b"corrupted").await.unwrap();
+        let repaired = ensure_pq_mobius_lut(root.path()).await.unwrap();
+        assert_eq!(repaired, path);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), PQ_MOBIUS_LUT);
     }
     #[test]
     fn hardware_never_overrides_copy_and_preserves_complex_filters() {
