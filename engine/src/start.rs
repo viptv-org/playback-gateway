@@ -626,6 +626,13 @@ impl PlaybackManager {
         let video = probe.video()?;
         let width = width.min(hls::display_width(video).unwrap_or(width)) / 2 * 2;
         let height = height.min(video.height.unwrap_or(height)) / 2 * 2;
+        let hdr_kind = probe.hdr_kind()?;
+        if !receiver_copy && hdr_kind == HdrKind::DolbyVisionOnly {
+            return Err(
+                "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
+                    .into(),
+            );
+        }
         let hdr_transfer = probe.hdr_transfer()?;
         let hdr = hdr_transfer.is_some();
         let interlaced = probe.interlaced();
@@ -685,7 +692,7 @@ impl PlaybackManager {
             && direct_format(&probe, &caps, selected_input, &selection) == Some("hls");
         let hevc_copy = native_hevc_copy
             || (continuous || live && caps.browser.as_ref().is_some_and(|b| b.fmp4))
-                && !hdr
+                && hdr_kind == HdrKind::Sdr
                 && !interlaced
                 && video.codec_name.as_deref() == Some("hevc")
                 && matches!(video.profile.as_deref(), Some("Main" | "Main 10"))
@@ -748,6 +755,12 @@ impl PlaybackManager {
         let position = seek_origin.unwrap_or(position);
         let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
         let copy_video = copy_eligible && !rate_limited;
+        if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {
+            return Err(
+                "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
+                    .into(),
+            );
+        }
         if rate_limited {
             tracing::info!(video_bit_rate, limit = hls::HLS_VOD_COPY_MAX_BIT_RATE,
                 "High-rate VOD uses bounded encoding to fit the HLS cache");
@@ -1015,7 +1028,10 @@ impl PlaybackManager {
                 }
                 if copy_video {
                     cmd.args(["-c:v", "copy"]);
-                    if hevc_copy && (continuous_output || fmp4_hls) {
+                    if hevc_copy
+                        && (continuous_output || fmp4_hls)
+                        && !(receiver_copy && hdr_kind == HdrKind::DolbyVisionOnly && fmp4_hls)
+                    {
                         cmd.args(["-tag:v", "hvc1"]);
                     }
                 } else {

@@ -1096,24 +1096,42 @@ exec sleep 30
             "ten_bit": true,
             "hdr": true,
             "video": [
-                {"codec": "h264", "max_width": 1920, "max_height": 1080, "ten_bit": false, "hdr": false},
-                {"codec": "hevc", "max_width": 3840, "max_height": 2160, "ten_bit": true, "hdr": true}
+                {"codec": "h264", "max_width": 1920, "max_height": 1080, "ten_bit": false, "hdr": false, "max_level": 42},
+                {"codec": "hevc", "max_width": 3840, "max_height": 2160, "ten_bit": true, "hdr": true, "hdr_formats": ["hdr10", "dolby_vision"], "max_level": 153}
             ]
         });
 
-        for (case, url, probe_json, expected_video_mode, expected_scale) in [
+        for (case, url, probe_json, expected_video_mode, expected_scale, expected_hvc1) in [
             (
                 "4k-h264-scales-to-1080p",
                 "https://fixture.invalid/cast-4k-h264.mkv",
                 r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":3840,"height":2160,"pix_fmt":"yuv420p","profile":"High","level":51,"avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"duration":"180","format_name":"matroska,webm"}}"#,
                 "encode",
                 true,
+                false,
+            ),
+            (
+                "1080p-h264-level-51-above-max-level-42-encodes",
+                "https://fixture.invalid/cast-1080p-h264-l51.mkv",
+                r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p","profile":"High","level":51,"avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"duration":"180","format_name":"matroska,webm"}}"#,
+                "encode",
+                true,
+                false,
             ),
             (
                 "4k-hevc-hdr-copies",
                 "https://fixture.invalid/cast-4k-hevc.mkv",
                 r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","profile":"Main 10","level":153,"color_transfer":"smpte2084","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"duration":"180","format_name":"matroska,webm"}}"#,
                 "copy",
+                false,
+                true,
+            ),
+            (
+                "4k-hevc-dv5-copies-without-hvc1",
+                "https://fixture.invalid/cast-4k-dv5.mkv",
+                r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","profile":"Main 10","level":153,"avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive","side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5,"dv_bl_signal_compatibility_id":0}]},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"duration":"180","format_name":"matroska,webm"}}"#,
+                "copy",
+                false,
                 false,
             ),
         ] {
@@ -1154,7 +1172,7 @@ exec sleep 30
                 assert!(args.contains("min(iw,1920)"), "{case}: {args}");
                 assert!(args.contains("min(ih,1080)"), "{case}: {args}");
             } else {
-                assert!(args.contains("-tag:v\nhvc1\n"), "{case}: {args}");
+                assert_eq!(args.contains("-tag:v\nhvc1\n"), expected_hvc1, "{case}: {args}");
             }
             let id = created["id"].as_str().unwrap();
             let (status, _, _) =
@@ -1163,33 +1181,46 @@ exec sleep 30
             workers.reap(now().unwrap() + 16).await.unwrap();
         }
 
-        let invalid = json!({
-            "namespace": "fixture",
-            "input": {"url": "https://fixture.invalid/bad.mkv", "live": false},
-            "output": {
-                "protocol": "hls",
-                "video_codecs": ["h264", "hevc"],
-                "audio_codecs": ["aac"],
-                "max_width": 3840,
-                "max_height": 2160,
-                "audio_track": null,
-                "subtitle_track": null,
-                "receiver": {
-                    "video": [{"codec": "hevc", "max_height": 2160, "ten_bit": false, "hdr": true}]
-                }
-            },
-            "position_seconds": 0
-        });
-        let (status, _, _) = call(
-            &app,
-            "POST",
-            "/v1/sessions",
-            &key,
-            Some("invalid-receiver"),
-            invalid.to_string(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for (case, bad_receiver) in [
+            (
+                "invalid-receiver-hdr-without-ten-bit",
+                json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": false, "hdr": true}]}),
+            ),
+            (
+                "invalid-receiver-hdr-formats-without-ten-bit",
+                json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": false, "hdr_formats": ["hdr10"]}]}),
+            ),
+            (
+                "invalid-receiver-max-level",
+                json!({"video": [{"codec": "h264", "max_height": 1080, "max_level": 5}]}),
+            ),
+        ] {
+            let invalid = json!({
+                "namespace": "fixture",
+                "input": {"url": "https://fixture.invalid/bad.mkv", "live": false},
+                "output": {
+                    "protocol": "hls",
+                    "video_codecs": ["h264", "hevc"],
+                    "audio_codecs": ["aac"],
+                    "max_width": 3840,
+                    "max_height": 2160,
+                    "audio_track": null,
+                    "subtitle_track": null,
+                    "receiver": bad_receiver
+                },
+                "position_seconds": 0
+            });
+            let (status, _, _) = call(
+                &app,
+                "POST",
+                "/v1/sessions",
+                &key,
+                Some(case),
+                invalid.to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+        }
         workers.shutdown().await;
     }
 }

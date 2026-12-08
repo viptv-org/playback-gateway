@@ -12,6 +12,22 @@ pub(super) struct Probe {
     #[serde(skip)]
     pub(super) disguised_hls: bool,
 }
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ProbeSideData {
+    pub(super) side_data_type: Option<String>,
+    pub(super) dv_profile: Option<u8>,
+    pub(super) dv_bl_signal_compatibility_id: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HdrKind {
+    Sdr,
+    Hdr10,
+    Hlg,
+    DolbyVisionOnly,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ProbeStream {
     pub(super) index: Option<u32>,
@@ -35,6 +51,8 @@ pub(super) struct ProbeStream {
     pub(super) r_frame_rate: Option<String>,
     pub(super) color_transfer: Option<String>,
     pub(super) field_order: Option<String>,
+    #[serde(default)]
+    pub(super) side_data_list: Vec<ProbeSideData>,
 }
 /// ffprobe prints `level` as a signed integer and uses -99 for "unknown", which
 /// every embedded cover picture reports. Reading it as unsigned failed the whole
@@ -318,6 +336,28 @@ impl Probe {
             .as_deref()
             .filter(|transfer| matches!(*transfer, "smpte2084" | "arib-std-b67")))
     }
+    pub(super) fn hdr_kind(&self) -> Result<HdrKind, String> {
+        let video = self.video()?;
+        let dovi = video.side_data_list.iter().find(|item| {
+            item.side_data_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("DOVI configuration record"))
+        });
+        if dovi.is_some_and(|item| item.dv_profile == Some(5)) {
+            return Ok(HdrKind::DolbyVisionOnly);
+        }
+        if video.color_transfer.as_deref() == Some("smpte2084")
+            || dovi.is_some_and(|item| item.dv_bl_signal_compatibility_id == Some(1))
+        {
+            return Ok(HdrKind::Hdr10);
+        }
+        if video.color_transfer.as_deref() == Some("arib-std-b67")
+            || dovi.is_some_and(|item| item.dv_bl_signal_compatibility_id == Some(4))
+        {
+            return Ok(HdrKind::Hlg);
+        }
+        Ok(HdrKind::Sdr)
+    }
     pub(super) fn duration(&self) -> Option<f64> {
         let v = &self.format["duration"];
         v.as_f64()
@@ -366,7 +406,7 @@ impl Probe {
         self.compatible_video(width, height, H264_COPY_LEVEL) && self.compatible_audio_stream(audio)
     }
     pub(super) fn compatible_video(&self, width: u32, height: u32, max_h264_level: u32) -> bool {
-        if self.interlaced() || !matches!(self.hdr_transfer(), Ok(None)) {
+        if self.interlaced() || !matches!(self.hdr_kind(), Ok(HdrKind::Sdr)) {
             return false;
         }
         let Ok(video) = self.video() else {
@@ -394,7 +434,11 @@ impl Probe {
         let Some(limit) = receiver.video_limit("h264", width, height) else {
             return false;
         };
-        self.compatible_video(limit.max_width, limit.max_height, H264_COPY_LEVEL)
+        let max_level = limit
+            .max_level
+            .unwrap_or(H264_COPY_LEVEL)
+            .min(H264_COPY_LEVEL);
+        self.compatible_video(limit.max_width, limit.max_height, max_level)
     }
     pub(super) fn receiver_video(
         &self,
@@ -403,7 +447,7 @@ impl Probe {
         width: u32,
         height: u32,
     ) -> bool {
-        let (Ok(video), Ok(hdr)) = (self.video(), self.hdr_transfer()) else {
+        let (Ok(video), Ok(hdr_kind)) = (self.video(), self.hdr_kind()) else {
             return false;
         };
         let Some(codec) = video.codec_name.as_deref() else {
@@ -412,6 +456,15 @@ impl Probe {
         let Some(limit) = receiver.video_limit(codec, width, height) else {
             return false;
         };
+        let hdr_ok = match hdr_kind {
+            HdrKind::Sdr => true,
+            HdrKind::Hdr10 => limit.hdr10 || limit.dolby_vision,
+            HdrKind::Hlg => limit.hlg,
+            HdrKind::DolbyVisionOnly => limit.dolby_vision,
+        };
+        let level_ok = limit
+            .max_level
+            .is_none_or(|max_level| video.level.is_some_and(|l| l > 0 && l <= max_level));
         let ten_bit = video.pix_fmt.as_deref() == Some("yuv420p10le");
         let profile = match codec {
             "hevc" => matches!(video.profile.as_deref(), Some("Main" | "Main 10")),
@@ -421,7 +474,8 @@ impl Probe {
         };
         profile
             && !self.interlaced()
-            && (hdr.is_none() || limit.hdr)
+            && hdr_ok
+            && level_ok
             && (video.pix_fmt.as_deref() == Some("yuv420p") || ten_bit && limit.ten_bit)
             && direct_gate::declared_codec(declared, Some(codec))
             && conservative_frame_rate(video.avg_frame_rate.as_deref())

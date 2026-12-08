@@ -210,6 +210,10 @@ pub struct ReceiverVideo {
     pub ten_bit: bool,
     #[serde(default)]
     pub hdr: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hdr_formats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_level: Option<u32>,
 }
 
 fn valid_codec_name(codec: &str) -> bool {
@@ -241,9 +245,22 @@ impl Receiver {
                     .is_some_and(|width| !(2..=16384).contains(&width))
                 || !(2..=16384).contains(&entry.max_height)
                 || (entry.hdr && !entry.ten_bit)
+                || entry.hdr_formats.len() > 8
+                || (!entry.hdr_formats.is_empty() && !entry.ten_bit)
+                || entry
+                    .max_level
+                    .is_some_and(|level| !(10..=255).contains(&level))
                 || !seen.insert(canonical_video_codec(&entry.codec))
             {
                 return Err("invalid_output");
+            }
+            let mut seen_hdr = std::collections::BTreeSet::new();
+            for format in &entry.hdr_formats {
+                if !matches!(format.as_str(), "hdr10" | "hlg" | "dolby_vision")
+                    || !seen_hdr.insert(format.as_str())
+                {
+                    return Err("invalid_output");
+                }
             }
         }
         Ok(())
@@ -518,6 +535,82 @@ mod tests {
             .is_err());
         value["conversion"] = serde_json::json!("shell-command");
         assert!(serde_json::from_value::<Output>(value).is_err());
+    }
+    #[test]
+    fn receiver_video_hdr_formats_and_max_level_validation() {
+        let base = serde_json::json!({
+            "protocol": "hls",
+            "video_codecs": ["h264", "hevc"],
+            "audio_codecs": ["aac"],
+            "max_width": 3840,
+            "max_height": 2160,
+            "audio_track": null,
+            "subtitle_track": null
+        });
+
+        // Explicit hdr_formats with ten_bit: true (even when legacy hdr is false) and max_level bounds.
+        for receiver in [
+            serde_json::json!({
+                "video": [
+                    {"codec": "h264", "max_width": 1920, "max_height": 1080, "max_level": 42},
+                    {"codec": "hevc", "max_width": 3840, "max_height": 2160, "ten_bit": true, "hdr_formats": ["hdr10"], "max_level": 153}
+                ]
+            }),
+            serde_json::json!({
+                "video": [
+                    {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["hdr10", "hlg", "dolby_vision"], "max_level": 10}
+                ]
+            }),
+            serde_json::json!({
+                "video": [
+                    {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": true, "max_level": 255}
+                ]
+            }),
+            // Backwards compatibility with flat receiver hdr: true.
+            serde_json::json!({"ten_bit": true, "hdr": true}),
+        ] {
+            let mut value = base.clone();
+            value["receiver"] = receiver;
+            let output: Output = serde_json::from_value(value).unwrap();
+            assert!(output.validate().is_ok(), "{output:?}");
+        }
+
+        // Empty hdr_formats and None max_level are omitted when serialized.
+        let mut legacy = base.clone();
+        legacy["receiver"] = serde_json::json!({
+            "video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": true}]
+        });
+        let legacy_output: Output = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_output.validate().is_ok());
+        let serialized = serde_json::to_string(&legacy_output).unwrap();
+        assert!(!serialized.contains("hdr_formats"), "{serialized}");
+        assert!(!serialized.contains("max_level"), "{serialized}");
+
+        // Invalid hdr_formats and max_level combinations.
+        for bad_receiver in [
+            // hdr_formats requires ten_bit: true
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": false, "hdr_formats": ["hdr10"]}]}),
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "hdr_formats": ["dolby_vision"]}]}),
+            // Unknown or wrong-case format names
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["hdr10+"]}]}),
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["HDR10"]}]}),
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["dv"]}]}),
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": [""]}]}),
+            // Duplicate formats
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["hdr10", "hdr10"]}]}),
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["hlg", "dolby_vision", "hlg"]}]}),
+            // Length > 8
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr_formats": ["hdr10", "hlg", "dolby_vision", "a", "b", "c", "d", "e", "f"]}]}),
+            // max_level outside 10..=255
+            serde_json::json!({"video": [{"codec": "h264", "max_height": 1080, "max_level": 0}]}),
+            serde_json::json!({"video": [{"codec": "h264", "max_height": 1080, "max_level": 9}]}),
+            serde_json::json!({"video": [{"codec": "hevc", "max_height": 2160, "max_level": 256}]}),
+        ] {
+            let mut value = base.clone();
+            value["receiver"] = bad_receiver.clone();
+            let output: Output = serde_json::from_value(value).unwrap();
+            assert_eq!(output.validate(), Err("invalid_output"), "{bad_receiver}");
+        }
     }
     #[test]
     fn sensitive_inputs_never_appear_in_debug() {

@@ -33,6 +33,8 @@ fn video_limit(
         max_height,
         ten_bit,
         hdr,
+        hdr_formats: Vec::new(),
+        max_level: None,
     }
 }
 
@@ -288,6 +290,184 @@ fn direct_format_respects_receiver_per_codec_limits() {
         direct_format(&h264_4k_mp4, &flat_caps, h264_4k_mp4.streams.get(1), &selection),
         Some("mp4")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_without_hvc1_tag() {
+    use std::os::unix::fs::PermissionsExt;
+    let audio = serde_json::json!({"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2});
+    let dv5_video = serde_json::json!({
+        "index": 0, "codec_type": "video", "codec_name": "hevc",
+        "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le",
+        "profile": "Main 10", "level": 153,
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+        "field_order": "progressive",
+        "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]
+    });
+    let dv81_video = serde_json::json!({
+        "index": 0, "codec_type": "video", "codec_name": "hevc",
+        "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le",
+        "profile": "Main 10", "level": 153, "color_transfer": "smpte2084",
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+        "field_order": "progressive",
+        "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 1}]
+    });
+
+    let hdr10_only_receiver = Receiver {
+        ten_bit: true,
+        hdr: false,
+        video: vec![ReceiverVideo {
+            codec: "hevc".into(),
+            max_width: Some(3840),
+            max_height: 2160,
+            ten_bit: true,
+            hdr: false,
+            hdr_formats: names(&["hdr10", "hlg"]),
+            max_level: Some(153),
+        }],
+    };
+    let dv_receiver = Receiver {
+        ten_bit: true,
+        hdr: false,
+        video: vec![ReceiverVideo {
+            codec: "hevc".into(),
+            max_width: Some(3840),
+            max_height: 2160,
+            ten_bit: true,
+            hdr: false,
+            hdr_formats: names(&["hdr10", "dolby_vision"]),
+            max_level: Some(153),
+        }],
+    };
+
+    // 1. DV Profile 5 without a Dolby Vision receiver must fail with a clear error instead of tone-mapping.
+    for receiver in [
+        None,
+        Some(hdr10_only_receiver.clone()),
+        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new() }),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let facts = serde_json::json!({
+            "streams": [dv5_video.clone(), audio.clone()],
+            "format": {"duration": "180", "format_name": "matroska,webm"}
+        });
+        let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
+        let caps = Capabilities {
+            direct_play: true,
+            direct_mp4: Some(false),
+            direct_hls: Some(true),
+            max_width: 3840,
+            max_height: 2160,
+            hevc: true,
+            hevc_sdr: true,
+            direct_video_codecs: Some(names(&["h264", "hevc"])),
+            direct_audio_codecs: Some(names(&["aac"])),
+            receiver,
+            ..Capabilities::default()
+        };
+        let error = match manager
+            .prepare_with_selection(
+                "https://fixture.invalid/dv5.mkv".into(),
+                HashMap::new(),
+                0.0,
+                Some(caps),
+                false,
+                false,
+                None,
+                TrackSelection::default(),
+            )
+            .await
+        {
+            Ok(_) => panic!("DV Profile 5 without DV receiver must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
+        );
+    }
+
+    // 2. DV Profile 5 with a DV receiver copies into fMP4 HLS without forcing `-tag:v hvc1`;
+    //    DV Profile 8.1 with an HDR10-only receiver copies into fMP4 HLS WITH `-tag:v hvc1`.
+    for (case, video, receiver, expect_hvc1_tag) in [
+        ("dv5-copies-without-hvc1", dv5_video, dv_receiver, false),
+        ("dv81-copies-with-hvc1", dv81_video, hdr10_only_receiver, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let facts = serde_json::json!({
+            "streams": [video, audio.clone()],
+            "format": {"duration": "180", "format_name": "matroska,webm"}
+        });
+        let probe_bin = root.path().join("probe");
+        std::fs::write(&probe_bin, format!("#!/bin/sh\nprintf '%s' '{facts}'\n")).unwrap();
+        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let args_file = root.path().join("ffmpeg.args");
+        let ffmpeg_bin = root.path().join("ffmpeg");
+        std::fs::write(
+            &ffmpeg_bin,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+for last do :; done
+dir=${{last%/*}}
+printf 'init' > "$dir/init.mp4"
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.mp4"\n' > "$last.tmp"
+for n in 000000000 000000001; do
+    printf 'fixture' > "$dir/segment-$n.m4s"
+    printf '#EXTINF:2,\nsegment-%s.m4s\n' "$n" >> "$last.tmp"
+done
+mv "$last.tmp" "$last"
+exec sleep 30
+"#,
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ffmpeg_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manager = PlaybackManager::new(Config {
+            ffmpeg: ffmpeg_bin,
+            ffprobe: probe_bin,
+            root: root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        });
+        let caps = Capabilities {
+            direct_play: true,
+            direct_mp4: Some(false),
+            direct_hls: Some(true),
+            max_width: 3840,
+            max_height: 2160,
+            hevc: true,
+            hevc_sdr: true,
+            direct_video_codecs: Some(names(&["h264", "hevc"])),
+            direct_audio_codecs: Some(names(&["aac"])),
+            receiver: Some(receiver),
+            ..Capabilities::default()
+        };
+        let response = manager
+            .start_with_selection(
+                format!("https://fixture.invalid/{case}.mkv"),
+                HashMap::new(),
+                0.0,
+                Some(caps),
+                false,
+                false,
+                None,
+                TrackSelection::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.video_mode, "copy", "{case}");
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains("-c:v\ncopy\n"), "{case}: {args}");
+        assert_eq!(
+            args.contains("-tag:v\nhvc1\n"),
+            expect_hvc1_tag,
+            "{case}: {args}"
+        );
+        manager.stop(&response.id).await;
+    }
 }
 
 #[cfg(unix)]

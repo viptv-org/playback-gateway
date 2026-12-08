@@ -53,14 +53,21 @@ pub struct ReceiverVideo {
     pub ten_bit: bool,
     #[serde(default)]
     pub hdr: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hdr_formats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_level: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VideoLimit {
     pub(super) max_width: u32,
     pub(super) max_height: u32,
+    pub(super) max_level: Option<u32>,
     pub(super) ten_bit: bool,
-    pub(super) hdr: bool,
+    pub(super) hdr10: bool,
+    pub(super) hlg: bool,
+    pub(super) dolby_vision: bool,
 }
 
 fn canonical_video_codec(codec: &str) -> String {
@@ -86,11 +93,15 @@ impl Receiver {
         fallback_height: u32,
     ) -> Option<VideoLimit> {
         if self.video.is_empty() {
+            let legacy_hdr = self.hdr && self.ten_bit;
             return Some(VideoLimit {
                 max_width: fallback_width / 2 * 2,
                 max_height: fallback_height / 2 * 2,
+                max_level: None,
                 ten_bit: self.ten_bit,
-                hdr: self.hdr && self.ten_bit,
+                hdr10: legacy_hdr,
+                hlg: legacy_hdr,
+                dolby_vision: false,
             });
         }
         let target = canonical_video_codec(codec);
@@ -100,11 +111,24 @@ impl Receiver {
             .find(|entry| canonical_video_codec(&entry.codec) == target)?;
         let max_width = entry.effective_width() / 2 * 2;
         let max_height = entry.max_height / 2 * 2;
+        let (hdr10, hlg, dolby_vision) = if !entry.ten_bit {
+            (false, false, false)
+        } else if !entry.hdr_formats.is_empty() {
+            let has = |name: &str| entry.hdr_formats.iter().any(|format| format == name);
+            (has("hdr10"), has("hlg"), has("dolby_vision"))
+        } else if entry.hdr {
+            (true, true, false)
+        } else {
+            (false, false, false)
+        };
         (max_width >= 2 && max_height >= 2).then_some(VideoLimit {
             max_width,
             max_height,
+            max_level: entry.max_level,
             ten_bit: entry.ten_bit,
-            hdr: entry.hdr && entry.ten_bit,
+            hdr10,
+            hlg,
+            dolby_vision,
         })
     }
 

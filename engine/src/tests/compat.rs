@@ -670,3 +670,272 @@ fn provider_audio_ordinal_is_not_an_absolute_stream_id_and_never_falls_back() {
     )
     .is_none());
 }
+
+#[test]
+fn hdr_kind_classifies_dolby_vision_profiles_hdr10_hlg_and_sdr() {
+    let make_probe = |video: serde_json::Value| -> Probe {
+        serde_json::from_value(serde_json::json!({
+            "streams": [video],
+            "format": {"format_name": "matroska,webm"}
+        }))
+        .unwrap()
+    };
+
+    // Standard SDR and 10-bit SDR anime.
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p"
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Sdr
+    );
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "color_transfer": "bt709"
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Sdr
+    );
+
+    // HDR10 and HLG via transfer.
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "color_transfer": "smpte2084"
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Hdr10
+    );
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "color_transfer": "arib-std-b67"
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Hlg
+    );
+
+    // DV Profile 5 (proprietary ICtCp, no HDR10/SDR base layer) — even if smpte2084 is tagged.
+    for side_data_type in ["DOVI configuration record", "dovi configuration record"] {
+        assert_eq!(
+            make_probe(serde_json::json!({
+                "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+                "side_data_list": [{"side_data_type": side_data_type, "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]
+            }))
+            .hdr_kind()
+            .unwrap(),
+            HdrKind::DolbyVisionOnly
+        );
+    }
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "color_transfer": "smpte2084",
+            "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5}]
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::DolbyVisionOnly
+    );
+
+    // DV Profile 7 (UHD Blu-ray HDR10 base layer) and Profile 8.1 (HDR10 BL, even without color_transfer).
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "color_transfer": "smpte2084",
+            "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 7, "dv_bl_signal_compatibility_id": 6}]
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Hdr10
+    );
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 1}]
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Hdr10
+    );
+
+    // DV Profile 8.4 (HLG base layer, even without color_transfer).
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le",
+            "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 4}]
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Hlg
+    );
+
+    // DOVI side data without dv_profile or compatibility ID remains SDR (backwards compatible).
+    assert_eq!(
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "hevc",
+            "side_data_list": [{"side_data_type": "DOVI configuration record"}]
+        }))
+        .hdr_kind()
+        .unwrap(),
+        HdrKind::Sdr
+    );
+
+    // compatible_video() rejects DV Profile 5 even if an H.264 stream somehow carries it.
+    let h264_dv5 = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "h264", "profile": "High", "level": 41,
+        "pix_fmt": "yuv420p", "width": 1920, "height": 1080,
+        "avg_frame_rate": "24/1", "r_frame_rate": "24/1",
+        "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5}]
+    }));
+    assert!(!h264_dv5.compatible_video(1920, 1080, H264_COPY_LEVEL));
+}
+
+#[test]
+fn receiver_gates_hdr_formats_dolby_vision_and_per_codec_levels() {
+    let make_probe = |video: serde_json::Value| -> Probe {
+        serde_json::from_value(serde_json::json!({
+            "streams": [video],
+            "format": {"format_name": "matroska,webm"}
+        }))
+        .unwrap()
+    };
+    let declared = vec!["h264".to_owned(), "hevc".to_owned()];
+
+    let hevc_10bit_sdr = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "level": 153,
+        "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160,
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001"
+    }));
+    let hevc_hdr10 = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "level": 153,
+        "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160, "color_transfer": "smpte2084",
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001"
+    }));
+    let hevc_hlg = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "level": 153,
+        "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160, "color_transfer": "arib-std-b67",
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001"
+    }));
+    let hevc_dv81 = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "level": 153,
+        "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160, "color_transfer": "smpte2084",
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+        "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 1}]
+    }));
+    let hevc_dv5 = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "level": 153,
+        "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160,
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+        "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]
+    }));
+    let hevc_level_52 = make_probe(serde_json::json!({
+        "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "level": 156,
+        "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160, "color_transfer": "smpte2084",
+        "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001"
+    }));
+
+    let mk_receiver = |hdr: bool, ten_bit: bool, hdr_formats: &[&str], max_level: Option<u32>| Receiver {
+        ten_bit,
+        hdr,
+        video: vec![ReceiverVideo {
+            codec: "hevc".into(),
+            max_width: Some(3840),
+            max_height: 2160,
+            ten_bit,
+            hdr,
+            hdr_formats: hdr_formats.iter().map(|s| (*s).to_owned()).collect(),
+            max_level,
+        }],
+    };
+
+    // HDR10-only receiver: accepts 10-bit SDR, HDR10, DV 8.1; rejects HLG and DV Profile 5.
+    let hdr10_only = mk_receiver(false, true, &["hdr10"], Some(153));
+    assert!(hevc_10bit_sdr.receiver_video(&hdr10_only, &declared, 3840, 2160));
+    assert!(hevc_hdr10.receiver_video(&hdr10_only, &declared, 3840, 2160));
+    assert!(hevc_dv81.receiver_video(&hdr10_only, &declared, 3840, 2160));
+    assert!(!hevc_hlg.receiver_video(&hdr10_only, &declared, 3840, 2160));
+    assert!(!hevc_dv5.receiver_video(&hdr10_only, &declared, 3840, 2160));
+    assert!(!hevc_level_52.receiver_video(&hdr10_only, &declared, 3840, 2160));
+
+    // HLG-only receiver: accepts 10-bit SDR and HLG; rejects HDR10, DV 8.1, DV Profile 5.
+    let hlg_only = mk_receiver(false, true, &["hlg"], Some(153));
+    assert!(hevc_10bit_sdr.receiver_video(&hlg_only, &declared, 3840, 2160));
+    assert!(hevc_hlg.receiver_video(&hlg_only, &declared, 3840, 2160));
+    assert!(!hevc_hdr10.receiver_video(&hlg_only, &declared, 3840, 2160));
+    assert!(!hevc_dv81.receiver_video(&hlg_only, &declared, 3840, 2160));
+    assert!(!hevc_dv5.receiver_video(&hlg_only, &declared, 3840, 2160));
+
+    // Dolby Vision receiver: accepts SDR, HDR10, DV 8.1, DV Profile 5; rejects HLG unless listed.
+    let dv_receiver = mk_receiver(false, true, &["dolby_vision"], Some(153));
+    assert!(hevc_10bit_sdr.receiver_video(&dv_receiver, &declared, 3840, 2160));
+    assert!(hevc_hdr10.receiver_video(&dv_receiver, &declared, 3840, 2160));
+    assert!(hevc_dv81.receiver_video(&dv_receiver, &declared, 3840, 2160));
+    assert!(hevc_dv5.receiver_video(&dv_receiver, &declared, 3840, 2160));
+    assert!(!hevc_hlg.receiver_video(&dv_receiver, &declared, 3840, 2160));
+
+    // 10-bit SDR anime receiver (ten_bit: true, no HDR): accepts 10-bit SDR only.
+    let anime_sdr = mk_receiver(false, true, &[], None);
+    assert!(hevc_10bit_sdr.receiver_video(&anime_sdr, &declared, 3840, 2160));
+    assert!(!hevc_hdr10.receiver_video(&anime_sdr, &declared, 3840, 2160));
+    assert!(!hevc_hlg.receiver_video(&anime_sdr, &declared, 3840, 2160));
+    assert!(!hevc_dv81.receiver_video(&anime_sdr, &declared, 3840, 2160));
+    assert!(!hevc_dv5.receiver_video(&anime_sdr, &declared, 3840, 2160));
+
+    // Legacy hdr: true (flat and per-codec): allows HDR10, HLG, DV 8.1; never blindly allows DV Profile 5.
+    for legacy in [
+        Receiver { ten_bit: true, hdr: true, video: Vec::new() },
+        mk_receiver(true, true, &[], None),
+    ] {
+        assert!(hevc_hdr10.receiver_video(&legacy, &declared, 3840, 2160));
+        assert!(hevc_hlg.receiver_video(&legacy, &declared, 3840, 2160));
+        assert!(hevc_dv81.receiver_video(&legacy, &declared, 3840, 2160));
+        assert!(!hevc_dv5.receiver_video(&legacy, &declared, 3840, 2160));
+        assert!(hevc_level_52.receiver_video(&legacy, &declared, 3840, 2160));
+    }
+
+    // H.264 per-codec max_level gating: 4.2 (42) vs 5.1 (51).
+    let h264_level = |level: u32| {
+        make_probe(serde_json::json!({
+            "codec_type": "video", "codec_name": "h264", "profile": "High", "level": level,
+            "pix_fmt": "yuv420p", "width": 1920, "height": 1080,
+            "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001"
+        }))
+    };
+    let h264_l42_receiver = Receiver {
+        ten_bit: false,
+        hdr: false,
+        video: vec![ReceiverVideo {
+            codec: "h264".into(),
+            max_width: Some(1920),
+            max_height: 1080,
+            ten_bit: false,
+            hdr: false,
+            hdr_formats: Vec::new(),
+            max_level: Some(42),
+        }],
+    };
+    let h264_l51_receiver = Receiver {
+        ten_bit: false,
+        hdr: false,
+        video: vec![ReceiverVideo {
+            codec: "h264".into(),
+            max_width: Some(1920),
+            max_height: 1080,
+            ten_bit: false,
+            hdr: false,
+            hdr_formats: Vec::new(),
+            max_level: Some(51),
+        }],
+    };
+    assert!(h264_level(42).receiver_h264(&h264_l42_receiver, 3840, 2160));
+    assert!(!h264_level(51).receiver_h264(&h264_l42_receiver, 3840, 2160));
+    assert!(h264_level(42).receiver_h264(&h264_l51_receiver, 3840, 2160));
+    assert!(h264_level(51).receiver_h264(&h264_l51_receiver, 3840, 2160));
+    assert!(!h264_level(52).receiver_h264(&h264_l51_receiver, 3840, 2160));
+}
