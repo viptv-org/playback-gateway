@@ -170,6 +170,7 @@ pub(super) struct Progressive {
     pub(super) source: String,
     pub(super) headers: String,
     pub(super) probe: Arc<Probe>,
+    pub(super) ingest: Option<Arc<ingest::SharedIngest>>,
     pub(super) permits: Arc<InputPermits>,
     pub(super) audio_index: Option<u32>,
     pub(super) response: PlaybackResponse,
@@ -186,6 +187,7 @@ impl PlaybackManager {
             source,
             headers,
             probe,
+            ingest,
             permits,
             audio_index,
             mut response,
@@ -194,9 +196,13 @@ impl PlaybackManager {
         tokio::fs::create_dir_all(&self.config.root)
             .await
             .map_err(|_| "Media storage unavailable".to_owned())?;
-        let ingest = self
-            .shared_ingest(&scope, &source, &headers, probe.clone())
-            .await?;
+        let ingest = match ingest.filter(|ingest| ingest.running() && !ingest.stalled()) {
+            Some(ingest) => ingest,
+            None => {
+                self.shared_ingest(&scope, &source, &headers, probe.clone())
+                    .await?
+            }
+        };
         let audio = audio_index.map(|index| ingest.index(index)).transpose()?;
         let joined = ingest.matroska();
         if joined != (container == Container::Matroska) {

@@ -1,8 +1,11 @@
 use super::*;
 
+const PROBE_SETTLE: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub(super) struct Upstreams {
     open: std::sync::Mutex<HashMap<String, usize>>,
+    probe_closed: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 pub(super) struct Upstream {
@@ -41,6 +44,29 @@ impl Upstreams {
             .values()
             .sum()
     }
+    pub(super) fn source_open(&self, source: &str) -> usize {
+        let tag = source_tag(source);
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tag)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(super) async fn settle_probe(&self, source: &str) {
+        let tag = source_tag(source);
+        let remaining = {
+            let mut closed = self.probe_closed.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            closed.retain(|_, at| now.duration_since(*at) < PROBE_SETTLE);
+            closed
+                .get(&tag)
+                .and_then(|at| PROBE_SETTLE.checked_sub(now.duration_since(*at)))
+        };
+        if let Some(delay) = remaining {
+            sleep(delay).await;
+        }
+    }
 }
 
 impl Drop for Upstream {
@@ -59,6 +85,16 @@ impl Drop for Upstream {
             }
             (remaining, open.values().sum::<usize>())
         };
+        if self.role == "probe" {
+            let mut closed = self
+                .registry
+                .probe_closed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            closed.retain(|_, at| now.duration_since(*at) < PROBE_SETTLE);
+            closed.insert(self.source.clone(), now);
+        }
         tracing::info!(source_tag = %self.source, role = self.role, source_open, total_open, "Upstream connection closed");
     }
 }
@@ -82,5 +118,28 @@ mod tests {
         drop((ingest, other));
         assert_eq!(upstreams.total(), 0);
         assert!(upstreams.open.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_settle_waits_only_after_probe_close_on_same_source() {
+        let upstreams = Arc::new(Upstreams::default());
+        let source = "http://fixture.invalid/live/1.ts";
+        let other = "http://fixture.invalid/live/2.ts";
+        let started = Instant::now();
+        upstreams.settle_probe(source).await;
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        let probe = upstreams.open(source, "probe");
+        assert_eq!(upstreams.source_open(source), 1);
+        drop(probe);
+        assert_eq!(upstreams.source_open(source), 0);
+
+        let started_other = Instant::now();
+        upstreams.settle_probe(other).await;
+        assert!(started_other.elapsed() < Duration::from_millis(50));
+
+        let started_same = Instant::now();
+        upstreams.settle_probe(source).await;
+        assert!(started_same.elapsed() >= Duration::from_millis(150));
     }
 }

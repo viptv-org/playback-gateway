@@ -172,41 +172,65 @@ fn reconnect_delay(attempt: u32) -> Duration {
     Duration::from_millis(500 << attempt.min(3))
 }
 
+enum IngestMaps {
+    Auto,
+    Explicit(Vec<u32>),
+}
+
 struct IngestCommand {
     ffmpeg: PathBuf,
     source: String,
     headers: String,
-    maps: Vec<u32>,
+    maps: IngestMaps,
     kind: ReplayKind,
     dir: PathBuf,
     playlist: PathBuf,
     copyts: bool,
 }
 impl IngestCommand {
-    fn build(&self, sanitizer: Option<&sanitize::HlsSanitizer>, resume_at: Option<f64>) -> Command {
+    fn build(
+        &self,
+        sanitizer: Option<&sanitize::HlsSanitizer>,
+        resume_at: Option<f64>,
+        capture_stderr: bool,
+    ) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            if capture_stderr { "info" } else { "error" },
+            "-nostdin",
+            "-y",
+        ]);
         if self.copyts {
             cmd.arg("-copyts");
         }
         let input = source_input(&mut cmd, &self.source, &self.headers, sanitizer);
         cmd.arg("-i").arg(input);
-        for original in &self.maps {
-            cmd.arg("-map").arg(format!("0:{original}"));
+        match &self.maps {
+            IngestMaps::Auto => {
+                cmd.args(["-map", "0:V:0", "-map", "0:a?"]);
+            }
+            IngestMaps::Explicit(maps) => {
+                for original in maps {
+                    cmd.arg("-map").arg(format!("0:{original}"));
+                }
+            }
         }
-        cmd.args([
-            "-c",
-            "copy",
-            "-dn",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-        ]);
+        cmd.args(["-c", "copy"]);
+        if matches!(self.maps, IngestMaps::Auto) {
+            cmd.args(["-sn", "-dn", "-map_metadata:g", "-1", "-map_chapters", "-1"]);
+        } else {
+            cmd.args(["-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
+        }
         if self.copyts {
             cmd.args(["-max_interleave_delta", "1000000"]);
         }
@@ -240,6 +264,128 @@ impl IngestCommand {
         }
         cmd
     }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FfmpegInputInfo {
+    format_name: Option<String>,
+    has_subtitle: bool,
+    local_to_original: BTreeMap<u32, u32>,
+}
+
+fn parse_stream_index(text: &str) -> Option<u32> {
+    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
+fn parse_ffmpeg_input_info(stderr: &[u8]) -> FfmpegInputInfo {
+    let text = String::from_utf8_lossy(stderr);
+    let mut info = FfmpegInputInfo::default();
+    let mut in_input = false;
+    let mut in_mapping = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Input #0, ") {
+            if let Some(format) = rest.split(", from ").next().filter(|s| !s.is_empty()) {
+                info.format_name = Some(format.to_owned());
+            }
+            in_input = true;
+            in_mapping = false;
+            continue;
+        }
+        if line.starts_with("Output #") {
+            in_input = false;
+            in_mapping = false;
+            continue;
+        }
+        if line.starts_with("Stream mapping:") {
+            in_input = false;
+            in_mapping = true;
+            continue;
+        }
+        if in_input && line.contains("Stream #0:") && line.contains(": Subtitle:") {
+            info.has_subtitle = true;
+        } else if in_mapping {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("Stream #0:") {
+                if let Some((orig, arrow)) = rest.split_once("-> #0:") {
+                    if let (Some(orig), Some(local)) =
+                        (parse_stream_index(orig.trim()), parse_stream_index(arrow.trim()))
+                    {
+                        info.local_to_original.insert(local, orig);
+                    }
+                }
+            } else if !line.starts_with(' ') && !line.is_empty() {
+                in_mapping = false;
+            }
+        }
+    }
+    info
+}
+
+fn ingest_startup_unrecoverable(stderr: &[u8]) -> bool {
+    let failure = probe::probe_failure(stderr);
+    if matches!(
+        failure,
+        probe::ProbeFailure::Http(_)
+            | probe::ProbeFailure::Network
+            | probe::ProbeFailure::Timeout
+            | probe::ProbeFailure::Protocol
+    ) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "connection refused",
+        "name or service not known",
+        "failed to resolve hostname",
+        "no route to host",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+async fn latest_ts_segment(dir: &std::path::Path) -> Option<PathBuf> {
+    let playlist = tokio::fs::read_to_string(dir.join("index.m3u8")).await.ok()?;
+    for line in playlist
+        .lines()
+        .rev()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+    {
+        if media_type(line) == Some("video/mp2t") {
+            let path = dir.join(line);
+            if tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn spawn_stderr_collector(
+    mut stderr: tokio::process::ChildStderr,
+) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
+    let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collected = buffer.clone();
+    let task = tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut buf = collected.lock().unwrap_or_else(|e| e.into_inner());
+                    let remaining = (64 * 1024usize).saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+    });
+    (buffer, task)
 }
 
 #[derive(Default)]
@@ -297,6 +443,7 @@ impl Liveness {
 
 pub(super) struct SharedIngest {
     pub(super) playlist: PathBuf,
+    pub(super) probe: Arc<Probe>,
     indices: BTreeMap<u32, u32>,
     kind: ReplayKind,
     pub(super) captions: Option<Arc<captions::Captions>>,
@@ -432,6 +579,15 @@ struct StartingIngest {
     terminated: Arc<std::sync::atomic::AtomicBool>,
     cleanup_tasks: CleanupTasks,
 }
+impl StartingIngest {
+    async fn cleanup(mut self) {
+        if let Some(session) = self.session.take() {
+            session.cleanup().await;
+            self.terminated
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 impl Drop for StartingIngest {
     fn drop(&mut self) {
         let Some(session) = self.session.take() else {
@@ -448,227 +604,155 @@ impl Drop for StartingIngest {
     }
 }
 
+pub(super) enum LiveIngestProbe {
+    Ready(Arc<SharedIngest>),
+    Fallback,
+}
+
+fn ingest_key(scope: &str, source: &str, headers: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for value in [scope, source, headers] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+struct FinishIngest {
+    key: [u8; 32],
+    dir: PathBuf,
+    playlist: PathBuf,
+    probe: Arc<Probe>,
+    indices: BTreeMap<u32, u32>,
+    kind: ReplayKind,
+    captions: Option<Arc<captions::Captions>>,
+    initial_segments: BTreeMap<u32, u32>,
+    command: IngestCommand,
+    progress: ReplayProgress,
+    session: Session,
+    terminated: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    caption_pipes: Option<captions::Pipes>,
+    stderr_drainer: Option<tokio::task::JoinHandle<()>>,
+}
+
 impl PlaybackManager {
-    pub(super) async fn shared_ingest(
+    async fn ingest_flight(&self, key: [u8; 32]) -> Arc<Mutex<()>> {
+        let mut flights = self.ingest_flights.lock().await;
+        flights.retain(|_, value| value.strong_count() > 0);
+        if let Some(flight) = flights.get(&key).and_then(Weak::upgrade) {
+            flight
+        } else {
+            let flight = Arc::new(Mutex::new(()));
+            flights.insert(key, Arc::downgrade(&flight));
+            flight
+        }
+    }
+
+    async fn adopt_or_retire_ingest(
         &self,
+        key: [u8; 32],
         scope: &str,
         source: &str,
         headers: &str,
-        probe: Arc<Probe>,
-    ) -> Result<Arc<SharedIngest>, String> {
-        let indices = replay_indices(&probe).ok_or("Source replay unsupported")?;
-        let kind = ReplayKind::for_probe(&probe);
-        let captions = probe
-            .streams
-            .iter()
-            .any(|s| s.codec_type.as_deref() == Some("subtitle"))
-            .then(|| Arc::new(captions::Captions::default()));
-        let replay_max_bytes = self.replay_max_bytes;
-        let mut digest = Sha256::new();
-        for value in [scope, source, headers] {
-            digest.update((value.len() as u64).to_be_bytes());
-            digest.update(value.as_bytes());
-        }
-        let key: [u8; 32] = digest.finalize().into();
-        let flight = {
-            let mut flights = self.ingest_flights.lock().await;
-            flights.retain(|_, value| value.strong_count() > 0);
-            if let Some(flight) = flights.get(&key).and_then(Weak::upgrade) {
-                flight
-            } else {
-                let flight = Arc::new(Mutex::new(()));
-                flights.insert(key, Arc::downgrade(&flight));
-                flight
-            }
-        };
-        let _flight = flight.lock().await;
+        expected: Option<(&BTreeMap<u32, u32>, ReplayKind)>,
+    ) -> Result<Option<Arc<SharedIngest>>, String> {
         let entry = self.ingests.lock().await.get(&key).cloned();
         if let Some(existing) = entry.as_ref().and_then(|entry| entry.ingest.upgrade()) {
-            if existing.indices != indices || existing.kind != kind {
-                return Err("Input cleanup pending".into());
+            if let Some((indices, kind)) = expected {
+                if existing.indices != *indices || existing.kind != kind {
+                    return Err("Input cleanup pending".into());
+                }
             }
             if existing.running() && !existing.stalled() {
-                return Ok(existing);
+                return Ok(Some(existing));
             }
             tracing::warn!(
-                ingest_id = existing.playlist.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str()),
+                ingest_id = existing
+                    .playlist
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|p| p.to_str()),
                 running = existing.running(),
                 "Retiring a stalled live ingest before starting a fresh one"
             );
             existing.retire();
+            self.evict_probe_cache(source, headers, true, Some(scope))
+                .await;
         }
         if let Some(entry) = &entry {
             if !entry.wait_terminated(RETIRE_WAIT).await {
                 return Err("Input cleanup pending".into());
             }
         }
-        let permit = self
-            .ingest_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| MSG_PLAYBACK_CAPACITY)?;
-        let permits = Arc::new(InputPermits {
-            _playback: permit.into(),
-            _provider: None,
-        });
-        let root = tokio::fs::canonicalize(&self.config.root)
+        Ok(None)
+    }
+
+    pub(super) async fn reuse_live_ingest(
+        &self,
+        scope: &str,
+        source: &str,
+        headers: &str,
+    ) -> Result<Option<Arc<SharedIngest>>, String> {
+        let key = ingest_key(scope, source, headers);
+        let flight = self.ingest_flight(key).await;
+        let _flight = flight.lock().await;
+        self.adopt_or_retire_ingest(key, scope, source, headers, None)
             .await
-            .map_err(|_| "Media storage unavailable")?;
-        let dir = root.join(Uuid::new_v4().to_string());
-        tokio::fs::create_dir(&dir)
-            .await
-            .map_err(|_| "Media storage unavailable")?;
-        let playlist = dir.join("index.m3u8");
-        let session = Session {
-            caption_track: None,
-            stream: None,
-            _source_probe: Some(probe.clone()),
-            sanitizer: None,
-            direct: None,
-            ingest: None,
-            capability: String::new(),
-            dir: dir.clone(),
-            child: None,
-            touched: Instant::now(),
-            stable_target_duration: false,
-            target_duration: None,
-            supervised_live: true,
-            throttle: Throttle::default(),
-            permits,
-            cleanup_tasks: self.cleanup_tasks.clone(),
-            upstream: None,
-        };
-        let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut startup = StartingIngest {
-            session: Some(session),
-            terminated: terminated.clone(),
-            cleanup_tasks: self.cleanup_tasks.clone(),
-        };
-        {
-            let mut ingests = self.ingests.lock().await;
-            ingests.retain(|_, entry| {
-                entry.ingest.strong_count() > 0
-                    || !entry.terminated.load(std::sync::atomic::Ordering::Acquire)
-            });
-            ingests.insert(
-                key,
-                IngestEntry {
-                    ingest: Weak::new(),
-                    terminated: terminated.clone(),
-                },
-            );
-        }
-        let session = startup.session.as_mut().expect("startup session");
-        session.sanitizer =
-            sanitize::for_reader(&probe, source, headers, Some(session.permits.clone())).await?;
-        let mut ordered: Vec<_> = indices.iter().collect();
-        ordered.sort_by_key(|(_, replay)| **replay);
-        let command = IngestCommand {
-            ffmpeg: self.config.ffmpeg.clone(),
-            source: source.to_owned(),
-            headers: headers.to_owned(),
-            maps: ordered.into_iter().map(|(original, _)| *original).collect(),
-            kind,
-            dir: dir.clone(),
-            playlist: playlist.clone(),
-            copyts: captions.is_some(),
-        };
-        let mut cmd = command.build(session.sanitizer.as_deref(), None);
-        #[cfg(target_os = "linux")]
-        let mut caption_pipes = match &captions {
-            Some(cache) => Some(captions::Pipes::attach(&mut cmd, &probe, cache.clone())?),
-            None => None,
-        };
-        let mut changes = output_changes::OutputChanges::new(&dir);
-        session.child = Some(cmd.spawn().map_err(|_| "Playback engine unavailable")?);
-        session.upstream = Some(self.upstreams.open(source, "ingest"));
-        let mut progress = ReplayProgress::default();
-        let started_wall_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        tracing::info!(
-            process_id = session.child.as_ref().and_then(|child| child.id()),
-            started_wall_ns,
-            "Playback producer launched"
+    }
+
+    async fn inspect_local_segment(
+        &self,
+        segment: &std::path::Path,
+        dir: &std::path::Path,
+        permits: Arc<InputPermits>,
+        replay_max_bytes: u64,
+    ) -> Result<Probe, String> {
+        let entries = format!(
+            "{}:frame=stream_index,interlaced_frame,top_field_first:frame_tags=:frame_side_data=",
+            probe::FULL_PROBE_ENTRIES
         );
-        #[cfg(target_os = "linux")]
-        if let Some(pipes) = &mut caption_pipes {
-            pipes.spawned();
-        }
-        let ready = timeout(Duration::from_secs(20), async {
-            loop {
-                if !matches!(session.child.as_mut().map(|c| c.try_wait()), Some(Ok(None))) {
-                    return false;
-                }
-                if !within_budget(&dir, replay_max_bytes).await {
-                    return false;
-                }
-                if captions.as_ref().is_some_and(|cache| !cache.healthy()) {
-                    return false;
-                }
-                if let Ok(text) = tokio::fs::read_to_string(&playlist).await {
-                    progress.apply(&text);
-                }
-                let ready = match kind {
-                    ReplayKind::Ts => playback_ready(&dir, None).await,
-                    ReplayKind::Matroska => match matroska_window(&dir).await {
-                        Ok(ready) => ready,
-                        Err(()) => return false,
-                    },
-                };
-                if ready {
-                    return true;
-                }
-                changes.wait().await;
-            }
-        })
-        .await
-        .unwrap_or(false);
-        if !ready {
-            return Err("Source replay unavailable".into());
-        }
-        // Inspect the generated replay before trusting original-to-local indices.
-        // This is a local read, with provider protocols and headers absent.
         let mut inspect = Command::new(&self.config.ffprobe);
         contain_media_process(&mut inspect);
         inspect
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        inspect
+            .stderr(Stdio::null())
             .args([
                 "-v",
                 "error",
                 "-protocol_whitelist",
                 "file",
-                "-allowed_extensions",
-                kind.extensions(),
-                "-show_streams",
+                "-threads",
+                "1",
+                "-skip_frame",
+                "nokey",
+                "-read_intervals",
+                "%+#8",
+                "-show_frames",
+                "-show_entries",
+                &entries,
                 "-of",
                 "json",
                 "-i",
             ])
-            .arg(&playlist);
+            .arg(segment);
         let child = inspect
             .spawn()
             .map_err(|_| "Replay inspection unavailable")?;
         tracing::info!(
             process_id = child.id(),
-            inspection_profile = "local_replay_streams_v1",
+            inspection_profile = "local_replay_facts_v1",
             inspection_program = %self.config.ffprobe.display(),
-            allowed_extensions = kind.extensions(),
-            ingest_id = playlist
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|p| p.to_str()),
+            ingest_id = dir.file_name().and_then(|p| p.to_str()),
             "Replay inspection launched"
         );
         let mut guard = ProbeChild {
             child: Some(child),
-            permits: Some(session.permits.clone()),
+            permits: Some(permits),
             cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
         };
         let stdout = guard
             .child
@@ -680,8 +764,7 @@ impl PlaybackManager {
                 result = probe_output(stdout, 1024 * 1024) => result,
                 _ = async {
                     loop {
-                        if kind == ReplayKind::Matroska && matroska_window(&dir).await.is_err() { break; }
-                        if !within_budget(&dir,replay_max_bytes).await { break; }
+                        if !within_budget(dir, replay_max_bytes).await { break; }
                         sleep(Duration::from_millis(100)).await;
                     }
                 } => Err(crate::probe::ProbeFailure::Oversized),
@@ -694,32 +777,54 @@ impl PlaybackManager {
         )
         .await;
         guard.reap().await;
-        let replay: Probe = match facts {
-            Ok(Ok(bytes)) => {
-                serde_json::from_slice(&bytes).map_err(|_| "Invalid replay metadata")?
-            }
+        if !matches!(success, Ok(Ok(status)) if status.success()) {
+            return Err("Replay inspection unavailable".into());
+        }
+        let mut replay = match facts {
+            Ok(Ok(bytes)) => probe::decoded_field_order(&bytes)
+                .map_err(|_| "Invalid replay metadata".to_owned())?,
             _ => return Err("Replay inspection unavailable".into()),
         };
-        if !matches!(success, Ok(Ok(status)) if status.success())
-            || !indices.iter().all(|(original, local)| {
-                let source = probe.streams.iter().find(|s| s.index == Some(*original));
-                let target = replay.streams.iter().find(|s| s.index == Some(*local));
-                matches!((source, target), (Some(a), Some(b)) if
-                    a.codec_type == b.codec_type && a.codec_name == b.codec_name
-                    && a.width == b.width && a.height == b.height && a.channels == b.channels)
-            })
-        {
-            return Err("Replay stream mapping changed".into());
+        if let Some(format) = replay.format.as_object_mut() {
+            format.remove("duration");
+            format.remove("size");
         }
-        let initial_segments = indices
-            .iter()
-            .map(|(original, local)| {
-                (
-                    *original,
-                    hls::initial_segment_seconds(&replay, Some(*local)),
-                )
-            })
-            .collect();
+        for stream in replay.streams.iter_mut().filter(|s| s.is_video()) {
+            let missing_avg = stream
+                .avg_frame_rate
+                .as_deref()
+                .is_none_or(|rate| !compat::frame_rate_within(Some(rate), u32::MAX));
+            if missing_avg
+                && stream
+                    .r_frame_rate
+                    .as_deref()
+                    .is_some_and(|rate| compat::frame_rate_within(Some(rate), u32::MAX))
+            {
+                stream.avg_frame_rate = stream.r_frame_rate.clone();
+            }
+        }
+        Ok(replay)
+    }
+
+    async fn finish_shared_ingest(&self, state: FinishIngest) -> Arc<SharedIngest> {
+        let FinishIngest {
+            key,
+            dir,
+            playlist,
+            probe,
+            indices,
+            kind,
+            captions,
+            initial_segments,
+            command,
+            mut progress,
+            mut session,
+            terminated,
+            #[cfg(target_os = "linux")]
+            caption_pipes,
+            mut stderr_drainer,
+        } = state;
+        let replay_max_bytes = self.replay_max_bytes;
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive = running.clone();
         let liveness = Arc::new(std::sync::Mutex::new(Liveness {
@@ -730,7 +835,6 @@ impl PlaybackManager {
         let retire = Arc::new(tokio::sync::Notify::new());
         let retired = retire.clone();
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-        let mut session = startup.session.take().expect("prepared ingest session");
         let active_captions = captions.clone();
         let upstreams = self.upstreams.clone();
         let reconnects = kind == ReplayKind::Ts && captions.is_none();
@@ -797,6 +901,9 @@ impl PlaybackManager {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                 }
+                if let Some(drainer) = stderr_drainer.take() {
+                    drainer.abort();
+                }
                 session.upstream.take();
                 if !reconnects {
                     break "upstream_ended";
@@ -810,7 +917,11 @@ impl PlaybackManager {
                     _ = sleep(reconnect_delay(attempts)) => {}
                 }
                 attempts += 1;
-                let mut cmd = command.build(session.sanitizer.as_deref(), Some(progress.produced_seconds));
+                let mut cmd = command.build(
+                    session.sanitizer.as_deref(),
+                    Some(progress.produced_seconds),
+                    false,
+                );
                 match cmd.spawn() {
                     Ok(child) => {
                         session.child = Some(child);
@@ -835,11 +946,15 @@ impl PlaybackManager {
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Live ingest stopped"
             );
+            if let Some(drainer) = stderr_drainer.take() {
+                drainer.abort();
+            }
             session.cleanup().await;
             terminated.store(true, std::sync::atomic::Ordering::Release);
         });
         let ingest = Arc::new(SharedIngest {
             playlist,
+            probe,
             indices,
             kind,
             captions,
@@ -857,6 +972,606 @@ impl PlaybackManager {
             entry.ingest.strong_count() > 0
                 || !entry.terminated.load(std::sync::atomic::Ordering::Acquire)
         });
+        ingest
+    }
+
+    pub(super) async fn prepare_live_ingest(
+        &self,
+        scope: &str,
+        source: &str,
+        headers: &str,
+    ) -> Result<LiveIngestProbe, String> {
+        let key = ingest_key(scope, source, headers);
+        let flight = self.ingest_flight(key).await;
+        let _flight = flight.lock().await;
+        if let Some(existing) = self
+            .adopt_or_retire_ingest(key, scope, source, headers, None)
+            .await?
+        {
+            return Ok(LiveIngestProbe::Ready(existing));
+        }
+        if self
+            .cached_probe_hit(source, headers, true, Some(scope))
+            .await
+            .is_some()
+        {
+            return Ok(LiveIngestProbe::Fallback);
+        }
+        let permit = self
+            .ingest_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| MSG_PLAYBACK_CAPACITY)?;
+        let permits = Arc::new(InputPermits {
+            _playback: permit.into(),
+            _provider: None,
+        });
+        tokio::fs::create_dir_all(&self.config.root)
+            .await
+            .map_err(|_| "Media storage unavailable")?;
+        let root = tokio::fs::canonicalize(&self.config.root)
+            .await
+            .map_err(|_| "Media storage unavailable")?;
+        let dir = root.join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir(&dir)
+            .await
+            .map_err(|_| "Media storage unavailable")?;
+        let playlist = dir.join("index.m3u8");
+        let session = Session {
+            caption_track: None,
+            stream: None,
+            _source_probe: None,
+            sanitizer: None,
+            direct: None,
+            ingest: None,
+            capability: String::new(),
+            dir: dir.clone(),
+            child: None,
+            touched: Instant::now(),
+            stable_target_duration: false,
+            target_duration: None,
+            supervised_live: true,
+            throttle: Throttle::default(),
+            permits,
+            cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
+        };
+        let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut startup = StartingIngest {
+            session: Some(session),
+            terminated: terminated.clone(),
+            cleanup_tasks: self.cleanup_tasks.clone(),
+        };
+        {
+            let mut ingests = self.ingests.lock().await;
+            ingests.retain(|_, entry| {
+                entry.ingest.strong_count() > 0
+                    || !entry.terminated.load(std::sync::atomic::Ordering::Acquire)
+            });
+            ingests.insert(
+                key,
+                IngestEntry {
+                    ingest: Weak::new(),
+                    terminated: terminated.clone(),
+                },
+            );
+        }
+        let authenticated_hls = probe::needs_hls_sanitizer(source, headers);
+        if authenticated_hls {
+            let permits = startup
+                .session
+                .as_ref()
+                .expect("startup session")
+                .permits
+                .clone();
+            match sanitize::HlsSanitizer::start(source, &sanitize::header_map(headers), Some(permits))
+                .await
+            {
+                Ok(sanitizer) => {
+                    startup.session.as_mut().expect("startup session").sanitizer = Some(sanitizer);
+                }
+                Err(_) => {
+                    startup.cleanup().await;
+                    return Err(
+                        "Could not inspect source video safely; try another stream".into(),
+                    );
+                }
+            }
+        }
+        let command = IngestCommand {
+            ffmpeg: self.config.ffmpeg.clone(),
+            source: source.to_owned(),
+            headers: headers.to_owned(),
+            maps: IngestMaps::Auto,
+            kind: ReplayKind::Ts,
+            dir: dir.clone(),
+            playlist: playlist.clone(),
+            copyts: false,
+        };
+        self.upstreams.settle_probe(source).await;
+        let mut cmd = command.build(
+            startup
+                .session
+                .as_ref()
+                .expect("startup session")
+                .sanitizer
+                .as_deref(),
+            None,
+            true,
+        );
+        let mut changes = output_changes::OutputChanges::new(&dir);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                startup.cleanup().await;
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(LiveIngestProbe::Fallback);
+                }
+                return Err("Playback engine unavailable".into());
+            }
+        };
+        let (stderr_buf, stderr_task) = match child.stderr.take() {
+            Some(stderr) => {
+                let (buf, task) = spawn_stderr_collector(stderr);
+                (buf, Some(task))
+            }
+            None => (Arc::new(std::sync::Mutex::new(Vec::new())), None),
+        };
+        {
+            let session = startup.session.as_mut().expect("startup session");
+            session.child = Some(child);
+            session.upstream = Some(self.upstreams.open(source, "ingest"));
+        }
+        let mut progress = ReplayProgress::default();
+        let started_wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        tracing::info!(
+            process_id = startup
+                .session
+                .as_ref()
+                .and_then(|s| s.child.as_ref())
+                .and_then(|child| child.id()),
+            started_wall_ns,
+            "Playback producer launched"
+        );
+        let replay_max_bytes = self.replay_max_bytes;
+        let ready_state = {
+            let session = startup.session.as_mut().expect("startup session");
+            timeout(Duration::from_secs(20), async {
+                loop {
+                    if !matches!(session.child.as_mut().map(|c| c.try_wait()), Some(Ok(None))) {
+                        return Some(false);
+                    }
+                    if !within_budget(&dir, replay_max_bytes).await {
+                        return None;
+                    }
+                    if let Ok(text) = tokio::fs::read_to_string(&playlist).await {
+                        progress.apply(&text);
+                    }
+                    if playback_ready(&dir, None).await {
+                        return Some(true);
+                    }
+                    changes.wait().await;
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        if ready_state != Some(true) {
+            startup.cleanup().await;
+            if let Some(task) = stderr_task {
+                let _ = timeout(Duration::from_millis(100), task).await;
+            }
+            let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if ready_state.is_none()
+                || authenticated_hls
+                || ingest_startup_unrecoverable(&stderr)
+            {
+                tracing::warn!(live = true, "Playback source inspection failed");
+                return Err("Could not inspect source video safely; try another stream".into());
+            }
+            sleep(Duration::from_millis(250)).await;
+            return Ok(LiveIngestProbe::Fallback);
+        }
+        let stderr_snapshot = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let info = parse_ffmpeg_input_info(&stderr_snapshot);
+        if info.has_subtitle {
+            startup.cleanup().await;
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            sleep(Duration::from_millis(250)).await;
+            return Ok(LiveIngestProbe::Fallback);
+        }
+        let Some(segment) = latest_ts_segment(&dir).await else {
+            startup.cleanup().await;
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err("Could not inspect source video safely; try another stream".into());
+        };
+        let permits = startup
+            .session
+            .as_ref()
+            .expect("startup session")
+            .permits
+            .clone();
+        let mut replay = match self
+            .inspect_local_segment(&segment, &dir, permits, replay_max_bytes)
+            .await
+        {
+            Ok(replay) => replay,
+            Err(_) => {
+                startup.cleanup().await;
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                return Err("Could not inspect source video safely; try another stream".into());
+            }
+        };
+        let has_data_stream = replay
+            .streams
+            .iter()
+            .any(|s| s.codec_type.as_deref() == Some("data"));
+        let ts_compatible = !has_data_stream
+            && !replay.image_only_hls()
+            && replay_indices(&replay).is_some()
+            && ReplayKind::for_probe(&replay) == ReplayKind::Ts;
+        if !ts_compatible {
+            startup.cleanup().await;
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            sleep(Duration::from_millis(250)).await;
+            return Ok(LiveIngestProbe::Fallback);
+        }
+        replay.disguised_hls = authenticated_hls;
+        if let Some(format_name) = info.format_name {
+            if let Some(map) = replay.format.as_object_mut() {
+                map.insert("format_name".into(), serde_json::json!(format_name));
+            } else {
+                replay.format = serde_json::json!({ "format_name": format_name });
+            }
+        } else if authenticated_hls || probe::hls_path(source) {
+            if let Some(map) = replay.format.as_object_mut() {
+                map.insert("format_name".into(), serde_json::json!("hls"));
+            } else {
+                replay.format = serde_json::json!({ "format_name": "hls" });
+            }
+        }
+        if !info.local_to_original.is_empty()
+            && replay
+                .streams
+                .iter()
+                .all(|s| s.index.is_some_and(|local| info.local_to_original.contains_key(&local)))
+        {
+            let mut remapped = replay.clone();
+            for stream in &mut remapped.streams {
+                if let Some(local) = stream.index {
+                    stream.index = info.local_to_original.get(&local).copied();
+                }
+            }
+            if let Some(mapped) = replay_indices(&remapped) {
+                if mapped
+                    .iter()
+                    .all(|(orig, local)| info.local_to_original.get(local) == Some(orig))
+                {
+                    replay = remapped;
+                }
+            }
+        }
+        let indices = replay_indices(&replay).expect("validated replay indices");
+        let initial_segments = indices
+            .keys()
+            .map(|original| {
+                (
+                    *original,
+                    hls::initial_segment_seconds(&replay, Some(*original)),
+                )
+            })
+            .collect();
+        let probe = Arc::new(replay);
+        self.store_probe_cache(source, headers, true, Some(scope), probe.clone())
+            .await;
+        let mut session = startup.session.take().expect("prepared ingest session");
+        session._source_probe = Some(probe.clone());
+        let ingest = self
+            .finish_shared_ingest(FinishIngest {
+                key,
+                dir,
+                playlist,
+                probe,
+                indices,
+                kind: ReplayKind::Ts,
+                captions: None,
+                initial_segments,
+                command,
+                progress,
+                session,
+                terminated,
+                #[cfg(target_os = "linux")]
+                caption_pipes: None,
+                stderr_drainer: stderr_task,
+            })
+            .await;
+        Ok(LiveIngestProbe::Ready(ingest))
+    }
+
+    pub(super) async fn shared_ingest(
+        &self,
+        scope: &str,
+        source: &str,
+        headers: &str,
+        probe: Arc<Probe>,
+    ) -> Result<Arc<SharedIngest>, String> {
+        let indices = replay_indices(&probe).ok_or("Source replay unsupported")?;
+        let kind = ReplayKind::for_probe(&probe);
+        let captions = probe
+            .streams
+            .iter()
+            .any(|s| s.codec_type.as_deref() == Some("subtitle"))
+            .then(|| Arc::new(captions::Captions::default()));
+        let replay_max_bytes = self.replay_max_bytes;
+        let key = ingest_key(scope, source, headers);
+        let flight = self.ingest_flight(key).await;
+        let _flight = flight.lock().await;
+        if let Some(existing) = self
+            .adopt_or_retire_ingest(key, scope, source, headers, Some((&indices, kind)))
+            .await?
+        {
+            return Ok(existing);
+        }
+        let permit = self
+            .ingest_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| MSG_PLAYBACK_CAPACITY)?;
+        let permits = Arc::new(InputPermits {
+            _playback: permit.into(),
+            _provider: None,
+        });
+        tokio::fs::create_dir_all(&self.config.root)
+            .await
+            .map_err(|_| "Media storage unavailable")?;
+        let root = tokio::fs::canonicalize(&self.config.root)
+            .await
+            .map_err(|_| "Media storage unavailable")?;
+        let dir = root.join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir(&dir)
+            .await
+            .map_err(|_| "Media storage unavailable")?;
+        let playlist = dir.join("index.m3u8");
+        let session = Session {
+            caption_track: None,
+            stream: None,
+            _source_probe: Some(probe.clone()),
+            sanitizer: None,
+            direct: None,
+            ingest: None,
+            capability: String::new(),
+            dir: dir.clone(),
+            child: None,
+            touched: Instant::now(),
+            stable_target_duration: false,
+            target_duration: None,
+            supervised_live: true,
+            throttle: Throttle::default(),
+            permits,
+            cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
+        };
+        let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut startup = StartingIngest {
+            session: Some(session),
+            terminated: terminated.clone(),
+            cleanup_tasks: self.cleanup_tasks.clone(),
+        };
+        {
+            let mut ingests = self.ingests.lock().await;
+            ingests.retain(|_, entry| {
+                entry.ingest.strong_count() > 0
+                    || !entry.terminated.load(std::sync::atomic::Ordering::Acquire)
+            });
+            ingests.insert(
+                key,
+                IngestEntry {
+                    ingest: Weak::new(),
+                    terminated: terminated.clone(),
+                },
+            );
+        }
+        let session = startup.session.as_mut().expect("startup session");
+        session.sanitizer =
+            sanitize::for_reader(&probe, source, headers, Some(session.permits.clone())).await?;
+        let mut ordered: Vec<_> = indices.iter().collect();
+        ordered.sort_by_key(|(_, replay)| **replay);
+        let command = IngestCommand {
+            ffmpeg: self.config.ffmpeg.clone(),
+            source: source.to_owned(),
+            headers: headers.to_owned(),
+            maps: IngestMaps::Explicit(ordered.into_iter().map(|(original, _)| *original).collect()),
+            kind,
+            dir: dir.clone(),
+            playlist: playlist.clone(),
+            copyts: captions.is_some(),
+        };
+        self.upstreams.settle_probe(source).await;
+        let mut cmd = command.build(session.sanitizer.as_deref(), None, false);
+        #[cfg(target_os = "linux")]
+        let mut caption_pipes = match &captions {
+            Some(cache) => Some(captions::Pipes::attach(&mut cmd, &probe, cache.clone())?),
+            None => None,
+        };
+        let mut changes = output_changes::OutputChanges::new(&dir);
+        session.child = Some(cmd.spawn().map_err(|_| "Playback engine unavailable")?);
+        session.upstream = Some(self.upstreams.open(source, "ingest"));
+        let mut progress = ReplayProgress::default();
+        let started_wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        tracing::info!(
+            process_id = session.child.as_ref().and_then(|child| child.id()),
+            started_wall_ns,
+            "Playback producer launched"
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(pipes) = &mut caption_pipes {
+            pipes.spawned();
+        }
+        let ready = timeout(Duration::from_secs(20), async {
+            loop {
+                if !matches!(session.child.as_mut().map(|c| c.try_wait()), Some(Ok(None))) {
+                    return false;
+                }
+                if !within_budget(&dir, replay_max_bytes).await {
+                    return false;
+                }
+                if captions.as_ref().is_some_and(|cache| !cache.healthy()) {
+                    return false;
+                }
+                if let Ok(text) = tokio::fs::read_to_string(&playlist).await {
+                    progress.apply(&text);
+                }
+                let ready = match kind {
+                    ReplayKind::Ts => playback_ready(&dir, None).await,
+                    ReplayKind::Matroska => match matroska_window(&dir).await {
+                        Ok(ready) => ready,
+                        Err(()) => return false,
+                    },
+                };
+                if ready {
+                    return true;
+                }
+                changes.wait().await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !ready {
+            startup.cleanup().await;
+            return Err("Source replay unavailable".into());
+        }
+        // Inspect the generated replay before trusting original-to-local indices.
+        // This is a local read, with provider protocols and headers absent.
+        let mut inspect = Command::new(&self.config.ffprobe);
+        contain_media_process(&mut inspect);
+        inspect
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        inspect
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-allowed_extensions",
+                kind.extensions(),
+                "-show_streams",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(&playlist);
+        let child = inspect
+            .spawn()
+            .map_err(|_| "Replay inspection unavailable")?;
+        tracing::info!(
+            process_id = child.id(),
+            inspection_profile = "local_replay_streams_v1",
+            inspection_program = %self.config.ffprobe.display(),
+            allowed_extensions = kind.extensions(),
+            ingest_id = playlist
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|p| p.to_str()),
+            "Replay inspection launched"
+        );
+        let mut guard = ProbeChild {
+            child: Some(child),
+            permits: Some(session.permits.clone()),
+            cleanup_tasks: self.cleanup_tasks.clone(),
+            upstream: None,
+        };
+        let stdout = guard
+            .child
+            .as_mut()
+            .and_then(|child| child.stdout.take())
+            .ok_or("Replay inspection unavailable")?;
+        let facts = timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = probe_output(stdout, 1024 * 1024) => result,
+                _ = async {
+                    loop {
+                        if kind == ReplayKind::Matroska && matroska_window(&dir).await.is_err() { break; }
+                        if !within_budget(&dir,replay_max_bytes).await { break; }
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                } => Err(crate::probe::ProbeFailure::Oversized),
+            }
+        })
+        .await;
+        let success = timeout(
+            Duration::from_secs(2),
+            guard.child.as_mut().expect("inspection child").wait(),
+        )
+        .await;
+        guard.reap().await;
+        let replay: Probe = match facts {
+            Ok(Ok(bytes)) => {
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid replay metadata")?
+            }
+            _ => {
+                startup.cleanup().await;
+                return Err("Replay inspection unavailable".into());
+            }
+        };
+        if !matches!(success, Ok(Ok(status)) if status.success())
+            || !indices.iter().all(|(original, local)| {
+                let source = probe.streams.iter().find(|s| s.index == Some(*original));
+                let target = replay.streams.iter().find(|s| s.index == Some(*local));
+                matches!((source, target), (Some(a), Some(b)) if
+                    a.codec_type == b.codec_type && a.codec_name == b.codec_name
+                    && a.width == b.width && a.height == b.height && a.channels == b.channels)
+            })
+        {
+            startup.cleanup().await;
+            return Err("Replay stream mapping changed".into());
+        }
+        let initial_segments = indices
+            .iter()
+            .map(|(original, local)| {
+                (
+                    *original,
+                    hls::initial_segment_seconds(&replay, Some(*local)),
+                )
+            })
+            .collect();
+        let session = startup.session.take().expect("prepared ingest session");
+        let ingest = self
+            .finish_shared_ingest(FinishIngest {
+                key,
+                dir,
+                playlist,
+                probe,
+                indices,
+                kind,
+                captions,
+                initial_segments,
+                command,
+                progress,
+                session,
+                terminated,
+                #[cfg(target_os = "linux")]
+                caption_pipes,
+                stderr_drainer: None,
+            })
+            .await;
         Ok(ingest)
     }
 }
@@ -1025,14 +1740,14 @@ mod tests {
             ffmpeg: "ffmpeg".into(),
             source: "https://fixture.invalid/live.ts".into(),
             headers: String::new(),
-            maps: vec![5, 3],
+            maps: IngestMaps::Explicit(vec![5, 3]),
             kind: ReplayKind::Ts,
             dir: "/replay".into(),
             playlist: "/replay/index.m3u8".into(),
             copyts: false,
         };
         let args = |resume| {
-            let cmd = command.build(None, resume);
+            let cmd = command.build(None, resume, false);
             cmd.as_std()
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -1168,5 +1883,313 @@ mv "$last.tmp" "$last"
         assert!(!within_budget(root.path(), REPLAY_BYTES).await);
         assert!(within_budget(root.path(), REPLAY_BYTES + 1).await);
         assert!(!within_budget(&root.path().join("missing"), REPLAY_BYTES).await);
+    }
+
+    #[test]
+    fn ffmpeg_input_info_parses_format_subtitles_and_stream_mapping() {
+        let stderr = b"\
+Input #0, mpegts, from 'http://fixture.invalid/live.ts':
+  Stream #0:3[0x101](eng): Audio: aac (LC), 48000 Hz, stereo
+  Stream #0:5[0x100]: Video: h264 (High), yuv420p, 1280x720
+  Stream #0:9[0x102](spa): Audio: ac3, 48000 Hz, 5.1
+Output #0, hls, to '/replay/index.m3u8':
+  Stream #0:0: Video: h264
+Stream mapping:
+  Stream #0:5 -> #0:0 (copy)
+  Stream #0:3 -> #0:1 (copy)
+  Stream #0:9 -> #0:2 (copy)
+";
+        let info = parse_ffmpeg_input_info(stderr);
+        assert_eq!(info.format_name.as_deref(), Some("mpegts"));
+        assert!(!info.has_subtitle);
+        assert_eq!(
+            info.local_to_original,
+            BTreeMap::from([(0, 5), (1, 3), (2, 9)])
+        );
+
+        let sub_stderr = b"\
+Input #0, matroska,webm, from 'http://fixture.invalid/sub.mkv':
+  Stream #0:0: Video: h264
+  Stream #0:1: Audio: aac
+  Stream #0:2: Subtitle: subrip
+Output #0, hls, to '/replay/index.m3u8':
+";
+        let sub_info = parse_ffmpeg_input_info(sub_stderr);
+        assert_eq!(sub_info.format_name.as_deref(), Some("matroska,webm"));
+        assert!(sub_info.has_subtitle);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_start_reuses_ingest_facts_with_one_upstream_connection_and_no_separate_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let probe = root.path().join("probe");
+        std::fs::write(
+            &probe,
+            r#"#!/bin/sh
+prev=""
+for arg do
+    if [ "$prev" = "-i" ]; then
+        printf '%s\n' "$arg" >> "$0.inputs"
+    fi
+    prev="$arg"
+done
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p","profile":"High","level":40,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"eng"}},{"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"spa"}}],"format":{"format_name":"mpegts","duration":"2.0"}}'
+"#,
+        )
+        .unwrap();
+        let ffmpeg = root.path().join("encoder");
+        std::fs::write(
+            &ffmpeg,
+            r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        *omit_endlist*)
+            printf 'Input #0, mpegts, from '\''http://fixture.invalid/live.ts'\'':\nStream mapping:\n  Stream #0:5 -> #0:0 (copy)\n  Stream #0:3 -> #0:1 (copy)\n  Stream #0:9 -> #0:2 (copy)\n' >&2
+            ;;
+    esac
+done
+for last do :; done
+dir=${last%/*}
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
+for n in 000000000 000000001 000000002; do
+    printf 'fixture' > "$dir/segment-$n.ts"
+    printf '#EXTINF:2,\nsegment-%s.ts\n' "$n" >> "$last.tmp"
+done
+mv "$last.tmp" "$last"
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        for file in [&probe, &ffmpeg] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manager = PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe: probe,
+            root: root.path().join("media"),
+            max_sessions: 2,
+            ttl: Duration::from_secs(60),
+        });
+        let source = "https://fixture.invalid/live.ts";
+        let first = manager
+            .prepare_shared_with_selection(
+                source.into(),
+                HashMap::new(),
+                0.0,
+                Some(Capabilities {
+                    max_width: 1920,
+                    max_height: 1080,
+                    ..Capabilities::default()
+                }),
+                false,
+                true,
+                TrackSelection::default(),
+                "scope".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.source_upstream_connections(source), 1);
+        assert_eq!(manager.upstream_connections(), 1);
+        let first_plan = first.plan.clone().unwrap();
+        assert!(first_plan.shared_ingest);
+        assert_eq!(first_plan.video_mode, "copy");
+        assert_eq!(first_plan.audio_track, Some(3));
+        let first_resp = first.start().await.unwrap();
+        assert_eq!(first_resp.audio_tracks.len(), 2);
+        assert_eq!(first_resp.selected_audio.as_ref().unwrap().input_index, 3);
+        assert_eq!(manager.source_upstream_connections(source), 1);
+
+        let second = manager
+            .prepare_shared_with_selection(
+                source.into(),
+                HashMap::new(),
+                0.0,
+                Some(Capabilities {
+                    max_width: 640,
+                    max_height: 360,
+                    ..Capabilities::default()
+                }),
+                false,
+                true,
+                TrackSelection {
+                    audio_track_index: Some(9),
+                    ..TrackSelection::default()
+                },
+                "scope".into(),
+            )
+            .await
+            .unwrap();
+        let second_plan = second.plan.clone().unwrap();
+        assert!(second_plan.shared_ingest);
+        assert_eq!(second_plan.video_mode, "encode");
+        assert_eq!(second_plan.audio_track, Some(9));
+        let second_resp = second.start().await.unwrap();
+        assert_eq!(second_resp.selected_audio.as_ref().unwrap().input_index, 9);
+        assert_eq!(manager.source_upstream_connections(source), 1);
+        assert_eq!(manager.upstream_connections(), 1);
+
+        let inputs = std::fs::read_to_string(root.path().join("probe.inputs")).unwrap();
+        let lines: Vec<_> = inputs.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].starts_with("http"));
+        assert!(lines[0].ends_with(".ts"));
+
+        assert!(manager.stop(&first_resp.id).await);
+        assert_eq!(manager.source_upstream_connections(source), 1);
+        assert!(manager.stop(&second_resp.id).await);
+        manager.shutdown().await;
+        assert_eq!(manager.source_upstream_connections(source), 0);
+        assert_eq!(manager.upstream_connections(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_live_ingest_before_first_segment_cleans_up_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let probe = root.path().join("probe");
+        std::fs::write(
+            &probe,
+            format!(
+                "#!/bin/sh\nprintf x >> \"$0.count\"\nprintf '%s' '{}'\n",
+                serde_json::to_string(&live_facts()).unwrap()
+            ),
+        )
+        .unwrap();
+        let ffmpeg = root.path().join("encoder");
+        std::fs::write(
+            &ffmpeg,
+            format!(
+                r#"#!/bin/sh
+if [ ! -f "$0.failed_once" ]; then
+    touch "$0.failed_once"
+    printf 'HTTP error 404 Not Found\n' >&2
+    exit 1
+fi
+{}exec sleep 30
+"#,
+                SEGMENT_WRITER.trim_start_matches("#!/bin/sh\n")
+            ),
+        )
+        .unwrap();
+        for file in [&probe, &ffmpeg] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manager = PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe: probe,
+            root: root.path().join("media"),
+            max_sessions: 2,
+            ttl: Duration::from_secs(60),
+        });
+        let source = "https://fixture.invalid/flaky.ts";
+        let failed = manager
+            .prepare_shared_with_selection(
+                source.into(),
+                HashMap::new(),
+                0.0,
+                None,
+                false,
+                true,
+                TrackSelection::default(),
+                "scope".into(),
+            )
+            .await;
+        assert!(failed.is_err());
+        assert!(!root.path().join("probe.count").exists());
+        assert_eq!(manager.source_upstream_connections(source), 0);
+        assert_eq!(manager.upstream_connections(), 0);
+        assert_eq!(std::fs::read_dir(root.path().join("media")).unwrap().count(), 0);
+
+        let recovered = manager
+            .prepare_shared_with_selection(
+                source.into(),
+                HashMap::new(),
+                0.0,
+                None,
+                false,
+                true,
+                TrackSelection::default(),
+                "scope".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.source_upstream_connections(source), 1);
+        drop(recovered);
+        manager.shutdown().await;
+        assert_eq!(manager.source_upstream_connections(source), 0);
+        assert_eq!(std::fs::read_dir(root.path().join("media")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_ingest_falls_back_to_probe_when_ts_segment_contains_unrepresented_data() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let probe = root.path().join("probe");
+        std::fs::write(
+            &probe,
+            r#"#!/bin/sh
+prev=""
+input=""
+for arg do
+    if [ "$prev" = "-i" ]; then input="$arg"; fi
+    prev="$arg"
+done
+printf '%s\n' "$input" >> "$0.inputs"
+case "$input" in
+    *.ts)
+        printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360},{"index":1,"codec_type":"data","codec_name":"bin_data"}]}'
+        ;;
+    *)
+        printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"flac","channels":2}],"format":{"format_name":"matroska,webm"}}'
+        ;;
+esac
+"#,
+        )
+        .unwrap();
+        let ffmpeg = root.path().join("encoder");
+        std::fs::write(
+            &ffmpeg,
+            format!("{}exec sleep 30\n", SEGMENT_WRITER),
+        )
+        .unwrap();
+        for file in [&probe, &ffmpeg] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manager = PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe: probe,
+            root: root.path().join("media"),
+            max_sessions: 2,
+            ttl: Duration::from_secs(60),
+        });
+        let source = "https://fixture.invalid/flac.mkv";
+        let prepared = manager
+            .prepare_shared_with_selection(
+                source.into(),
+                HashMap::new(),
+                0.0,
+                None,
+                false,
+                true,
+                TrackSelection::default(),
+                "scope".into(),
+            )
+            .await
+            .unwrap();
+        let plan = prepared.plan.as_ref().unwrap();
+        assert!(plan.shared_ingest);
+        assert_eq!(plan.audio_mode, "encode");
+        assert_eq!(manager.source_upstream_connections(source), 0);
+        let inputs = std::fs::read_to_string(root.path().join("probe.inputs")).unwrap();
+        let lines: Vec<_> = inputs.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(".ts"));
+        assert_eq!(lines[1], source);
+        drop(prepared);
+        manager.shutdown().await;
     }
 }
