@@ -14,6 +14,28 @@ fn hevc(pix_fmt: &str, transfer: Option<&str>) -> serde_json::Value {
         "avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","color_transfer":transfer})
 }
 
+fn h264(width: u32, height: u32, level: u32) -> serde_json::Value {
+    serde_json::json!({"index":0,"codec_type":"video","codec_name":"h264","width":width,"height":height,
+        "pix_fmt":"yuv420p","profile":"High","level":level,"field_order":"progressive",
+        "avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001"})
+}
+
+fn video_limit(
+    codec: &str,
+    max_width: Option<u32>,
+    max_height: u32,
+    ten_bit: bool,
+    hdr: bool,
+) -> ReceiverVideo {
+    ReceiverVideo {
+        codec: codec.into(),
+        max_width,
+        max_height,
+        ten_bit,
+        hdr,
+    }
+}
+
 fn names(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
@@ -24,26 +46,28 @@ fn receivers_copy_only_the_video_they_declare_and_can_decode() {
     let ten_bit = Receiver {
         ten_bit: true,
         hdr: false,
+        video: Vec::new(),
     };
     let hdr = Receiver {
         ten_bit: true,
         hdr: true,
+        video: Vec::new(),
     };
     let audio = serde_json::json!({"codec_type":"audio","codec_name":"dts","channels":6});
     let hevc_receiver = names(&["h264", "hevc"]);
     let h264_receiver = names(&["h264"]);
     for (video, receiver, declared, width, height, copy) in [
-        (hevc("yuv420p", None), sdr, &hevc_receiver, 3840, 2160, true),
-        (hevc("yuv420p", None), sdr, &h264_receiver, 3840, 2160, false),
-        (hevc("yuv420p", None), sdr, &hevc_receiver, 1920, 1080, false),
-        (hevc("yuv420p10le", None), sdr, &hevc_receiver, 3840, 2160, false),
-        (hevc("yuv420p10le", None), ten_bit, &hevc_receiver, 3840, 2160, true),
-        (hevc("yuv420p10le", Some("smpte2084")), ten_bit, &hevc_receiver, 3840, 2160, false),
-        (hevc("yuv420p10le", Some("smpte2084")), hdr, &hevc_receiver, 3840, 2160, true),
+        (hevc("yuv420p", None), &sdr, &hevc_receiver, 3840, 2160, true),
+        (hevc("yuv420p", None), &sdr, &h264_receiver, 3840, 2160, false),
+        (hevc("yuv420p", None), &sdr, &hevc_receiver, 1920, 1080, false),
+        (hevc("yuv420p10le", None), &sdr, &hevc_receiver, 3840, 2160, false),
+        (hevc("yuv420p10le", None), &ten_bit, &hevc_receiver, 3840, 2160, true),
+        (hevc("yuv420p10le", Some("smpte2084")), &ten_bit, &hevc_receiver, 3840, 2160, false),
+        (hevc("yuv420p10le", Some("smpte2084")), &hdr, &hevc_receiver, 3840, 2160, true),
     ] {
         let probe = probe(video, audio.clone());
         assert_eq!(
-            probe.receiver_video(&receiver, declared, width, height),
+            probe.receiver_video(receiver, declared, width, height),
             copy,
             "{receiver:?} {declared:?} {width}x{height}"
         );
@@ -129,6 +153,330 @@ fn receivers_never_get_original_hevc_hls() {
 }
 
 #[test]
+fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
+    let audio = serde_json::json!({"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2});
+    let mixed = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: vec![
+            video_limit("h264", Some(1920), 1080, false, false),
+            video_limit("hevc", Some(3840), 2160, true, true),
+        ],
+    };
+    let declared = names(&["h264", "hevc", "vp9"]);
+    assert!(!probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&mixed, 3840, 2160));
+    assert!(probe(h264(1920, 1080, 41), audio.clone()).receiver_h264(&mixed, 3840, 2160));
+    assert!(probe(hevc("yuv420p10le", Some("smpte2084")), audio.clone()).receiver_video(&mixed, &declared, 3840, 2160));
+    assert!(probe(hevc("yuv420p", None), audio.clone()).receiver_video(&mixed, &declared, 3840, 2160));
+    let vp9_1080 = serde_json::json!({"codec_type":"video","codec_name":"vp9","profile":"Profile 0",
+        "width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"25/1","r_frame_rate":"25/1"});
+    assert!(!probe(vp9_1080, audio.clone()).receiver_video(&mixed, &declared, 3840, 2160));
+
+    let per_codec_hdr = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: vec![
+            video_limit("h264", Some(1920), 1080, false, false),
+            video_limit("hevc", Some(3840), 2160, false, false),
+            video_limit("vp9", Some(3840), 2160, true, true),
+        ],
+    };
+    assert!(probe(hevc("yuv420p", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
+    assert!(!probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
+    assert!(!probe(hevc("yuv420p10le", Some("smpte2084")), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
+    let vp9_hdr = serde_json::json!({"codec_type":"video","codec_name":"vp9","profile":"Profile 2",
+        "width":3840,"height":2160,"pix_fmt":"yuv420p10le","color_transfer":"smpte2084",
+        "avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001"});
+    assert!(probe(vp9_hdr, audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
+
+    let sdr_10bit_hevc = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: vec![
+            video_limit("h264", None, 1080, false, false),
+            video_limit("H265", None, 2160, true, false),
+        ],
+    };
+    assert!(probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
+    assert!(!probe(hevc("yuv420p10le", Some("smpte2084")), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
+    assert!(probe(h264(1920, 1080, 41), audio.clone()).receiver_h264(&sdr_10bit_hevc, 3840, 2160));
+    assert!(!probe(h264(2560, 1080, 50), audio.clone()).receiver_h264(&sdr_10bit_hevc, 3840, 2160));
+
+    let flat = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: Vec::new(),
+    };
+    assert!(probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&flat, 3840, 2160));
+    assert!(probe(hevc("yuv420p10le", Some("smpte2084")), audio).receiver_video(&flat, &declared, 3840, 2160));
+}
+
+#[test]
+fn direct_format_respects_receiver_per_codec_limits() {
+    let audio = serde_json::json!({"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2});
+    let selection = TrackSelection::default();
+    let base_caps = Capabilities {
+        direct_play: true,
+        hevc: true,
+        hevc_sdr: true,
+        max_width: 3840,
+        max_height: 2160,
+        direct_video_codecs: Some(names(&["h264", "hevc"])),
+        direct_audio_codecs: Some(names(&["aac"])),
+        receiver: Some(Receiver {
+            ten_bit: true,
+            hdr: true,
+            video: vec![
+                video_limit("h264", Some(1920), 1080, false, false),
+                video_limit("hevc", Some(3840), 2160, true, true),
+            ],
+        }),
+        ..Capabilities::default()
+    };
+
+    for format in ["mov,mp4", "hls"] {
+        let mut h264_4k = probe(h264(3840, 2160, 51), audio.clone());
+        h264_4k.format["format_name"] = serde_json::json!(format);
+        assert_eq!(
+            direct_format(&h264_4k, &base_caps, h264_4k.streams.get(1), &selection),
+            None,
+            "{format}"
+        );
+        let mut h264_1080 = probe(h264(1920, 1080, 41), audio.clone());
+        h264_1080.format["format_name"] = serde_json::json!(format);
+        assert_eq!(
+            direct_format(&h264_1080, &base_caps, h264_1080.streams.get(1), &selection),
+            Some(if format == "hls" { "hls" } else { "mp4" }),
+            "{format}"
+        );
+    }
+
+    let mut hevc_4k_mp4 = probe(hevc("yuv420p", None), audio.clone());
+    hevc_4k_mp4.streams[0].level = Some(150);
+    hevc_4k_mp4.format["format_name"] = serde_json::json!("mov,mp4");
+    assert_eq!(
+        direct_format(&hevc_4k_mp4, &base_caps, hevc_4k_mp4.streams.get(1), &selection),
+        Some("mp4")
+    );
+    let hevc_1080_caps = Capabilities {
+        receiver: Some(Receiver {
+            ten_bit: false,
+            hdr: false,
+            video: vec![
+                video_limit("h264", Some(3840), 2160, false, false),
+                video_limit("hevc", Some(1920), 1080, false, false),
+            ],
+        }),
+        ..base_caps.clone()
+    };
+    assert_eq!(
+        direct_format(&hevc_4k_mp4, &hevc_1080_caps, hevc_4k_mp4.streams.get(1), &selection),
+        None
+    );
+
+    let flat_caps = Capabilities {
+        receiver: Some(Receiver {
+            ten_bit: true,
+            hdr: true,
+            video: Vec::new(),
+        }),
+        ..base_caps
+    };
+    let mut h264_4k_mp4 = probe(h264(3840, 2160, 51), audio);
+    h264_4k_mp4.format["format_name"] = serde_json::json!("mov,mp4");
+    assert_eq!(
+        direct_format(&h264_4k_mp4, &flat_caps, h264_4k_mp4.streams.get(1), &selection),
+        Some("mp4")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
+    let audio = serde_json::json!({"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2});
+    let subtitle = serde_json::json!({"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}});
+    let receiver_1080_h264_4k_hevc = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: vec![
+            video_limit("h264", Some(1920), 1080, false, false),
+            video_limit("hevc", Some(3840), 2160, true, true),
+        ],
+    };
+    let receiver_720_h264_4k_hevc_8bit = Receiver {
+        ten_bit: false,
+        hdr: false,
+        video: vec![
+            video_limit("h264", Some(1280), 720, false, false),
+            video_limit("hevc", Some(3840), 2160, false, false),
+        ],
+    };
+    let receiver_flat_4k = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: Vec::new(),
+    };
+    let mut hevc_4k_hdr = hevc("yuv420p10le", Some("smpte2084"));
+    hevc_4k_hdr["index"] = serde_json::json!(0);
+    let mut hevc_4k_10bit_sdr = hevc("yuv420p10le", None);
+    hevc_4k_10bit_sdr["index"] = serde_json::json!(0);
+    let mut hevc_4k_8bit_sdr = hevc("yuv420p", None);
+    hevc_4k_8bit_sdr["index"] = serde_json::json!(0);
+
+    for (case, video, receiver, live, subtitle_index, mode, codec, dims, seg_prefix) in [
+        (
+            "4k-h264-on-1080p-h264-4k-hevc-encodes-1080p",
+            h264(3840, 2160, 51),
+            receiver_1080_h264_4k_hevc.clone(),
+            false,
+            None,
+            "encode",
+            "h264",
+            (1920, 1080),
+            "fmp4:",
+        ),
+        (
+            "1080p-h264-on-1080p-h264-4k-hevc-copies",
+            h264(1920, 1080, 41),
+            receiver_1080_h264_4k_hevc.clone(),
+            false,
+            None,
+            "copy",
+            "h264",
+            (1920, 1080),
+            "fmp4:",
+        ),
+        (
+            "4k-hevc-hdr-on-1080p-h264-4k-hevc-copies",
+            hevc_4k_hdr.clone(),
+            receiver_1080_h264_4k_hevc.clone(),
+            false,
+            None,
+            "copy",
+            "hevc",
+            (3840, 2160),
+            "fmp4:",
+        ),
+        (
+            "4k-h264-on-720p-h264-4k-hevc-scales-to-720p",
+            h264(3840, 2160, 51),
+            receiver_720_h264_4k_hevc_8bit.clone(),
+            false,
+            None,
+            "encode",
+            "h264",
+            (1280, 720),
+            "fmp4:",
+        ),
+        (
+            "4k-hevc-10bit-on-8bit-hevc-encodes-to-h264-720p",
+            hevc_4k_10bit_sdr,
+            receiver_720_h264_4k_hevc_8bit.clone(),
+            false,
+            None,
+            "encode",
+            "h264",
+            (1280, 720),
+            "fmp4:",
+        ),
+        (
+            "4k-hevc-8bit-on-720p-h264-4k-hevc-copies",
+            hevc_4k_8bit_sdr,
+            receiver_720_h264_4k_hevc_8bit,
+            false,
+            None,
+            "copy",
+            "hevc",
+            (3840, 2160),
+            "fmp4:",
+        ),
+        (
+            "4k-h264-on-flat-4k-receiver-copies",
+            h264(3840, 2160, 51),
+            receiver_flat_4k,
+            false,
+            None,
+            "copy",
+            "h264",
+            (3840, 2160),
+            "fmp4:",
+        ),
+        (
+            "live-subtitle-4k-h264-on-1080p-h264-encodes-mpegts",
+            h264(3840, 2160, 51),
+            receiver_1080_h264_4k_hevc.clone(),
+            true,
+            Some(2),
+            "encode",
+            "h264",
+            (1920, 1080),
+            "mpegts:",
+        ),
+        (
+            "live-subtitle-1080p-h264-on-1080p-h264-copies-mpegts",
+            h264(1920, 1080, 41),
+            receiver_1080_h264_4k_hevc,
+            true,
+            Some(2),
+            "copy",
+            "h264",
+            (1920, 1080),
+            "mpegts:",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut streams = vec![video, audio.clone()];
+        if subtitle_index.is_some() {
+            streams.push(subtitle.clone());
+        }
+        let facts = serde_json::json!({
+            "streams": streams,
+            "format": {"duration": "180", "format_name": "matroska,webm"}
+        });
+        let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
+        let caps = Capabilities {
+            direct_play: true,
+            direct_mp4: Some(false),
+            direct_hls: Some(true),
+            max_width: 3840,
+            max_height: 2160,
+            hevc: true,
+            hevc_sdr: true,
+            direct_video_codecs: Some(names(&["h264", "hevc"])),
+            direct_audio_codecs: Some(names(&["aac"])),
+            receiver: Some(receiver),
+            ..Capabilities::default()
+        };
+        let prepared = manager
+            .prepare_with_selection(
+                "https://fixture.invalid/cast.mkv".into(),
+                HashMap::new(),
+                0.0,
+                Some(caps),
+                false,
+                live,
+                None,
+                TrackSelection {
+                    subtitle_track_index: subtitle_index,
+                    ..TrackSelection::default()
+                },
+            )
+            .await
+            .unwrap();
+        let plan = prepared.plan.as_ref().unwrap();
+        assert_eq!(plan.video_mode, mode, "{case}");
+        assert_eq!(plan.video_codec, codec, "{case}");
+        assert_eq!((plan.width, plan.height), dims, "{case}");
+        assert!(
+            plan.segmentation.starts_with(seg_prefix),
+            "{case}: {}",
+            plan.segmentation
+        );
+        drop(prepared);
+    }
+}
+
+#[test]
 fn ass_drawings_are_dropped_from_webvtt_and_dialogue_is_kept() {
     let vtt = "WEBVTT\n\n00:00.500 --> 00:02.000\nFirst line\nSecond line\n\n00:04.500 --> 00:05.500\nm 0 0 l 100 0 100 100 0 100\n\n00:05.600 --> 00:06.500\n<i>Italic</i> and <b>bold</b>\n";
     let kept = String::from_utf8(hls::without_drawing_cues(vtt.as_bytes().to_vec())).unwrap();
@@ -195,6 +543,7 @@ async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
             Receiver {
                 ten_bit: true,
                 hdr: false,
+                video: Vec::new(),
             },
             names(&["h264", "hevc"]),
             names(&["aac", "ac3"]),

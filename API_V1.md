@@ -96,24 +96,29 @@ selection and language preferences are passed to the inspected engine planner.
 `subtitles_off` cannot be combined with a subtitle index or preferred subtitle
 language.
 
-`receiver` (optional, `{"ten_bit": bool, "hdr": bool}`) marks a cast receiver
-(Google Cast, AirPlay). Its `video_codecs`/`audio_codecs` are the receiver's
-decoders (`h264`, `hevc`, `vp9`, `av1`; `aac`, `ac3`, `eac3`), `max_width`/
-`max_height` its largest picture, and `protocol` is `hls` or `native_mp4`.
-Managed output is HLS fMP4, and every subtitle stays a WebVTT rendition:
+`receiver` (optional, `{"ten_bit": bool, "hdr": bool, "video": [{"codec": str, "max_width": u32?, "max_height": u32, "ten_bit": bool, "hdr": bool}]}`)
+marks a cast receiver (Google Cast, AirPlay). Its `video_codecs`/`audio_codecs`
+are the receiver's decoders (`h264`, `hevc`, `vp9`, `av1`; `aac`, `ac3`,
+`eac3`), `max_width`/`max_height` its largest picture, and `protocol` is `hls`
+or `native_mp4`. When `video` is non-empty, each source codec is checked against
+its own entry (omitting `max_width` derives 16:9 width from `max_height`) and
+unlisted codecs are not copied; when `video` is omitted or empty, top-level
+`max_width`/`max_height`/`ten_bit`/`hdr` apply to every declared codec. Managed
+output is HLS fMP4, and every subtitle stays a WebVTT rendition:
 
 | Source | Plan |
 |---|---|
-| H.264, or HEVC/VP9/AV1 the receiver declares within its size, bit depth (`ten_bit`) and HDR (`hdr`) | Video copied (remux) |
-| Anything else (MPEG-2, HEVC 10-bit without `ten_bit`, HDR without `hdr`, over size) | Video encoded to H.264 at the receiver's largest size |
+| H.264, or HEVC/VP9/AV1 the receiver declares within that codec's size, bit depth (`ten_bit`) and HDR (`hdr`) | Video copied (remux) |
+| Anything else (MPEG-2, HEVC 10-bit without `ten_bit`, HDR without `hdr`, over codec size) | Video encoded to H.264 at H.264's max size (capped at 1080p) |
 | AAC LC stereo; AC-3 (≤ 6 ch) or E-AC-3 (≤ 8 ch) the receiver declares | Audio copied |
 | DTS, TrueHD, multichannel AAC, undeclared AC-3/E-AC-3, MP2 | Audio encoded to AAC stereo |
-| Original MP4/HLS with H.264 and AAC | Original delivery, as for browsers; original HEVC HLS is never handed to a receiver |
+| Original MP4/HLS with H.264 and AAC within H.264's max size | Original delivery, as for browsers; original HEVC HLS is never handed to a receiver |
 
 A resumed on-demand copy starts at the preceding keyframe and reports it as
 `position`. Live receivers read the shared ingest; a live receiver with a
 selected subtitle uses MPEG-TS, so its video is copied only when it is H.264.
-`hdr` requires `ten_bit`, and `progressive` is refused for receivers. Normalized output plans, including chosen tracks and conversion modes,
+`hdr` requires `ten_bit` (both top-level and per entry), duplicate codecs in
+`video` are rejected, and `progressive` is refused for receivers. Normalized output plans, including chosen tracks and conversion modes,
 still determine worker sharing; request preferences cannot merge incompatible
 outputs. Use matching control clients/gateway builds for these new fields.
 
