@@ -670,15 +670,16 @@ async fn validates_before_spawning_and_redacts_errors() {
 #[tokio::test]
 async fn vod_hls_planning_keeps_copy_inside_the_cache_budget() {
     for (case, video_rate, tags, container_rate, expected) in [
-        ("high_video", serde_json::json!("32000000"), serde_json::json!({}), serde_json::json!("40000000"), "encode"),
-        ("at_limit", serde_json::json!("24000000"), serde_json::json!({}), serde_json::Value::Null, "copy"),
-        ("over_limit", serde_json::json!(24000001u64), serde_json::json!({}), serde_json::Value::Null, "encode"),
-        ("low_video", serde_json::json!("8000000"), serde_json::json!({}), serde_json::json!("40000000"), "copy"),
-        ("matroska_bps", serde_json::Value::Null, serde_json::json!({"BPS":"32000000"}), serde_json::Value::Null, "encode"),
-        ("matroska_bps_eng", serde_json::Value::Null, serde_json::json!({"BPS-eng":"32000000"}), serde_json::Value::Null, "encode"),
-        ("container_fallback", serde_json::Value::Null, serde_json::json!({}), serde_json::json!(32000000u64), "encode"),
+        ("high_video", serde_json::json!("90000000"), serde_json::json!({}), serde_json::json!("100000000"), "encode"),
+        ("at_limit", serde_json::json!("80000000"), serde_json::json!({}), serde_json::Value::Null, "copy"),
+        ("over_limit", serde_json::json!(80000001u64), serde_json::json!({}), serde_json::Value::Null, "encode"),
+        ("high_rate_copy", serde_json::json!("75500000"), serde_json::json!({}), serde_json::Value::Null, "copy"),
+        ("low_video", serde_json::json!("8000000"), serde_json::json!({}), serde_json::json!("100000000"), "copy"),
+        ("matroska_bps", serde_json::Value::Null, serde_json::json!({"BPS":"90000000"}), serde_json::Value::Null, "encode"),
+        ("matroska_bps_eng", serde_json::Value::Null, serde_json::json!({"BPS-eng":"90000000"}), serde_json::Value::Null, "encode"),
+        ("container_fallback", serde_json::Value::Null, serde_json::json!({}), serde_json::json!(90000000u64), "encode"),
         ("unknown", serde_json::json!("N/A"), serde_json::json!({}), serde_json::Value::Null, "copy"),
-        ("invalid_video", serde_json::json!(-1), serde_json::json!({}), serde_json::json!("32000000"), "encode"),
+        ("invalid_video", serde_json::json!(-1), serde_json::json!({}), serde_json::json!("90000000"), "encode"),
     ] {
         let root = tempfile::tempdir().unwrap();
         let facts = serde_json::json!({
@@ -702,7 +703,11 @@ async fn vod_hls_planning_keeps_copy_inside_the_cache_budget() {
 #[cfg(unix)]
 #[tokio::test]
 async fn high_rate_hls_fallback_fits_the_bounded_encoder_without_capping_ordinary_copy() {
-    for (rate, expected, dimensions) in [(32000000u64,"encode",(1920,1080)),(8000000,"copy",(3840,2160))] {
+    for (rate, expected, dimensions) in [
+        (90000000u64, "encode", (1920, 1080)),
+        (75500000, "copy", (3840, 2160)),
+        (8000000, "copy", (3840, 2160)),
+    ] {
         let root=tempfile::tempdir().unwrap();
         let facts=serde_json::json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264",
             "width":3840,"height":2160,"pix_fmt":"yuv420p","profile":"High","level":51,

@@ -14,6 +14,35 @@ fn hdr_resize_precedes_expensive_float_filters() {
     assert!(!filter.contains("force_original_aspect_ratio"));
 }
 
+#[test]
+fn anamorphic_sources_scale_by_sar_while_square_pixels_keep_existing_filters() {
+    let square: ProbeStream = serde_json::from_value(serde_json::json!({
+        "width": 1920, "height": 1080, "sample_aspect_ratio": "1:1"
+    }))
+    .unwrap();
+    assert_eq!(hls::display_width(&square), Some(1920));
+    assert_eq!(hls::scale_filter_for(&square, 1280, 720), scale_filter(1280, 720));
+    assert_eq!(hls::hdr_filter_for(&square, 1280, 720), hdr_filter(1280, 720));
+
+    let pal: ProbeStream = serde_json::from_value(serde_json::json!({
+        "width": 720, "height": 576, "sample_aspect_ratio": "16:15"
+    }))
+    .unwrap();
+    assert_eq!(hls::display_width(&pal), Some(768));
+    let sdr = hls::scale_filter_for(&pal, 768, 576);
+    assert!(sdr.contains("iw*sar"));
+    assert!(sdr.ends_with(":flags=fast_bilinear,setsar=1"));
+    let hdr = hls::hdr_filter_for(&pal, 768, 576);
+    assert!(hdr.contains("iw*sar"));
+    assert!(hdr.ends_with(",sidedata=mode=delete,setsar=1"));
+
+    let hdv: ProbeStream = serde_json::from_value(serde_json::json!({
+        "width": 1440, "height": 1080, "sample_aspect_ratio": "4:3"
+    }))
+    .unwrap();
+    assert_eq!(hls::display_width(&hdv), Some(1920));
+}
+
 fn hdr_fixture_transform(transfer: &str) -> String {
     format!("zscale=transferin=bt709:primariesin=bt709:matrixin=bt709:transfer={transfer}:primaries=bt2020:matrix=bt2020nc:npl=100,format=yuv420p10le")
 }

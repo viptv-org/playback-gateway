@@ -566,6 +566,21 @@ impl Workers {
         let timestamp = now.saturating_add(started.elapsed().as_secs());
         self.require_active(principal, timestamp).await?;
         self.retire_unjoinable_live_job(request, plan, timestamp).await?;
+        if !request.input.live && plan.video_mode == "encode" {
+            let stopped = self
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_unavailable")?
+                .stop_idle_vod_encodes_except(principal, request, plan);
+            if stopped {
+                if let Err(error) = self.reap(timestamp).await {
+                    tracing::warn!(
+                        error,
+                        "Idle VOD encode teardown before a new encode is still pending"
+                    );
+                }
+            }
+        }
         let reservation = {
             let mut sessions = self
                 .sessions
@@ -603,6 +618,14 @@ impl Workers {
             }
         };
         if !reservation.start_job {
+            if reservation.stopped_idle {
+                if let Err(error) = self.reap(timestamp).await {
+                    tracing::warn!(
+                        error,
+                        "Idle VOD encode teardown after reservation is still pending"
+                    );
+                }
+            }
             return Ok(reservation.viewer);
         }
         let job = reservation.viewer.job_id.clone();
@@ -629,6 +652,14 @@ impl Workers {
             failure: Failure::ProcessingFailed,
             complete: false,
         };
+        if reservation.stopped_idle {
+            if let Err(error) = self.reap(timestamp).await {
+                tracing::warn!(
+                    error,
+                    "Idle VOD encode teardown before startup is still pending"
+                );
+            }
+        }
         let remaining = deadline.saturating_sub(started.elapsed());
         let operation = service_telemetry::observe(service_telemetry::Operation::EngineStart);
         let opening = tokio::time::timeout(remaining, prepared.start());

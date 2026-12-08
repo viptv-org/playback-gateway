@@ -78,15 +78,15 @@ use direct_gate::direct_file_extension;
 use direct_gate::direct_format;
 #[cfg(feature = "media")]
 use hls::{
-    cache_safe, dimensions, hdr_filter, media_type, playback_ready, scale_filter,
-    stable_hls_target_duration, Throttle, HLS_DELETE_GRACE_SECONDS, HLS_INITIAL_SEGMENT_SECONDS,
-    HLS_SEGMENT_SECONDS, HLS_THROTTLE_TICK, HLS_WINDOW_SECONDS,
+    cache_safe, dimensions, media_type, playback_ready, stable_hls_target_duration, Throttle,
+    HLS_DELETE_GRACE_SECONDS, HLS_INITIAL_SEGMENT_SECONDS, HLS_SEGMENT_SECONDS, HLS_THROTTLE_TICK,
+    HLS_WINDOW_SECONDS,
 };
 #[cfg(test)]
 #[cfg(feature = "media")]
 use hls::{
-    hdr_size, newest_segment, segment_number, HLS_THROTTLE_AHEAD_SEGMENTS,
-    HLS_THROTTLE_RESUME_SEGMENTS,
+    hdr_filter, hdr_size, newest_segment, scale_filter, segment_number,
+    HLS_THROTTLE_AHEAD_SEGMENTS, HLS_THROTTLE_RESUME_SEGMENTS,
 };
 #[cfg(test)]
 #[cfg(feature = "media")]

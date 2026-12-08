@@ -142,7 +142,97 @@ async fn failing_gpu_tone_mapping_keeps_a_qualified_qsv_encoder() {
     assert!(!attempts[0].contains("-color_primaries"), "output color options must not request an automatic software format conversion: {attempts:?}");
     assert!(attempts[0].contains("sidedata=mode=delete"));
     assert!(attempts[0].contains("-c:a copy"));
+    assert!(attempts[0].contains("-async_depth 4"));
+    assert!(attempts[0].contains("-filter_threads "));
     assert_eq!(manager.tone_mapping_status(), "software");
+    assert!(manager.stop(&result.id).await);
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qsv_pq_uses_lut3d_when_available_and_hlg_uses_prescaled_zscale() {
+    const HLG_HEVC: &str = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","profile":"Main 10","width":3840,"height":1600,"pix_fmt":"yuv420p10le","sample_aspect_ratio":"1:1","field_order":"progressive","color_transfer":"arib-std-b67","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"matroska,webm","duration":"10"}}"#;
+
+    let root = tempfile::tempdir().unwrap();
+    let media_root = root.path().join("media");
+    let (ffprobe, ffmpeg) = scripted(root.path(), HDR10_HEVC, "never-matches");
+    let manager = PlaybackManager::new_with_qsv(
+        Config {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe,
+            root: media_root.clone(),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        },
+        Some("/dev/dri/renderD128".into()),
+    );
+    manager.qsv_ready.set(true).unwrap();
+    manager
+        .filters
+        .set(["zscale", "tonemap", "sidedata", "lut3d"].map(String::from).into())
+        .unwrap();
+    let result = manager
+        .start_with_permit(
+            "http://fixture.invalid/pq".into(),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                ..Default::default()
+            }),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
+    assert!(attempts.contains("vpp_qsv=w=1920:h=800:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='"));
+    assert!(attempts.contains("pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,sidedata=mode=delete"));
+    assert!(attempts.contains("-async_depth 4"));
+    assert!(attempts.contains("-filter_threads "));
+    assert!(media_root.join(".luts").join("pq-mobius-33.cube").is_file());
+    assert!(manager.stop(&result.id).await);
+    manager.shutdown().await;
+
+    let hlg_root = tempfile::tempdir().unwrap();
+    let (ffprobe, ffmpeg) = scripted(hlg_root.path(), HLG_HEVC, "never-matches");
+    let manager = PlaybackManager::new_with_qsv(
+        Config {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe,
+            root: hlg_root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        },
+        Some("/dev/dri/renderD128".into()),
+    );
+    manager.qsv_ready.set(true).unwrap();
+    manager
+        .filters
+        .set(["zscale", "tonemap", "sidedata", "lut3d"].map(String::from).into())
+        .unwrap();
+    let result = manager
+        .start_with_permit(
+            "http://fixture.invalid/hlg".into(),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                ..Default::default()
+            }),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
+    assert!(!attempts.contains("lut3d="));
+    assert!(attempts.contains("vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,sidedata=mode=delete"));
     assert!(manager.stop(&result.id).await);
     manager.shutdown().await;
 }

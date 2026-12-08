@@ -441,3 +441,107 @@ fn caption_cleanup_does_not_delete_current_vtt_when_av_buffers_75s_ahead() {
         throttle.caption_deleted_below()
     );
 }
+
+#[tokio::test]
+async fn byte_pressure_trims_watched_av_prefix_to_budget_without_touching_tail_or_captions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut throttle = Throttle::on_demand();
+    let segment_bytes = 16 * 1024 * 1024u64;
+    let mut av = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    let mut captions = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    for i in 0..30u64 {
+        let video = format!("segment-{i:09}.ts");
+        let file = std::fs::File::create(dir.path().join(&video)).unwrap();
+        file.set_len(segment_bytes).unwrap();
+        av.push_str(&format!("#EXTINF:2.000000,\n{video}\n"));
+
+        let text = format!("index{i}.vtt");
+        tokio::fs::write(dir.path().join(&text), "WEBVTT\n\n")
+            .await
+            .unwrap();
+        captions.push_str(&format!("#EXTINF:2.000000,\n{text}\n"));
+    }
+    tokio::fs::write(dir.path().join("index.m3u8"), &av)
+        .await
+        .unwrap();
+    tokio::fs::write(dir.path().join("index_vtt.m3u8"), &captions)
+        .await
+        .unwrap();
+
+    throttle.observe("segment-000000024.ts");
+    hls::reclaim_vod_prefix(dir.path(), &mut throttle).await;
+
+    let mut remaining_bytes = 0u64;
+    for i in 0..30u64 {
+        let path = dir.path().join(format!("segment-{i:09}.ts"));
+        if let Ok(meta) = tokio::fs::metadata(&path).await {
+            remaining_bytes += meta.len();
+        }
+        assert!(
+            dir.path().join(format!("index{i}.vtt")).exists(),
+            "byte-pressure trim must not delete caption index{i}.vtt"
+        );
+    }
+    assert!(remaining_bytes <= hls::HLS_CACHE_TRIM_BYTES);
+    assert!(cache_safe(dir.path(), false).await);
+    assert!(!dir.path().join("segment-000000000.ts").exists());
+    for i in 18..30u64 {
+        assert!(
+            dir.path().join(format!("segment-{i:09}.ts")).exists(),
+            "recent 12s tail and unconsumed segment {i} must survive byte-pressure trim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn byte_pressure_stops_at_min_delete_grace_under_80mbps_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut throttle = Throttle::on_demand();
+    let segment_bytes = 20 * 1024 * 1024u64;
+    let mut av = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    let mut captions = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    for i in 0..35u64 {
+        let video = format!("segment-{i:09}.ts");
+        let file = std::fs::File::create(dir.path().join(&video)).unwrap();
+        file.set_len(segment_bytes).unwrap();
+        av.push_str(&format!("#EXTINF:2.000000,\n{video}\n"));
+
+        let text = format!("index{i}.vtt");
+        tokio::fs::write(dir.path().join(&text), "WEBVTT\n\n")
+            .await
+            .unwrap();
+        captions.push_str(&format!("#EXTINF:2.000000,\n{text}\n"));
+    }
+    tokio::fs::write(dir.path().join("index.m3u8"), &av)
+        .await
+        .unwrap();
+    tokio::fs::write(dir.path().join("index_vtt.m3u8"), &captions)
+        .await
+        .unwrap();
+
+    throttle.observe("segment-000000019.ts");
+    hls::reclaim_vod_prefix(dir.path(), &mut throttle).await;
+
+    let min_preserved = 20 - u64::from(hls::HLS_MIN_DELETE_GRACE_SECONDS / HLS_SEGMENT_SECONDS) - 1;
+    for i in 0..min_preserved {
+        assert!(
+            !dir.path().join(format!("segment-{i:09}.ts")).exists(),
+            "watched segment {i} older than min delete grace should be trimmed"
+        );
+    }
+    let mut remaining_bytes = 0u64;
+    for i in min_preserved..35u64 {
+        let path = dir.path().join(format!("segment-{i:09}.ts"));
+        assert!(
+            path.exists(),
+            "12s tail and unconsumed segment {i} must be preserved"
+        );
+        remaining_bytes += tokio::fs::metadata(&path).await.unwrap().len();
+    }
+    for i in 0..35u64 {
+        assert!(dir.path().join(format!("index{i}.vtt")).exists());
+    }
+    assert!(remaining_bytes > hls::HLS_CACHE_TRIM_BYTES);
+    assert!(remaining_bytes < hls::HLS_CACHE_MAX_BYTES);
+    assert!(cache_safe(dir.path(), false).await);
+}

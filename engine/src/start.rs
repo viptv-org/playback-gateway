@@ -1,5 +1,12 @@
 use super::*;
 
+fn cpu_filter_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 6)
+}
+
 impl PlaybackManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_with_selection(
@@ -616,8 +623,9 @@ impl PlaybackManager {
         };
         // Encoders never upscale. Normalize excess capability headroom before
         // computing transforms so equivalent output requests share one plan.
-        let width = width.min(probe.video()?.width.unwrap_or(width)) / 2 * 2;
-        let height = height.min(probe.video()?.height.unwrap_or(height)) / 2 * 2;
+        let video = probe.video()?;
+        let width = width.min(hls::display_width(video).unwrap_or(width)) / 2 * 2;
+        let height = height.min(video.height.unwrap_or(height)) / 2 * 2;
         let hdr_transfer = probe.hdr_transfer()?;
         let hdr = hdr_transfer.is_some();
         let interlaced = probe.interlaced();
@@ -626,8 +634,10 @@ impl PlaybackManager {
         let mut transforms = Vec::new();
         // A GPU tone mapper replaces only the HDR step; deinterlacing stays on the CPU.
         let mut deinterlace = None;
+        let mut lut3d_available = false;
         if !receiver_copy && (deinterlace_needed || hdr) {
             let filters = self.available_filters().await?;
+            lut3d_available = filters.contains("lut3d");
             if deinterlace_needed {
                 let filter = if filters.contains("bwdif") {
                     "bwdif"
@@ -655,11 +665,11 @@ impl PlaybackManager {
                 {
                     return Err("HDR10/HLG conversion requires FFmpeg zscale, tonemap and sidedata filters; select an SDR source".into());
                 }
-                transforms.push(hdr_filter(width, height));
+                transforms.push(hls::hdr_filter_for(video, width, height));
             }
         }
         if !hdr {
-            transforms.push(scale_filter(width, height));
+            transforms.push(hls::scale_filter_for(video, width, height));
         }
         let duration = if live { None } else { probe.duration() };
         if duration.is_some_and(|duration| position >= duration) {
@@ -898,6 +908,14 @@ impl PlaybackManager {
                 pipeline = hardware::Pipeline::QsvEncode;
             }
             let tone_map = hardware::tone_map(accel.vaapi, hdr_transfer);
+            let pq_lut = if pipeline == hardware::Pipeline::QsvDecode
+                && hdr_transfer == Some("smpte2084")
+                && lut3d_available
+            {
+                hardware::ensure_pq_mobius_lut(&root).await
+            } else {
+                None
+            };
             let engine_started = Instant::now();
             loop {
                 let mut cmd = Command::new(&self.config.ffmpeg);
@@ -1008,7 +1026,13 @@ impl PlaybackManager {
                     let filter = match pipeline {
                         hardware::Pipeline::QsvDecode => {
                             if hdr {
-                                hardware::qsv_hdr_filter(probe.video()?, &transforms.join(","))
+                                hardware::qsv_hdr_filter(
+                                    probe.video()?,
+                                    width,
+                                    height,
+                                    hdr_transfer,
+                                    pq_lut.as_deref(),
+                                )
                             } else {
                                 hardware::scale(probe.video()?, width, height)
                             }
@@ -1035,6 +1059,9 @@ impl PlaybackManager {
                     } else {
                         filter
                     };
+                    if hdr || deinterlace_needed {
+                        cmd.args(["-filter_threads", &cpu_filter_threads().to_string()]);
+                    }
                     cmd.arg("-vf").arg(filter);
                     if hdr && !pipeline.accelerated() {
                         cmd.args([
@@ -1095,7 +1122,7 @@ impl PlaybackManager {
                             "-look_ahead",
                             "0",
                             "-async_depth",
-                            "1",
+                            "4",
                             "-bf",
                             "0",
                             "-fpsmax",

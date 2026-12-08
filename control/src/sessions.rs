@@ -45,6 +45,7 @@ pub struct Viewer {
 pub struct Reservation {
     pub viewer: Viewer,
     pub start_job: bool,
+    pub(crate) stopped_idle: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobState {
@@ -373,6 +374,7 @@ impl Sessions {
             return Ok(Reservation {
                 viewer,
                 start_job: false,
+                stopped_idle: false,
             });
         }
         self.reserve_new(principal, request, plan, idempotency, now, None)
@@ -594,6 +596,7 @@ impl Sessions {
         job.viewers.insert(id.clone());
         job.reservations.insert(principal.key.id.clone());
         job.idle_since = None;
+        let keep_fingerprint = (!request.input.live && encodes_video).then(|| job.fingerprint.clone());
         self.viewers.insert(
             id,
             OwnedViewer {
@@ -610,9 +613,13 @@ impl Sessions {
                 subtitle_sync: None,
             },
         );
+        let stopped_idle = keep_fingerprint
+            .as_deref()
+            .is_some_and(|keep| self.stop_idle_vod_encodes_for_owner(&principal.key.id, keep));
         Ok(Reservation {
             viewer: view,
             start_job,
+            stopped_idle,
         })
     }
     pub fn ready(&mut self, id: &str, now: u64) -> bool {
@@ -878,16 +885,33 @@ impl Sessions {
         viewer.view.expires_at = now;
         let job_id = viewer.view.job_id.clone();
         let owner = viewer.owner.clone();
+        let mut stop_detached = false;
         if let Some(job) = self.jobs.get_mut(&job_id) {
             job.viewers.remove(id);
             if job.viewers.is_empty() {
                 job.idle_since = Some(now);
+                stop_detached = !job.live && job.encodes_video && job.state == JobState::Ready;
             } else if !job
                 .viewers
                 .iter()
                 .any(|id| self.viewers.get(id).is_some_and(|v| v.owner == owner))
             {
                 job.reservations.remove(&owner);
+            }
+        }
+        if stop_detached {
+            let owner_has_other_vod_encode = self.jobs.values().any(|other| {
+                other.id != job_id
+                    && !other.live
+                    && other.encodes_video
+                    && other.state != JobState::Stopping
+                    && !other.viewers.is_empty()
+                    && other.reservations.contains(&owner)
+            });
+            if owner_has_other_vod_encode {
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    job.state = JobState::Stopping;
+                }
             }
         }
     }
@@ -973,6 +997,37 @@ impl Sessions {
                 && job.idle_since.is_some()
                 && job.state == JobState::Ready
                 && job.source != source
+            {
+                job.state = JobState::Stopping;
+                stopped = true;
+            }
+        }
+        stopped
+    }
+    pub fn stop_idle_vod_encodes_except(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+    ) -> bool {
+        if request.input.live || plan.video_mode != "encode" {
+            return false;
+        }
+        let Ok((_, fingerprint)) = job_identity(request, plan) else {
+            return false;
+        };
+        self.stop_idle_vod_encodes_for_owner(&principal.key.id, &fingerprint)
+    }
+    fn stop_idle_vod_encodes_for_owner(&mut self, owner: &str, keep_fingerprint: &str) -> bool {
+        let mut stopped = false;
+        for job in self.jobs.values_mut() {
+            if !job.live
+                && job.encodes_video
+                && job.viewers.is_empty()
+                && job.idle_since.is_some()
+                && job.state == JobState::Ready
+                && job.reservations.contains(owner)
+                && job.fingerprint != keep_fingerprint
             {
                 job.state = JobState::Stopping;
                 stopped = true;
@@ -1916,5 +1971,114 @@ mod tests {
             .unwrap();
         assert_eq!(reservation.viewer.id, first.id);
         assert_eq!(sessions.available(&p, 2).viewers, 9);
+    }
+
+    #[test]
+    fn new_vod_encode_reclaims_only_same_owners_other_idle_vod_encodes() {
+        let mut owner = principal("owner", "family");
+        owner.key.spec.quotas.inputs = 6;
+        owner.key.spec.quotas.outputs = 6;
+        let other = principal("other", "family");
+        let mut sessions = Sessions::default();
+
+        let encode_plan = |position_micros: u64| ExecutionPlan {
+            mode: "transcode".into(),
+            video_mode: "encode".into(),
+            audio_mode: "encode".into(),
+            position_micros,
+            shared_ingest: false,
+            ..plan()
+        };
+        let copy_plan = |position_micros: u64| ExecutionPlan {
+            position_micros,
+            shared_ingest: false,
+            ..plan()
+        };
+        let vod_req = |suffix: &str, position_seconds: f64| {
+            let mut req = request("family");
+            req.input.live = false;
+            req.input.url.push_str(suffix);
+            req.position_seconds = position_seconds;
+            req
+        };
+
+        let owner_encode = sessions
+            .reserve(&owner, &vod_req("/movie-a", 0.0), &encode_plan(0), "a-0", 0)
+            .unwrap();
+        let owner_copy = sessions
+            .reserve(&owner, &vod_req("/copy", 0.0), &copy_plan(0), "copy-0", 0)
+            .unwrap();
+        let owner_active = sessions
+            .reserve(&owner, &vod_req("/active", 0.0), &encode_plan(0), "active-0", 0)
+            .unwrap();
+        let other_encode = sessions
+            .reserve(&other, &vod_req("/other", 0.0), &encode_plan(0), "other-0", 0)
+            .unwrap();
+        for job in [
+            &owner_encode.viewer.job_id,
+            &owner_copy.viewer.job_id,
+            &owner_active.viewer.job_id,
+            &other_encode.viewer.job_id,
+        ] {
+            assert!(sessions.ready(job, 1));
+        }
+
+        sessions.release(&owner, &owner_copy.viewer.id, 2).unwrap();
+        sessions.release(&other, &other_encode.viewer.id, 2).unwrap();
+
+        sessions.release(&owner, &owner_encode.viewer.id, 2).unwrap();
+        assert_eq!(sessions.stopping_jobs(), vec![owner_encode.viewer.job_id.clone()]);
+        assert!(sessions.finish_stop(&owner_encode.viewer.job_id));
+
+        sessions.release(&owner, &owner_active.viewer.id, 3).unwrap();
+        assert!(sessions.stopping_jobs().is_empty());
+
+        assert!(!sessions.stop_idle_vod_encodes_except(
+            &owner,
+            &vod_req("/active", 0.0),
+            &encode_plan(0),
+        ));
+        let rejoined = sessions
+            .reserve(&owner, &vod_req("/active", 0.0), &encode_plan(0), "active-rejoin", 4)
+            .unwrap();
+        assert!(!rejoined.start_job);
+        assert_eq!(rejoined.viewer.job_id, owner_active.viewer.job_id);
+
+        sessions.release(&owner, &rejoined.viewer.id, 5).unwrap();
+        assert!(!sessions.stop_idle_vod_encodes_except(
+            &owner,
+            &vod_req("/copy-2", 0.0),
+            &copy_plan(0),
+        ));
+        let copy_next = sessions
+            .reserve(&owner, &vod_req("/copy-2", 0.0), &copy_plan(0), "copy-2", 6)
+            .unwrap();
+        assert!(sessions.stopping_jobs().is_empty());
+        assert!(sessions.ready(&copy_next.viewer.job_id, 6));
+
+        let sought = sessions
+            .reserve(
+                &owner,
+                &vod_req("/active", 60.0),
+                &encode_plan(60_000_000),
+                "active-seek",
+                7,
+            )
+            .unwrap();
+        assert!(sought.start_job);
+        assert!(sought.stopped_idle);
+        assert_eq!(sessions.stopping_jobs(), vec![owner_active.viewer.job_id.clone()]);
+        assert!(sessions.finish_stop(&owner_active.viewer.job_id));
+
+        let rejoin_copy = sessions
+            .reserve(&owner, &vod_req("/copy", 0.0), &copy_plan(0), "copy-rejoin", 8)
+            .unwrap();
+        assert!(!rejoin_copy.start_job);
+        assert_eq!(rejoin_copy.viewer.job_id, owner_copy.viewer.job_id);
+        let rejoin_other = sessions
+            .reserve(&other, &vod_req("/other", 0.0), &encode_plan(0), "other-rejoin", 8)
+            .unwrap();
+        assert!(!rejoin_other.start_job);
+        assert_eq!(rejoin_other.viewer.job_id, other_encode.viewer.job_id);
     }
 }
