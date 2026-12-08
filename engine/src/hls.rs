@@ -6,6 +6,9 @@ pub(super) const HLS_INITIAL_SEGMENT_SECONDS: u32 = 1;
 pub(super) const HLS_SEGMENT_SECONDS: u32 = 2;
 pub(super) const HLS_WINDOW_SECONDS: u32 = 120;
 pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
+pub(super) const HLS_MIN_DELETE_GRACE_SECONDS: u32 = 12;
+pub(super) const HLS_CACHE_TRIM_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const HLS_CACHE_MAX_BYTES: u64 = 768 * 1024 * 1024;
 // WebVTT segments are tiny (~200 bytes) and players like hls.js buffer AV up to
 // 75s ahead while fetching subtitle segments near currentTime. Keep a wider
 // caption retention window so AV prefetch never deletes the viewer's current
@@ -309,8 +312,9 @@ pub(super) fn caption_number(file: &str) -> Option<u64> {
 /// Reclaim AV and WebVTT with their own playlist clocks, including after EOF.
 /// Never relax the cache watchdog to compensate for missing prefix cleanup.
 pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Throttle) {
-    if let Ok(playlist) = tokio::fs::read_to_string(dir.join("index.m3u8")).await {
-        throttle.apply_playlist(&playlist);
+    let av_playlist = tokio::fs::read_to_string(dir.join("index.m3u8")).await.ok();
+    if let Some(playlist) = &av_playlist {
+        throttle.apply_playlist(playlist);
     }
     if let Ok(playlist) = tokio::fs::read_to_string(dir.join("index_vtt.m3u8")).await {
         throttle.apply_caption_playlist(&playlist);
@@ -319,6 +323,53 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
         if segment_number(&file).is_some() || caption_number(&file).is_some() {
             let _ = tokio::fs::remove_file(dir.join(file)).await;
         }
+    }
+    let Some(playlist) = av_playlist else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let mut total_bytes = 0u64;
+    let mut sizes = HashMap::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(index) = segment_number(name) {
+                sizes.insert(index, (name.to_owned(), len));
+            }
+        }
+    }
+    if total_bytes <= HLS_CACHE_TRIM_BYTES {
+        return;
+    }
+    let min_below = throttle.consumed_seconds - f64::from(HLS_MIN_DELETE_GRACE_SECONDS);
+    for line in playlist.lines() {
+        if total_bytes <= HLS_CACHE_TRIM_BYTES {
+            break;
+        }
+        let Some(index) = segment_number(line) else {
+            continue;
+        };
+        if index < throttle.deleted_below {
+            continue;
+        }
+        let Some(&end) = throttle.timeline.get(&index) else {
+            break;
+        };
+        if end >= min_below {
+            break;
+        }
+        if let Some((file, len)) = sizes.remove(&index) {
+            if tokio::fs::remove_file(dir.join(file)).await.is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+        throttle.deleted_below = index + 1;
     }
 }
 
@@ -536,7 +587,7 @@ pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) ->
         bytes = bytes.saturating_add(meta.len());
         // The configured 120s window plus 60s delete grace can retain up to
         // 180 two-second AV/VTT files; leave a small margin for playlists.
-        if count > 256 || meta.len() > 32 * 1024 * 1024 || bytes > 384 * 1024 * 1024 {
+        if count > 256 || meta.len() > 32 * 1024 * 1024 || bytes > HLS_CACHE_MAX_BYTES {
             tracing::warn!(file_count = count, file_bytes = meta.len(), total_bytes = bytes,
                 "Playback cache watchdog limit exceeded");
             return false;
