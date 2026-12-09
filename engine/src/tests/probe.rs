@@ -732,3 +732,22 @@ fn bitrate_inspection_uses_container_size_only_when_stream_rates_are_unknown() {
     facts["streams"][0]["bit_rate"]=serde_json::json!("N/A");facts["format"]["duration"]=serde_json::json!("N/A");
     let probe:Probe=serde_json::from_value(facts).unwrap();assert_eq!(probe.video_bit_rate(),None);
 }
+
+#[test]
+fn framecrc_keyframe_origin_parses_landed_keyframe_and_rejects_overshoot_or_non_keyframe() {
+    let mkv = b"#tb 0: 1/1000\n#media_type 0: video\n0,    1423756,    1423839,       41,    48605, 0x83d64b88\n";
+    let origin = crate::probe::parse_framecrc_keyframe_origin(mkv, 0.0, 1428.0).unwrap();
+    assert!((origin - 1423.839).abs() < 1e-6, "got {origin}");
+
+    let mp4 = b"#tb 0: 1/12288\n0,      61440,      61440,      512,     5158, 0x3bb3b2ca\n";
+    let origin = crate::probe::parse_framecrc_keyframe_origin(mp4, 0.0, 7.5).unwrap();
+    assert!((origin - 5.0).abs() < 1e-6, "got {origin}");
+
+    // Unindexed MPEG-TS overshoot (10.005s > 7.5s requested) must return None so playback falls back to accurate decode.
+    let ts_overshoot = b"#tb 0: 1/90000\n0,    1026480,    1026480,     3750,     5477, 0xe0a8258b, S=1,        1\n";
+    assert_eq!(crate::probe::parse_framecrc_keyframe_origin(ts_overshoot, 1.4, 7.5), None);
+
+    // Non-keyframe packet (`F=0x0`) must be rejected.
+    let non_key = b"#tb 0: 1/1000\n0,       5042,       5042,       41,      960, 0x2e3fc02c, F=0x0\n";
+    assert_eq!(crate::probe::parse_framecrc_keyframe_origin(non_key, 0.0, 7.5), None);
+}
