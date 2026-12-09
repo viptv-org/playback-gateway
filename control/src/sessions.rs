@@ -319,6 +319,100 @@ impl Sessions {
         }
         reclaimed
     }
+    /// Reclaim the oldest 0-viewer idle-grace VOD job(s) when per-key input or
+    /// output capacity is exhausted, preserving normal idle-grace rejoin whenever
+    /// capacity is available.
+    pub fn reclaim_idle_vod_for_capacity(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        now: u64,
+    ) -> bool {
+        self.reclaim_idle_vod_for_capacity_excluding(principal, request, now, None)
+    }
+    pub(crate) fn reclaim_idle_vod_for_capacity_excluding(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        now: u64,
+        exclude_pending: Option<&str>,
+    ) -> bool {
+        let excluded = exclude_pending.and_then(|id| self.preparing.remove_entry(id));
+        let available = self.available(principal, now);
+        let (pending_inputs, pending_outputs, _) = self.pending_counts(principal);
+        if let Some((id, pending)) = excluded {
+            self.preparing.insert(id, pending);
+        }
+        if available.inputs > 0 && available.outputs > 0 {
+            return false;
+        }
+        let request_source = source_identity(request);
+        let mut candidates: Vec<(bool, u64, u64, String)> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                !job.live
+                    && job.viewers.is_empty()
+                    && job.idle_since.is_some()
+                    && job.state == JobState::Ready
+                    && job.source != request_source
+            })
+            .map(|job| {
+                (
+                    !job.reservations.contains(&principal.key.id),
+                    job.idle_since.unwrap_or(u64::MAX),
+                    job.created,
+                    job.id.clone(),
+                )
+            })
+            .collect();
+        candidates.sort();
+        let mut reclaimed_ids = BTreeSet::new();
+        for (other_owner, _, _, id) in candidates {
+            let remaining: Vec<_> = self
+                .jobs
+                .values()
+                .filter(|job| {
+                    !reclaimed_ids.contains(&job.id) && job.reservations.contains(&principal.key.id)
+                })
+                .collect();
+            let used_inputs = remaining
+                .iter()
+                .map(|job| job.input.as_str())
+                .collect::<BTreeSet<_>>()
+                .len() as u32;
+            let used_outputs = remaining.len() as u32;
+            let proj_inputs = principal
+                .key
+                .spec
+                .quotas
+                .inputs
+                .saturating_sub(used_inputs.saturating_add(pending_inputs));
+            let proj_outputs = principal
+                .key
+                .spec
+                .quotas
+                .outputs
+                .saturating_sub(used_outputs.saturating_add(pending_outputs));
+            if proj_inputs > 0 && proj_outputs > 0 {
+                break;
+            }
+            if other_owner {
+                if reclaimed_ids.is_empty() {
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.state = JobState::Stopping;
+                        reclaimed_ids.insert(id);
+                    }
+                }
+                break;
+            }
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.state = JobState::Stopping;
+                reclaimed_ids.insert(id);
+            }
+        }
+        !reclaimed_ids.is_empty()
+    }
     /// Resolve idempotent retries before performing any source network I/O.
     pub fn replay(
         &self,
@@ -2080,5 +2174,99 @@ mod tests {
             .unwrap();
         assert!(!rejoin_other.start_job);
         assert_eq!(rejoin_other.viewer.job_id, other_encode.viewer.job_id);
+    }
+
+    #[test]
+    fn reclaim_idle_vod_for_capacity_evicts_oldest_idle_copy_when_full_and_preserves_rejoin_when_available() {
+        let mut sessions = Sessions::default();
+        let owner = Principal {
+            key: crate::credentials::KeyRecord {
+                id: "k_owner".into(),
+                spec: crate::credentials::KeySpec {
+                    label: "owner".into(),
+                    namespaces: vec!["family".into()],
+                    scopes: vec![Scope::Create, Scope::Read, Scope::Renew, Scope::Release],
+                    quotas: crate::credentials::Quotas {
+                        inputs: 2,
+                        outputs: 2,
+                        viewers: 4,
+                    },
+                    expires_at: None,
+                },
+                created_at: 0,
+                revoked: false,
+            },
+        };
+        let vod_req = |suffix: &str| {
+            let mut req = request("family");
+            req.input.live = false;
+            req.input.url.push_str(suffix);
+            req
+        };
+        let copy_plan = ExecutionPlan {
+            mode: "remux".into(),
+            format: "hls".into(),
+            video_mode: "copy".into(),
+            audio_mode: "copy".into(),
+            video_codec: "h264".into(),
+            audio_codec: Some("aac".into()),
+            width: 1920,
+            height: 1080,
+            audio_track: Some(1),
+            subtitle_track: None,
+            position_micros: 0,
+            segmentation: "hls".into(),
+            shareable: true,
+            shared_ingest: false,
+        };
+
+        // 1 of 2 inputs used and idle: capacity is NOT full, so nothing is reclaimed
+        // and normal idle-grace rejoin stays intact.
+        let first = sessions
+            .reserve(&owner, &vod_req("/movie-1"), &copy_plan, "m1", 0)
+            .unwrap();
+        assert!(sessions.ready(&first.viewer.job_id, 1));
+        sessions.release(&owner, &first.viewer.id, 2).unwrap();
+        assert!(
+            !sessions.reclaim_idle_vod_for_capacity(&owner, &vod_req("/movie-2"), 3),
+            "must not evict idle VOD jobs when capacity is still available"
+        );
+        let rejoined = sessions
+            .reserve(&owner, &vod_req("/movie-1"), &copy_plan, "m1-rejoin", 3)
+            .unwrap();
+        assert!(!rejoined.start_job);
+        assert_eq!(rejoined.viewer.job_id, first.viewer.job_id);
+        sessions.release(&owner, &rejoined.viewer.id, 4).unwrap();
+
+        // Fill the 2nd input with another idle VOD copy job (newer idle_since=6 vs 4).
+        let second = sessions
+            .reserve(&owner, &vod_req("/movie-2"), &copy_plan, "m2", 5)
+            .unwrap();
+        assert!(sessions.ready(&second.viewer.job_id, 5));
+        sessions.release(&owner, &second.viewer.id, 6).unwrap();
+
+        // Without reclamation, a 3rd VOD source hits input_capacity.
+        assert_eq!(
+            sessions
+                .reserve(&owner, &vod_req("/movie-3"), &copy_plan, "m3-before", 7)
+                .unwrap_err(),
+            "input_capacity"
+        );
+
+        // Reclaiming for capacity evicts ONLY the oldest idle VOD copy job (movie-1).
+        assert!(sessions.reclaim_idle_vod_for_capacity(&owner, &vod_req("/movie-3"), 7));
+        assert_eq!(sessions.stopping_jobs(), vec![first.viewer.job_id.clone()]);
+        assert!(sessions.finish_stop(&first.viewer.job_id));
+
+        // Now movie-3 admits cleanly AND movie-2 still rejoins within its idle grace!
+        let third = sessions
+            .reserve(&owner, &vod_req("/movie-3"), &copy_plan, "m3-after", 7)
+            .unwrap();
+        assert!(third.start_job);
+        let rejoin_second = sessions
+            .reserve(&owner, &vod_req("/movie-2"), &copy_plan, "m2-rejoin", 7)
+            .unwrap();
+        assert!(!rejoin_second.start_job);
+        assert_eq!(rejoin_second.viewer.job_id, second.viewer.job_id);
     }
 }

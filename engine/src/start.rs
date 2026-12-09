@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) fn direct_play_allowed(caps: &Capabilities, env_value: Option<&str>) -> bool {
+    let explicit_native_mp4 = caps.direct_mp4 == Some(true) && caps.direct_hls == Some(false);
+    caps.direct_play && (explicit_native_mp4 || env_value != Some("0"))
+}
+
 fn cpu_filter_threads() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -470,8 +475,7 @@ impl PlaybackManager {
         // provider reservation owned by this session and in-flight reads.
         if shared_scope.is_none()
             && !force
-            && caps.direct_play
-            && std::env::var("PLAYBACK_DIRECT_PLAY").as_deref() != Ok("0")
+            && direct_play_allowed(&caps, std::env::var("PLAYBACK_DIRECT_PLAY").ok().as_deref())
         {
             if let Some(format) = direct_format(&probe, &caps, selected_input, &selection) {
                 if let Ok(transport) =

@@ -1133,4 +1133,13 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
         direct_format(&hevc_hdr_hls, &hls_receiver, hevc_hdr_hls.streams.get(1), &TrackSelection::default()),
         None
     );
+
+    // Explicit NativeMp4 (direct_mp4=Some(true), direct_hls=Some(false)) stays enabled
+    // even when PLAYBACK_DIRECT_PLAY=0 is set in container env; HLS still honors it.
+    assert!(crate::start::direct_play_allowed(&hdr_receiver, Some("0")));
+    assert!(!crate::start::direct_play_allowed(&hls_receiver, Some("0")));
+    assert!(crate::start::direct_play_allowed(&hls_receiver, None));
+    let mut default_hls = hdr_receiver.clone();
+    default_hls.direct_hls = None;
+    assert!(!crate::start::direct_play_allowed(&default_hls, Some("0")));
 }
