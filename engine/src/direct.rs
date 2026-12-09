@@ -297,7 +297,9 @@ impl Direct {
                 .status(if range.is_some() { 206 } else { 200 })
                 .header(
                     header::CONTENT_TYPE,
-                    media_type(file).unwrap_or("application/octet-stream"),
+                    media_type(file)
+                        .or_else(|| media_type(&format!("source.{}", self.format)))
+                        .unwrap_or("application/octet-stream"),
                 )
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CACHE_CONTROL, "public, max-age=3600");
