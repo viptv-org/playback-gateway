@@ -866,7 +866,11 @@ impl PlaybackManager {
                 child: None,
                 touched: Instant::now(),
                 stable_target_duration: true,
-                target_duration: None,
+                target_duration: if copy_video && !live {
+                    Some(HLS_COPIED_VOD_TARGET_DURATION)
+                } else {
+                    None
+                },
                 supervised_live: false,
                 throttle: if live {
                     Throttle::default()

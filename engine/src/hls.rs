@@ -4,6 +4,10 @@ use super::*;
 // two seconds. Copied HLS cuts at keyframes so each fragment starts decodably.
 pub(super) const HLS_INITIAL_SEGMENT_SECONDS: u32 = 1;
 pub(super) const HLS_SEGMENT_SECONDS: u32 = 2;
+// Standard x264/x265 VOD encodes routinely emit 8-10s GOPs in quiet scenes.
+// Flooring copied VOD playlists at 12s satisfies RFC 8216 without forcing a
+// mid-episode 406 escalation to transcoding when a normal long GOP arrives.
+pub(super) const HLS_COPIED_VOD_TARGET_DURATION: u32 = 12;
 pub(super) const HLS_WINDOW_SECONDS: u32 = 120;
 pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
 pub(super) const HLS_MIN_DELETE_GRACE_SECONDS: u32 = 12;
