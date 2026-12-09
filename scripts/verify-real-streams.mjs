@@ -478,12 +478,13 @@ function classifyActualTier(lease) {
   const d = lease?.delivery ?? {};
   const kind = d.kind ?? lease?.kind ?? "gateway";
   const mode = d.mode ?? lease?.mode ?? null;
+  const format = d.format ?? lease?.format ?? null;
   const vMode = d.video_mode ?? lease?.video_mode ?? null;
   const aMode = d.audio_mode ?? lease?.audio_mode ?? null;
   if (kind === "direct") return "direct_play";
-  if (mode === "direct") return "gateway_proxy";
-  if (vMode === "encode" || mode === "transcode") return "gateway_video_transcode";
+  if (mode === "direct" || (kind === "gateway" && format === "mp4")) return "gateway_proxy";
   if (vMode === "copy" && aMode === "encode") return "gateway_audio_transcode";
+  if (vMode === "encode" || mode === "transcode") return "gateway_video_transcode";
   if (vMode === "copy" || mode === "remux") return "gateway_remux";
   return "gateway_other";
 }
@@ -967,7 +968,7 @@ async function inspectDirectStream(deliveryUrl, deliveryHeaders, profileKey) {
   };
 }
 
-async function inspectHlsSegments(playlistUrl, wantSegments = 6, deliveryHeaders = {}) {
+async function inspectHlsSegments(playlistUrl, wantSegments = 6, deliveryHeaders = {}, { videoMode = null, maxSkewMs = 150 } = {}) {
   const t0 = Date.now();
   let parsed = null;
   let resolvedPlaylistUrl = playlistUrl;
@@ -1019,11 +1020,13 @@ async function inspectHlsSegments(playlistUrl, wantSegments = 6, deliveryHeaders
 
   const count = Math.min(wantSegments, parsed.segments.length);
   const segResults = [];
+  const segBufs = [];
   let firstSegMs = null;
 
   for (let i = 0; i < count; i++) {
     const seg = parsed.segments[i];
     const segBuf = await fetchBytes(new URL(seg.uri, resolvedPlaylistUrl).toString(), deliveryHeaders);
+    segBufs.push(segBuf);
     if (i === 0) firstSegMs = Date.now() - t0;
     const probeBuf = initBuf.length ? Buffer.concat([initBuf, segBuf]) : segBuf;
     const info = ffprobeBuffer(probeBuf, true);
@@ -1045,9 +1048,48 @@ async function inspectHlsSegments(playlistUrl, wantSegments = 6, deliveryHeaders
   }
 
   const totalFetchMs = Date.now() - t0;
+  const isFmp4 = Boolean(parsed.mapUri);
+  const isLegacyTsCopy = !isFmp4 && videoMode === "copy";
   const skews = segResults.map((s) => s.skewMs).filter((v) => v !== null);
-  const maxAbsSkewMs = skews.length ? Math.max(...skews.map((v) => Math.abs(v))) : null;
-  const driftMs = skews.length >= 2 ? Math.abs(skews[skews.length - 1] - skews[0]) : 0;
+  const isolatedMaxAbsSkewMs = skews.length ? Math.max(...skews.map((v) => Math.abs(v))) : null;
+
+  let concatSkewMs = null;
+  let maxAbsSkewMs = isolatedMaxAbsSkewMs;
+  let driftMs = skews.length >= 2 ? Math.abs(skews[skews.length - 1] - skews[0]) : 0;
+
+  if (isLegacyTsCopy && segBufs.length > 0) {
+    // Legacy MPEG-TS (-c:v copy + split_by_time) slices segs 1..N mid-GOP; probing an
+    // isolated non-keyframe .ts slice causes ffprobe to discard leading open-GOP B-frames
+    // and report an artificial B-pyramid CTS offset (~160-400ms). Probe the concatenated
+    // MPEG-TS stream from seg 0 to verify true continuous A/V alignment, enforce seg 0
+    // skew strictly, and measure inter-segment drift on like-aligned slices.
+    try {
+      const concatInfo = ffprobeBuffer(Buffer.concat(segBufs), true);
+      if (
+        concatInfo.video?.packets > 0 &&
+        concatInfo.audio?.packets > 0 &&
+        concatInfo.video.start_time !== null &&
+        concatInfo.audio.start_time !== null
+      ) {
+        concatSkewMs = Math.round((concatInfo.video.start_time - concatInfo.audio.start_time) * 1000);
+      }
+    } catch {
+      concatSkewMs = null;
+    }
+    const seg0Skew = segResults[0]?.skewMs ?? null;
+    const candidates = [seg0Skew, concatSkewMs].filter((v) => v !== null).map((v) => Math.abs(v));
+    maxAbsSkewMs = candidates.length ? Math.max(...candidates) : isolatedMaxAbsSkewMs;
+    if (skews.length >= 2) {
+      const lastSkew = skews[skews.length - 1];
+      if (Math.abs(lastSkew) <= maxSkewMs) {
+        driftMs = Math.abs(lastSkew - skews[0]);
+      } else if (skews.length >= 3) {
+        driftMs = Math.abs(lastSkew - skews[1]);
+      } else {
+        driftMs = 0;
+      }
+    }
+  }
 
   let monotonicVideo = true;
   let monotonicAudio = true;
@@ -1066,7 +1108,8 @@ async function inspectHlsSegments(playlistUrl, wantSegments = 6, deliveryHeaders
 
   return {
     kind: "hls",
-    isFmp4: Boolean(parsed.mapUri),
+    isFmp4,
+    skewMode: isLegacyTsCopy ? "ts_concat_copy" : "per_segment",
     targetDuration: parsed.targetDuration,
     segmentCountObserved: parsed.segments.length,
     hlsBufferCheck: {
@@ -1083,6 +1126,8 @@ async function inspectHlsSegments(playlistUrl, wantSegments = 6, deliveryHeaders
     seg0HasAudio: (segResults[0]?.audio?.packets ?? 0) > 0,
     allSegsHaveAudio: segResults.length > 0 && segResults.every((s) => (s.audio?.packets ?? 0) > 0),
     maxAbsSkewMs,
+    isolatedMaxAbsSkewMs,
+    concatSkewMs,
     driftMs,
     monotonicVideo,
     monotonicAudio,
@@ -1400,7 +1445,10 @@ async function runCase(client, browserCtx, harnessPageUrl, tc, opts) {
         failures.push(`landedPosition=${result.landedPosition}s far from requested ${tc.position}s`);
       }
 
-      const media = await inspectHlsSegments(deliveryUrl, 6, deliveryHeaders);
+      const media = await inspectHlsSegments(deliveryUrl, 6, deliveryHeaders, {
+        videoMode: result.videoMode,
+        maxSkewMs: opts.maxSkewMs,
+      });
       result.firstSegOrByteMs = media.firstSegMs;
       result.media = media;
 
