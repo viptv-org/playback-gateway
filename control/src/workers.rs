@@ -399,6 +399,14 @@ impl Workers {
             if (request.input.torrent() || request.input.archive()) && !self.sources.enabled() {
                 return Err("unsupported_output");
             }
+            let reclaimed = self
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_unavailable")?
+                .reclaim_idle_vod_for_capacity(principal, request, now);
+            if reclaimed {
+                let _ = self.reap(now).await;
+            }
             let id = self
                 .sessions
                 .lock()
@@ -548,11 +556,8 @@ impl Workers {
         let accepted = if native_mp4 {
             (plan.mode == "direct"
                 && plan.format == "mp4"
-                && plan.video_codec == "h264"
-                && plan
-                    .audio_codec
-                    .as_deref()
-                    .is_none_or(|codec| codec == "aac")
+                && plan.video_mode == "copy"
+                && matches!(plan.audio_mode.as_str(), "copy" | "none")
                 && plan.shareable)
                 || (plan.format == "hls" && plan.shareable)
         } else if progressive && request.input.live {
@@ -582,6 +587,19 @@ impl Workers {
                     );
                 }
             }
+        }
+        let reclaimed = self
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .reclaim_idle_vod_for_capacity_excluding(
+                principal,
+                request,
+                timestamp,
+                pending.as_ref().map(|pending| pending.id.as_str()),
+            );
+        if reclaimed {
+            let _ = self.reap(timestamp).await;
         }
         let reservation = {
             let mut sessions = self
@@ -4198,6 +4216,147 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             0
         );
         workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_mp4_accepts_hevc_hdr_and_eac3_direct_plan() {
+        use axum::{body::Body, http::{HeaderMap, Response}, routing::get, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut bytes = vec![0x00u8; 4096];
+        bytes[..24].copy_from_slice(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom");
+        let body = Arc::new(bytes);
+        let router = Router::new().route(
+            "/movie.mp4",
+            get({
+                let body = body.clone();
+                move |headers: HeaderMap| {
+                    let body = body.clone();
+                    async move {
+                        let range = headers
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("bytes="));
+                        if let Some((start, end)) = range.and_then(|r| r.split_once('-')) {
+                            let start: usize = start.parse().unwrap_or(0);
+                            let end: usize = end
+                                .parse()
+                                .unwrap_or(body.len() - 1)
+                                .min(body.len() - 1);
+                            return Response::builder()
+                                .status(206)
+                                .header("accept-ranges", "bytes")
+                                .header("content-type", "video/mp4")
+                                .header(
+                                    "content-range",
+                                    format!("bytes {start}-{end}/{}", body.len()),
+                                )
+                                .body(Body::from(body[start..=end].to_vec()))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(200)
+                            .header("accept-ranges", "bytes")
+                            .header("content-type", "video/mp4")
+                            .header("content-length", body.len())
+                            .body(Body::from((*body).clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/movie.mp4", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let probe = root.path().join("probe");
+        std::fs::write(
+            &probe,
+            r#"#!/bin/sh
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","profile":"Main 10","level":153,"color_transfer":"smpte2084","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"tags":{"language":"eng"}}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"180.0"}}'
+"#,
+        )
+        .unwrap();
+        let encoder = root.path().join("encoder");
+        std::fs::write(&encoder, "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 1\n").unwrap();
+        for file in [&probe, &encoder] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let engine = PlaybackManager::new(playback_engine::Config {
+            ffmpeg: encoder,
+            ffprobe: probe,
+            root: root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        });
+        let credentials = Arc::new(
+            Credentials::from_connection(
+                rusqlite::Connection::open_in_memory().unwrap(),
+                BOOTSTRAP,
+            )
+            .unwrap(),
+        );
+        let key = credentials
+            .issue(
+                BOOTSTRAP,
+                KeySpec {
+                    label: "native-mp4".into(),
+                    namespaces: vec!["fixture".into()],
+                    scopes: vec![Scope::Create, Scope::Read, Scope::Renew, Scope::Release],
+                    quotas: Quotas {
+                        inputs: 1,
+                        outputs: 1,
+                        viewers: 2,
+                    },
+                    expires_at: None,
+                },
+                0,
+            )
+            .unwrap();
+        let principal = credentials.authenticate(&key.secret, 0).unwrap();
+        let workers = Workers::new(engine, credentials, NetworkPolicy::loopback_fixture())
+            .await
+            .unwrap();
+
+        let mut req = request(3840);
+        req.input.live = false;
+        req.input.url = url;
+        req.output.protocol = OutputProtocol::NativeMp4;
+        req.output.max_width = 3840;
+        req.output.max_height = 2160;
+        req.output.video_codecs = vec!["h264".into(), "hevc".into()];
+        req.output.audio_codecs = vec!["aac".into(), "ac3".into(), "eac3".into()];
+        req.output.receiver = Some(crate::protocol::Receiver {
+            ten_bit: true,
+            hdr: true,
+            video: vec![crate::protocol::ReceiverVideo {
+                codec: "hevc".into(),
+                max_width: Some(3840),
+                max_height: 2160,
+                ten_bit: true,
+                hdr: true,
+                hdr_formats: vec!["hdr10".into(), "hlg".into()],
+                max_level: Some(153),
+            }],
+        });
+
+        let viewer = workers
+            .create(&principal, &req, "native-hevc-eac3", 0)
+            .await
+            .unwrap();
+        assert_eq!(viewer.status, Status::Ready);
+        let delivery = workers.delivery(&principal, &viewer, 0).unwrap().unwrap();
+        assert_eq!(delivery.mode, "direct");
+        assert_eq!(delivery.format, "mp4");
+        assert_eq!(delivery.video_mode, "copy");
+        assert_eq!(delivery.audio_mode, "copy");
+        assert!(
+            !root.path().join("encoder.count").exists(),
+            "NativeMp4 HEVC+EAC3 proxy must not spawn FFmpeg"
+        );
+        workers.shutdown().await;
+        server.abort();
     }
 
     #[tokio::test]
