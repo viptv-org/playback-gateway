@@ -508,6 +508,14 @@ impl PlaybackManager {
                         format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
                     let filename = if format == "hls" {
                         "index.m3u8".to_owned()
+                    } else if format == "mp4"
+                        && caps.direct_mp4 == Some(true)
+                        && caps.direct_hls == Some(false)
+                    {
+                        // Avoid cacheable `.mp4` path extensions so reverse proxies
+                        // / CDNs (e.g. Cloudflare) treat NativeMp4 as DYNAMIC and
+                        // forward client Range headers untouched.
+                        "source.stream".to_owned()
                     } else {
                         // Original files are served under their own container
                         // name; the client demuxes them itself.
