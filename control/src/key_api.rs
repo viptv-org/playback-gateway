@@ -103,6 +103,8 @@ impl IntoResponse for ApiError {
             | "invalid_namespace"
             | "invalid_idempotency_key" => StatusCode::BAD_REQUEST,
             "unsupported_output"
+            | "source_preparation_failed"
+            | "source_unavailable"
             | "compressed_archive_unsupported"
             | "encrypted_archive_unsupported"
             | "archive_volume_missing"
@@ -120,9 +122,7 @@ impl IntoResponse for ApiError {
             | "torrent_metadata_timeout"
             | "torrent_archive_timeout"
             | "torrent_buffering_timeout" => StatusCode::GATEWAY_TIMEOUT,
-            "source_preparation_failed" | "processing_failed" | "media_unavailable" => {
-                StatusCode::BAD_GATEWAY
-            }
+            "processing_failed" | "media_unavailable" => StatusCode::BAD_GATEWAY,
             "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };

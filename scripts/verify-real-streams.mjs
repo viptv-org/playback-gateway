@@ -270,6 +270,8 @@ const CLIENT_PROFILES = {
     max_width: 1920,
     max_height: 1080,
     can_play_direct: false,
+    containers: ["hls_ts", "mp4"],
+    video: [{ codec: "h264", max_width: 1920, max_height: 1080, max_level: 42, ten_bit: false, hdr: [] }],
     video_codecs: ["h264"],
     audio_codecs: ["aac"],
   },
@@ -1305,6 +1307,7 @@ function isUpstreamDeadLinkError(err) {
     ) ||
     /direct range http (403|404|410|502|503|504)/.test(msg) ||
     /post \/api\/playback http (404|410|502|503|504)/.test(msg) ||
+    /source could not be reached or inspected/i.test(msg) ||
     /error=.*(404|410|502|503|504|upstream|not_found|not_cached|unavailable)/.test(msg)
   );
 }

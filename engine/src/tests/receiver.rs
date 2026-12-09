@@ -1055,12 +1055,74 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
         Some("mp4")
     );
 
-    // Same file with an embedded English text subtitle stays on managed HLS WebVTT delivery.
+    // Explicit NativeMp4 still proxies directly when only implicit preferred_subtitle_language
+    // is present (client renders external/addon subtitles), while an explicit subtitle_track_index
+    // (or non-NativeMp4 direct mode) stays on managed HLS WebVTT delivery.
     hdr_eac3_mp4.streams.push(serde_json::from_value(serde_json::json!({
         "index": 2, "codec_type": "subtitle", "codec_name": "mov_text", "tags": {"language": "eng"}
     })).unwrap());
     assert_eq!(
         direct_format(&hdr_eac3_mp4, &hdr_receiver, hdr_eac3_mp4.streams.get(1), &pref_en_subs),
+        Some("mp4")
+    );
+    assert_eq!(
+        direct_format(
+            &hdr_eac3_mp4,
+            &hdr_receiver,
+            hdr_eac3_mp4.streams.get(1),
+            &TrackSelection {
+                subtitle_track_index: Some(2),
+                ..Default::default()
+            }
+        ),
+        None
+    );
+    let mut non_native_mp4 = hdr_receiver.clone();
+    non_native_mp4.direct_hls = Some(true);
+    assert_eq!(
+        direct_format(&hdr_eac3_mp4, &non_native_mp4, hdr_eac3_mp4.streams.get(1), &pref_en_subs),
+        None
+    );
+
+    // 1080p H.264 + 6-channel AAC-LC MP4 proxies directly under NativeMp4 (5.1 AAC in MP4),
+    // while direct HLS continues requiring stereo <= 2ch AAC.
+    let aac51_mp4: Probe = serde_json::from_value(serde_json::json!({
+        "streams": [
+            {
+                "index": 0, "codec_type": "video", "codec_name": "h264",
+                "width": 1920, "height": 1080, "pix_fmt": "yuv420p",
+                "profile": "High", "level": 41,
+                "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+                "field_order": "progressive"
+            },
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "profile": "LC", "channels": 6}
+        ],
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}
+    }))
+    .unwrap();
+    let tv_1080p_mp4 = Capabilities {
+        h264: true,
+        aac: true,
+        max_width: 1920,
+        max_height: 1080,
+        direct_play: true,
+        direct_mp4: Some(true),
+        direct_hls: Some(false),
+        direct_video_codecs: Some(vec!["h264".into()]),
+        direct_audio_codecs: Some(vec!["aac".into()]),
+        ..Capabilities::default()
+    };
+    assert_eq!(
+        direct_format(&aac51_mp4, &tv_1080p_mp4, aac51_mp4.streams.get(1), &TrackSelection::default()),
+        Some("mp4")
+    );
+    let mut aac51_hls = aac51_mp4.clone();
+    aac51_hls.format["format_name"] = serde_json::json!("hls");
+    let mut tv_1080p_hls = tv_1080p_mp4.clone();
+    tv_1080p_hls.direct_mp4 = Some(false);
+    tv_1080p_hls.direct_hls = Some(true);
+    assert_eq!(
+        direct_format(&aac51_hls, &tv_1080p_hls, aac51_hls.streams.get(1), &TrackSelection::default()),
         None
     );
 
