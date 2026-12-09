@@ -448,8 +448,8 @@ impl Workers {
         let caps = Capabilities {
             h264: has(&request.output.video_codecs, "h264"),
             aac: has(&request.output.audio_codecs, "aac"),
-            hevc: !native_mp4 && has(&request.output.video_codecs, "hevc"),
-            hevc_sdr: !native_mp4 && has(&request.output.video_codecs, "hevc"),
+            hevc: has(&request.output.video_codecs, "hevc"),
+            hevc_sdr: has(&request.output.video_codecs, "hevc"),
             max_width: request.output.max_width,
             max_height: request.output.max_height,
             direct_play: true,

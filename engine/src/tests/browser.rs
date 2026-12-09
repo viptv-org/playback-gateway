@@ -101,7 +101,10 @@ async fn client_inspection_needs_no_ffprobe_or_encoder_and_revokes_media() {
 #[tokio::test]
 async fn identical_concurrent_probes_share_one_child() {
     let root = tempfile::tempdir().unwrap();
-    let manager = scripted_probe(root.path(), "sleep 0.05; printf '%s' '{\"streams\":[]}'");
+    let manager = scripted_probe(
+        root.path(),
+        r#"sleep 0.05; printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p"}]}'"#,
+    );
     let results = futures::future::join_all(
         (0..8).map(|_| manager.cached_probe("https://example.invalid/movie", "", false, None)),
     )

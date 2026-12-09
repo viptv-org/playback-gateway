@@ -89,11 +89,12 @@ pub(super) fn direct_format(
     audio: Option<&ProbeStream>,
     selection: &TrackSelection,
 ) -> Option<&'static str> {
-    // Chosen subtitle tracks are delivered by a managed session, never by handing
+    // Chosen subtitle tracks (or a matching embedded text subtitle selected via
+    // preferred language) are delivered by a managed session, never by handing
     // the untouched file to the client.
     if selection.required_audio_index.is_some()
         || selection.subtitle_track_index.is_some()
-        || selection.preferred_subtitle_language.is_some()
+        || probe.preferred_subtitle_index(selection).is_some()
     {
         return None;
     }
@@ -102,14 +103,34 @@ pub(super) fn direct_format(
     if let Some(extension) = direct_file_format(probe, caps, audio) {
         return Some(extension);
     }
-    if probe
+    let first_audio = probe
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("audio"));
+    let audio_count = probe
         .streams
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("audio"))
-        .count()
-        > 1
+        .count();
+    let multi_audio_blocked = audio_count > 1
+        && !(selection.audio_track_index.is_none()
+            && audio.is_some_and(|selected| {
+                first_audio.is_some_and(|first| {
+                    std::ptr::eq(first, selected)
+                        || first.index.is_some() && first.index == selected.index
+                }) && !selected.disposition.as_ref().is_some_and(|d| {
+                    d.comment == 1 || d.hearing_impaired == 1 || d.visual_impaired == 1
+                })
+            }));
+    let audio_ok = probe.compatible_audio_stream(audio)
+        || (caps.receiver.is_some()
+            && probe.receiver_audio(
+                audio,
+                caps.direct_audio_codecs.as_deref().unwrap_or_default(),
+            ));
+    if multi_audio_blocked
         || probe.streams.iter().filter(|s| s.is_video()).count() != 1
-        || !probe.compatible_audio_stream(audio)
+        || !audio_ok
     {
         return None;
     }
@@ -175,12 +196,21 @@ pub(super) fn direct_format(
             && !probe.interlaced()
             && matches!(probe.hdr_kind(), Ok(HdrKind::Sdr))
     });
-    if !h264 && !hevc {
+    let receiver_mp4 = caps.receiver.as_ref().is_some_and(|receiver| {
+        probe.receiver_video(
+            receiver,
+            caps.direct_video_codecs.as_deref().unwrap_or_default(),
+            caps.max_width,
+            caps.max_height,
+        )
+    });
+    if !h264 && !hevc && !receiver_mp4 {
         return None;
     }
     let format = probe.format.get("format_name")?.as_str()?;
     if format.split(',').any(|f| f == "hls") {
-        (caps.direct_hls.unwrap_or(true) && (h264 || caps.receiver.is_none())).then_some("hls")
+        (caps.direct_hls.unwrap_or(true) && (h264 || (hevc && caps.receiver.is_none())))
+            .then_some("hls")
     } else if format.split(',').any(|f| f == "mp4" || f == "mov") {
         caps.direct_mp4.unwrap_or(true).then_some("mp4")
     } else {

@@ -413,7 +413,7 @@ for last do :; done
 dir=${{last%/*}}
 printf 'init' > "$dir/init.mp4"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.mp4"\n' > "$last.tmp"
-for n in 000000000 000000001; do
+for n in 000000000 000000001 000000002; do
     printf 'fixture' > "$dir/segment-$n.m4s"
     printf '#EXTINF:2,\nsegment-%s.m4s\n' "$n" >> "$last.tmp"
 done
@@ -1003,4 +1003,134 @@ async fn receiver_copy_seek_keeps_audio_synced_from_segment_zero() {
 
     manager.stop(&response.id).await;
     server.abort();
+}
+
+#[test]
+fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_preference() {
+    let hdr_receiver = Capabilities {
+        direct_play: true,
+        direct_mp4: Some(true),
+        direct_hls: Some(false),
+        hevc: true,
+        hevc_sdr: true,
+        max_width: 3840,
+        max_height: 2160,
+        direct_video_codecs: Some(names(&["h264", "hevc"])),
+        direct_audio_codecs: Some(names(&["aac", "ac3", "eac3"])),
+        receiver: Some(Receiver {
+            ten_bit: true,
+            hdr: true,
+            video: vec![
+                video_limit("h264", Some(1920), 1080, false, false),
+                ReceiverVideo {
+                    codec: "hevc".into(),
+                    max_width: Some(3840),
+                    max_height: 2160,
+                    ten_bit: true,
+                    hdr: true,
+                    hdr_formats: vec!["hdr10".into(), "hlg".into()],
+                    max_level: Some(153),
+                },
+            ],
+        }),
+        ..Capabilities::default()
+    };
+
+    // 4K 10-bit HEVC HDR10 MP4 with EAC3 5.1 proxies directly even when preferred_subtitle_language
+    // is populated on the user profile, as long as no matching embedded text subtitle exists.
+    let mut hdr_eac3_mp4: Probe = serde_json::from_value(serde_json::json!({
+        "streams": [
+            hevc("yuv420p10le", Some("smpte2084")),
+            {"index": 1, "codec_type": "audio", "codec_name": "eac3", "channels": 6, "tags": {"language": "eng"}}
+        ],
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}
+    }))
+    .unwrap();
+    let pref_en_subs = TrackSelection {
+        preferred_subtitle_language: Some("en".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        direct_format(&hdr_eac3_mp4, &hdr_receiver, hdr_eac3_mp4.streams.get(1), &pref_en_subs),
+        Some("mp4")
+    );
+
+    // Same file with an embedded English text subtitle stays on managed HLS WebVTT delivery.
+    hdr_eac3_mp4.streams.push(serde_json::from_value(serde_json::json!({
+        "index": 2, "codec_type": "subtitle", "codec_name": "mov_text", "tags": {"language": "eng"}
+    })).unwrap());
+    assert_eq!(
+        direct_format(&hdr_eac3_mp4, &hdr_receiver, hdr_eac3_mp4.streams.get(1), &pref_en_subs),
+        None
+    );
+
+    // Multi-audio MP4 proxies directly when default selection picks the first non-commentary audio track,
+    // and falls back to managed HLS when a secondary track or explicit audio_track_index is chosen.
+    let multi_audio_mp4: Probe = serde_json::from_value(serde_json::json!({
+        "streams": [
+            hevc("yuv420p10le", Some("arib-std-b67")),
+            {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 6, "tags": {"language": "eng"}},
+            {"index": 2, "codec_type": "audio", "codec_name": "aac", "profile": "LC", "channels": 2, "tags": {"language": "spa"}}
+        ],
+        "format": {"format_name": "mov,mp4"}
+    }))
+    .unwrap();
+    assert_eq!(
+        direct_format(
+            &multi_audio_mp4,
+            &hdr_receiver,
+            multi_audio_mp4.streams.get(1),
+            &TrackSelection::default()
+        ),
+        Some("mp4")
+    );
+    assert_eq!(
+        direct_format(
+            &multi_audio_mp4,
+            &hdr_receiver,
+            multi_audio_mp4.streams.get(2),
+            &TrackSelection::default()
+        ),
+        None
+    );
+    assert_eq!(
+        direct_format(
+            &multi_audio_mp4,
+            &hdr_receiver,
+            multi_audio_mp4.streams.get(1),
+            &TrackSelection {
+                audio_track_index: Some(1),
+                ..Default::default()
+            }
+        ),
+        None
+    );
+
+    // Receivers without Dolby Vision still reject DV Profile 5 MP4.
+    let mut dv5_mp4 = probe(
+        serde_json::json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le",
+            "profile": "Main 10", "level": 153,
+            "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+            "field_order": "progressive",
+            "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]
+        }),
+        serde_json::json!({"index": 1, "codec_type": "audio", "codec_name": "eac3", "channels": 6}),
+    );
+    dv5_mp4.format["format_name"] = serde_json::json!("mov,mp4");
+    assert_eq!(
+        direct_format(&dv5_mp4, &hdr_receiver, dv5_mp4.streams.get(1), &TrackSelection::default()),
+        None
+    );
+    // And HEVC HLS still never goes direct for receivers.
+    let mut hevc_hdr_hls = hdr_eac3_mp4.clone();
+    hevc_hdr_hls.streams.pop();
+    hevc_hdr_hls.format["format_name"] = serde_json::json!("hls");
+    let mut hls_receiver = hdr_receiver.clone();
+    hls_receiver.direct_hls = Some(true);
+    assert_eq!(
+        direct_format(&hevc_hdr_hls, &hls_receiver, hevc_hdr_hls.streams.get(1), &TrackSelection::default()),
+        None
+    );
 }
