@@ -1,0 +1,252 @@
+[
+  {
+    "type": "movie",
+    "id": "tt1160419",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Dune (2021)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 9300
+  },
+  {
+    "type": "movie",
+    "id": "tt15239678",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Dune: Part Two (2024)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 9960
+  },
+  {
+    "type": "movie",
+    "id": "tt15398776",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Oppenheimer (2023)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 10800
+  },
+  {
+    "type": "movie",
+    "id": "tt1877830",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "The Batman (2022)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 10560
+  },
+  {
+    "type": "movie",
+    "id": "tt1856101",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Blade Runner 2049 (2017)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 9840
+  },
+  {
+    "type": "movie",
+    "id": "tt1745960",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Top Gun: Maverick (2022)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 7800
+  },
+  {
+    "type": "movie",
+    "id": "tt1392190",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Mad Max: Fury Road (2015)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 7200
+  },
+  {
+    "type": "movie",
+    "id": "tt0816692",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Interstellar (2014)",
+    "category": "4k_hdr_blockbuster",
+    "approx_runtime_s": 10140
+  },
+  {
+    "type": "movie",
+    "id": "tt0133093",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "The Matrix (1999)",
+    "category": "1080p_classic_bluray",
+    "approx_runtime_s": 8160
+  },
+  {
+    "type": "movie",
+    "id": "tt0468569",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "The Dark Knight (2008)",
+    "category": "1080p_classic_bluray",
+    "approx_runtime_s": 9120
+  },
+  {
+    "type": "movie",
+    "id": "tt0120737",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "The Fellowship of the Ring (2001)",
+    "category": "1080p_classic_bluray",
+    "approx_runtime_s": 10680
+  },
+  {
+    "type": "movie",
+    "id": "tt1375666",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Inception (2010)",
+    "category": "1080p_classic_bluray",
+    "approx_runtime_s": 8880
+  },
+  {
+    "type": "movie",
+    "id": "tt0078748",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Alien (1979)",
+    "category": "1080p_classic_bluray",
+    "approx_runtime_s": 7020
+  },
+  {
+    "type": "movie",
+    "id": "tt0110912",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Pulp Fiction (1994)",
+    "category": "1080p_classic_bluray",
+    "approx_runtime_s": 9240
+  },
+  {
+    "type": "series",
+    "id": "tt0903747:1:1",
+    "series_id": "tt0903747",
+    "season": 1,
+    "episode": 1,
+    "label": "Breaking Bad S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 3480
+  },
+  {
+    "type": "series",
+    "id": "tt11280740:1:1",
+    "series_id": "tt11280740",
+    "season": 1,
+    "episode": 1,
+    "label": "Severance S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 3420
+  },
+  {
+    "type": "series",
+    "id": "tt14452776:1:1",
+    "series_id": "tt14452776",
+    "season": 1,
+    "episode": 1,
+    "label": "The Bear S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 1800
+  },
+  {
+    "type": "series",
+    "id": "tt11198330:1:1",
+    "series_id": "tt11198330",
+    "season": 1,
+    "episode": 1,
+    "label": "House of the Dragon S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 3960
+  },
+  {
+    "type": "series",
+    "id": "tt3581920:1:1",
+    "series_id": "tt3581920",
+    "season": 1,
+    "episode": 1,
+    "label": "The Last of Us S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 4860
+  },
+  {
+    "type": "series",
+    "id": "tt4574334:1:1",
+    "series_id": "tt4574334",
+    "season": 1,
+    "episode": 1,
+    "label": "Stranger Things S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 2880
+  },
+  {
+    "type": "series",
+    "id": "tt12637874:1:1",
+    "series_id": "tt12637874",
+    "season": 1,
+    "episode": 1,
+    "label": "Fallout S01E01",
+    "category": "series_episode",
+    "approx_runtime_s": 4440
+  },
+  {
+    "type": "series",
+    "id": "tt0386676:2:1",
+    "series_id": "tt0386676",
+    "season": 2,
+    "episode": 1,
+    "label": "The Office (US) S02E01",
+    "category": "series_episode",
+    "approx_runtime_s": 1320
+  },
+  {
+    "type": "series",
+    "id": "tt2788316:1:1",
+    "series_id": "tt2788316",
+    "season": 1,
+    "episode": 1,
+    "label": "Shogun S01E01",
+    "category": "multi_audio_anime",
+    "approx_runtime_s": 4200
+  },
+  {
+    "type": "movie",
+    "id": "tt0245429",
+    "series_id": null,
+    "season": null,
+    "episode": null,
+    "label": "Spirited Away (2001)",
+    "category": "multi_audio_anime",
+    "approx_runtime_s": 7500
+  },
+  {
+    "type": "series",
+    "id": "tt2560140:1:1",
+    "series_id": "tt2560140",
+    "season": 1,
+    "episode": 1,
+    "label": "Attack on Titan S01E01",
+    "category": "multi_audio_anime",
+    "approx_runtime_s": 1500
+  }
+]
