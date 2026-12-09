@@ -736,11 +736,16 @@ impl PlaybackManager {
         } else {
             None
         };
-        let seek_origin = if !force_video && (continuous || caps.receiver.is_some()) && compatible_video {
+        let requested_position = position;
+        let seek_origin = if !force_video
+            && !rate_limited
+            && (continuous || caps.receiver.is_some())
+            && compatible_video
+        {
             self.copy_seek_position(
                 validated.as_str(),
                 &header_block,
-                position,
+                requested_position,
                 probe.format["start_time"]
                     .as_str()
                     .and_then(|v| v.parse::<f64>().ok())
@@ -752,7 +757,7 @@ impl PlaybackManager {
         } else {
             None
         };
-        let position = seek_origin.unwrap_or(position);
+        let position = seek_origin.unwrap_or(requested_position);
         let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
         let copy_video = copy_eligible && !rate_limited;
         if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {
@@ -992,7 +997,21 @@ impl PlaybackManager {
                 // Jellyfin's M3U tuners, Threadfin and ErsatzTV read live input the
                 // same way. On-demand encoding is paced by its viewer (`Throttle`).
                 if position > 0.0 {
-                    cmd.arg("-ss").arg(format!("{position:.6}"));
+                    if copy_video {
+                        // Keep copied video and decoded/re-encoded audio (or subtitles)
+                        // anchored to the exact same demuxer keyframe. Default
+                        // accurate_seek trims decoded audio up to `-ss` while copied
+                        // video starts at the earlier cluster keyframe, leaving initial
+                        // segments silent and desyncing audio by several seconds. Pass
+                        // `requested_position` (the exact target measured by
+                        // `copy_seek_position`) so FFmpeg lands on that same keyframe
+                        // rather than jumping back an additional cluster.
+                        cmd.arg("-noaccurate_seek")
+                            .arg("-ss")
+                            .arg(format!("{requested_position:.6}"));
+                    } else {
+                        cmd.arg("-ss").arg(format!("{position:.6}"));
+                    }
                 }
                 cmd.arg("-i");
                 if let Some(ingest) = &session.ingest {

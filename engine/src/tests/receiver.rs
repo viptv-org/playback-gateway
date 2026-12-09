@@ -843,3 +843,164 @@ async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
     }
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
+async fn receiver_copy_seek_keeps_audio_synced_from_segment_zero() {
+    let ffmpeg = PathBuf::from(
+        std::env::var("PLAYBACK_TEST_FFMPEG").unwrap_or_else(|_| "/usr/bin/ffmpeg".into()),
+    );
+    let ffprobe = PathBuf::from(
+        std::env::var("PLAYBACK_TEST_FFPROBE").unwrap_or_else(|_| "/usr/bin/ffprobe".into()),
+    );
+    if !ffmpeg.exists() || !ffprobe.exists() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("seek_ac3.mkv");
+    // 25s H.264 + AC3 MKV with 5s GOPs (-g 120 @ 24fps): seeking to 14.0s lands on the 10.0s keyframe
+    // (4.0s before the target). Without -noaccurate_seek, copied video starts at 10.0s while AAC audio
+    // discards 4.0s and starts silent in segment 2 with a 4.0s A/V desync.
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "25",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-g", "120", "-keyint_min", "120", "-sc_threshold", "0",
+            "-c:a", "ac3", "-ac", "2",
+        ])
+        .arg(&file)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+
+    let bytes = tokio::fs::read(&file).await.unwrap();
+    let router = axum::Router::new().route(
+        "/seek_ac3.mkv",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let bytes = bytes.clone();
+            async move {
+                if let Some(range) = headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range.strip_prefix("bytes=") {
+                        let (a, b) = spec.split_once('-').unwrap_or(("0", ""));
+                        let start: usize = a.parse().unwrap_or(0);
+                        let end: usize = b.parse().unwrap_or(bytes.len().saturating_sub(1)).min(bytes.len().saturating_sub(1));
+                        if start <= end && start < bytes.len() {
+                            return axum::response::Response::builder()
+                                .status(axum::http::StatusCode::PARTIAL_CONTENT)
+                                .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                                .header(axum::http::header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", bytes.len()))
+                                .body(axum::body::Body::from(bytes[start..=end].to_vec()))
+                                .unwrap();
+                        }
+                    }
+                }
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                    .header(axum::http::header::CONTENT_LENGTH, bytes.len())
+                    .body(axum::body::Body::from(bytes))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/seek_ac3.mkv", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe: ffprobe.clone(),
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let caps = Capabilities {
+        direct_play: false,
+        max_width: 1920,
+        max_height: 1080,
+        direct_video_codecs: Some(names(&["h264"])),
+        direct_audio_codecs: Some(names(&["aac"])),
+        receiver: Some(Receiver {
+            ten_bit: false,
+            hdr: false,
+            video: vec![video_limit("h264", Some(1920), 1080, false, false)],
+        }),
+        ..Capabilities::default()
+    };
+    let response = manager
+        .start(url, HashMap::new(), 14.0, Some(caps), false)
+        .await
+        .unwrap();
+    assert_eq!(response.video_mode, "copy");
+    assert_eq!(response.audio_mode, "encode");
+    assert!(
+        response.position >= 9.5 && response.position <= 10.5,
+        "expected landed keyframe near 10.0s, got {}",
+        response.position
+    );
+
+    let cap = response.url.split('/').nth(3).unwrap();
+    // Wait until at least 4 segments exist
+    let mut segs = Vec::new();
+    for _ in 0..50 {
+        let idx = manager.serve(&response.id, cap, "index.m3u8").await.unwrap();
+        let bytes = axum::body::to_bytes(idx.into_body(), 1024 * 1024).await.unwrap();
+        segs = String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| l.ends_with(".m4s"))
+            .map(str::to_owned)
+            .collect();
+        if segs.len() >= 4 {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(segs.len() >= 4, "expected >=4 segments, got {:?}", segs);
+    let init = manager.serve(&response.id, cap, "init.mp4").await.unwrap();
+    let init_bytes = axum::body::to_bytes(init.into_body(), 1024 * 1024).await.unwrap();
+
+    for (i, seg_name) in segs.iter().take(4).enumerate() {
+        let seg = manager.serve(&response.id, cap, seg_name).await.unwrap();
+        let seg_bytes = axum::body::to_bytes(seg.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let combined = root.path().join(format!("check_{i}.mp4"));
+        let mut buf = Vec::with_capacity(init_bytes.len() + seg_bytes.len());
+        buf.extend_from_slice(&init_bytes);
+        buf.extend_from_slice(&seg_bytes);
+        tokio::fs::write(&combined, &buf).await.unwrap();
+
+        let out = Command::new(&ffprobe)
+            .args([
+                "-v", "error",
+                "-show_entries", "stream=codec_type,start_time,nb_read_packets",
+                "-count_packets", "-of", "json",
+            ])
+            .arg(&combined)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let streams = parsed["streams"].as_array().unwrap();
+        let v = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+        let a = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
+        let vp: u64 = v["nb_read_packets"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ap: u64 = a["nb_read_packets"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let vs: f64 = v["start_time"].as_str().unwrap().parse().unwrap();
+        let as_: f64 = a["start_time"].as_str().unwrap().parse().unwrap();
+        assert!(vp > 0, "seg {i} missing video packets");
+        assert!(ap > 0, "seg {i} missing audio packets (silent start!)");
+        let skew = (vs - as_).abs();
+        assert!(
+            skew < 0.15,
+            "seg {i} A/V skew too high: video={vs} audio={as_} diff={skew:.3}s"
+        );
+    }
+
+    manager.stop(&response.id).await;
+    server.abort();
+}

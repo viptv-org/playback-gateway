@@ -278,9 +278,65 @@ fn prune_probe_cache(cache: &mut HashMap<[u8; 32], ProbeCacheEntry>, now: Instan
     });
 }
 
+/// Parse the first copied video keyframe timestamp from `ffmpeg -f framecrc -`
+/// output (with `-copyts`), returning its media-relative timestamp (`pts - origin`)
+/// when it is a decodable keyframe at or before `position`.
+pub(super) fn parse_framecrc_keyframe_origin(
+    bytes: &[u8],
+    origin: f64,
+    position: f64,
+) -> Option<f64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut time_base: Option<(f64, f64)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#tb 0:") {
+            let spec = rest.trim();
+            if let Some((num, den)) = spec.split_once('/') {
+                let n = num.trim().parse::<f64>().ok()?;
+                let d = den.trim().parse::<f64>().ok()?;
+                if n.is_finite() && d.is_finite() && n > 0.0 && d > 0.0 {
+                    time_base = Some((n, d));
+                }
+            } else if let Ok(n) = spec.parse::<f64>() {
+                if n.is_finite() && n > 0.0 {
+                    time_base = Some((n, 1.0));
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() < 6 || cols[0] != "0" {
+            continue;
+        }
+        // In FFmpeg framecrc, non-keyframe packets carry `F=0x0`; keyframes omit it.
+        if cols[6..].iter().any(|field| *field == "F=0x0") {
+            return None;
+        }
+        let (num, den) = time_base?;
+        let ticks = cols[2]
+            .parse::<i64>()
+            .or_else(|_| cols[1].parse::<i64>())
+            .ok()?;
+        let timestamp = (ticks as f64) * num / den - origin;
+        if timestamp.is_finite() && timestamp >= -0.25 && timestamp <= position + 0.25 {
+            return Some(timestamp.clamp(0.0, position));
+        }
+        return None;
+    }
+    None
+}
+
 impl PlaybackManager {
-    /// Demux only a bounded packet sample at the source's indexed seek point.
-    /// Returning None retains the accurate decode path; no guessed preroll.
+    /// Measure the exact keyframe timestamp where `ffmpeg -noaccurate_seek -ss`
+    /// actually lands on this source. Returning None retains the accurate decode
+    /// path; no guessed preroll.
     pub(super) async fn copy_seek_position(
         &self,
         url: &str,
@@ -293,21 +349,25 @@ impl PlaybackManager {
         if position == 0.0 {
             return Some(0.0);
         }
-        let mut cmd = Command::new(&self.config.ffprobe);
-        cmd.args(["-v", "error"]);
+        let mut cmd = Command::new(&self.config.ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         let input = source_input(&mut cmd, url, headers, sanitizer);
         cmd.args([
-            "-select_streams",
-            "v:0",
-            "-read_intervals",
-            &format!("{position:.6}%+#16"),
-            "-show_packets",
-            "-show_entries",
-            "packet=pts_time,flags",
-            "-of",
-            "json",
+            "-noaccurate_seek",
+            "-copyts",
+            "-ss",
+            &format!("{position:.6}"),
             "-i",
             &input,
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-frames:v",
+            "1",
+            "-f",
+            "framecrc",
+            "-",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -322,20 +382,12 @@ impl PlaybackManager {
             cleanup_tasks: self.cleanup_tasks.clone(),
             upstream: Some(upstream),
         };
-        let result = timeout(Duration::from_secs(5), async {
+        let result = timeout(Duration::from_secs(8), async {
             let bytes = probe_output(stdout, 64 * 1024).await.ok()?;
             if !owned.child.as_mut()?.wait().await.ok()?.success() {
                 return None;
             }
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-            parsed["packets"]
-                .as_array()?
-                .iter()
-                .filter(|p| p["flags"].as_str().is_some_and(|f| f.contains('K')))
-                .filter_map(|p| p["pts_time"].as_str()?.parse::<f64>().ok())
-                .map(|timestamp| timestamp - origin)
-                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= position)
-                .max_by(f64::total_cmp)
+            parse_framecrc_keyframe_origin(&bytes, origin, position)
         })
         .await
         .ok()
