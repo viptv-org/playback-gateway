@@ -605,7 +605,7 @@ async fn copied_video_with_encoded_audio(live: bool) {
     let expected_target = if live {
         "#EXT-X-TARGETDURATION:9"
     } else {
-        "#EXT-X-TARGETDURATION:12"
+        "#EXT-X-TARGETDURATION:2"
     };
     assert!(
         served.lines().any(|line| line == expected_target),

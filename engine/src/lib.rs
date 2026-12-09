@@ -79,8 +79,8 @@ use direct_gate::direct_format;
 #[cfg(feature = "media")]
 use hls::{
     cache_safe, dimensions, media_type, playback_ready, stable_hls_target_duration, Throttle,
-    HLS_COPIED_VOD_TARGET_DURATION, HLS_DELETE_GRACE_SECONDS, HLS_INITIAL_SEGMENT_SECONDS,
-    HLS_SEGMENT_SECONDS, HLS_THROTTLE_TICK, HLS_WINDOW_SECONDS,
+    HLS_DELETE_GRACE_SECONDS, HLS_INITIAL_SEGMENT_SECONDS, HLS_SEGMENT_SECONDS, HLS_THROTTLE_TICK,
+    HLS_WINDOW_SECONDS,
 };
 #[cfg(test)]
 #[cfg(feature = "media")]
