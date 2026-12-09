@@ -226,7 +226,7 @@ async fn bounded_probe_cache_reuses_identical_sources_within_their_ttl() {
     let root = tempfile::tempdir().unwrap();
     let manager = scripted_probe(
         root.path(),
-        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264"}]}'"#,
+        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p"}]}'"#,
     );
     let first = manager
         .cached_probe(
@@ -335,7 +335,7 @@ async fn playing_vod_keeps_probe_until_its_last_session_releases_it() {
     let root = tempfile::tempdir().unwrap();
     let manager = scripted_probe(
         root.path(),
-        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264"}]}'"#,
+        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p"}]}'"#,
     );
     let playing = manager
         .cached_probe("http://example.com/movie", "", false, None)
@@ -750,4 +750,56 @@ fn framecrc_keyframe_origin_parses_landed_keyframe_and_rejects_overshoot_or_non_
     // Non-keyframe packet (`F=0x0`) must be rejected.
     let non_key = b"#tb 0: 1/1000\n0,       5042,       5042,       41,      960, 0x2e3fc02c, F=0x0\n";
     assert_eq!(crate::probe::parse_framecrc_keyframe_origin(non_key, 0.0, 7.5), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vod_probe_uses_fast_bounds_first_and_falls_back_when_incomplete() {
+    // 1. Complete fast probe succeeds in a single 1.5M invocation.
+    let root = tempfile::tempdir().unwrap();
+    let manager = scripted_probe(
+        root.path(),
+        r#"
+printf '%s\n' "$*" >> "$0.args"
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}],"format":{"format_name":"mov,mp4"}}'
+"#,
+    );
+    let probed = manager
+        .probe("http://example.com/fast.mp4", "", None)
+        .await
+        .unwrap();
+    assert_eq!(probed.video().unwrap().width, Some(1920));
+    let args = std::fs::read_to_string(root.path().join("probe.sh.args")).unwrap();
+    let lines: Vec<_> = args.lines().collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("-analyzeduration 1500000"));
+    assert!(lines[0].contains("-probesize 1500000"));
+
+    // 2. Incomplete fast probe (missing pix_fmt / channels=0) transparently retries at 5M.
+    let root2 = tempfile::tempdir().unwrap();
+    let manager2 = scripted_probe(
+        root2.path(),
+        r#"
+printf '%s\n' "$*" >> "$0.args"
+case "$*" in
+    *"-probesize 1500000"*)
+        printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},{"index":1,"codec_type":"audio","codec_name":"aac","channels":0}]}'
+        ;;
+    *)
+        printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}]}'
+        ;;
+esac
+"#,
+    );
+    let probed2 = manager2
+        .probe("http://example.com/slow.mkv", "", None)
+        .await
+        .unwrap();
+    assert_eq!(probed2.video().unwrap().pix_fmt.as_deref(), Some("yuv420p"));
+    assert_eq!(probed2.streams[1].channels, Some(2));
+    let args2 = std::fs::read_to_string(root2.path().join("probe.sh.args")).unwrap();
+    let lines2: Vec<_> = args2.lines().collect();
+    assert_eq!(lines2.len(), 2);
+    assert!(lines2[0].contains("-probesize 1500000"));
+    assert!(lines2[1].contains("-probesize 5000000"));
 }

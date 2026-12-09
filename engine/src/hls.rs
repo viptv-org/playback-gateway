@@ -4,6 +4,11 @@ use super::*;
 // two seconds. Copied HLS cuts at keyframes so each fragment starts decodably.
 pub(super) const HLS_INITIAL_SEGMENT_SECONDS: u32 = 1;
 pub(super) const HLS_SEGMENT_SECONDS: u32 = 2;
+// Standard x264/x265 VOD encodes commonly emit 3-6s GOPs after short 1-2s
+// opening scenes. Flooring copied VOD playlists at 6s keeps EXT-X-TARGETDURATION
+// within the <=6s delivery gate while preventing spurious mid-episode 406
+// escalations; pathological >6s GOP streams still return 406 and escalate.
+pub(super) const HLS_COPIED_VOD_TARGET_DURATION: u32 = 6;
 pub(super) const HLS_WINDOW_SECONDS: u32 = 120;
 pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
 pub(super) const HLS_MIN_DELETE_GRACE_SECONDS: u32 = 12;
@@ -689,7 +694,11 @@ pub(super) struct PublishedBuffer {
     pub(super) published_at: Option<std::time::SystemTime>,
 }
 
-pub(super) async fn startup_buffer(dir: &std::path::Path, live: bool) -> Option<PublishedBuffer> {
+pub(super) async fn startup_buffer(
+    dir: &std::path::Path,
+    live: bool,
+    min_target_seconds: u32,
+) -> Option<PublishedBuffer> {
     use tokio::io::AsyncReadExt;
     // Read and stat the same published inode. A producer can replace the path
     // again before an external sampler sees it; that newer mtime would hide
@@ -712,9 +721,10 @@ pub(super) async fn startup_buffer(dir: &std::path::Path, live: bool) -> Option<
     let Some(target) = target else {
         return None;
     };
-    // The delivery path advertises at least the steady-state target, even
-    // while FFmpeg's one-second initial segments still advertise one second.
-    let target = target.max(f64::from(HLS_SEGMENT_SECONDS));
+    // The delivery path advertises at least `min_target_seconds` (steady-state
+    // 2s for live/transcoded HLS, or 6s for copied VOD HLS), even while FFmpeg's
+    // initial segments still advertise a smaller target duration.
+    let target = target.max(f64::from(min_target_seconds));
     let mut pending = 0.0;
     let mut duration = 0.0;
     for line in playlist.lines() {
@@ -743,7 +753,9 @@ pub(super) async fn startup_buffer(dir: &std::path::Path, live: bool) -> Option<
 
 #[cfg(test)]
 async fn startup_buffer_ready(dir: &std::path::Path, live: bool) -> bool {
-    startup_buffer(dir, live).await.is_some()
+    startup_buffer(dir, live, HLS_SEGMENT_SECONDS)
+        .await
+        .is_some()
 }
 
 #[cfg(test)]
@@ -817,6 +829,44 @@ mod live_buffer_tests {
             assert_eq!(startup_buffer_ready(dir.path(), false).await, i == 1);
             assert!(!startup_buffer_ready(dir.path(), true).await);
         }
+    }
+
+    #[tokio::test]
+    async fn copied_vod_startup_buffer_waits_for_six_seconds_unless_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n".to_owned();
+        for i in 0..3 {
+            playlist.push_str(&format!("#EXTINF:2.0,\nsegment-{i:09}.m4s\n"));
+            tokio::fs::write(dir.path().join(format!("segment-{i:09}.m4s")), b"media")
+                .await
+                .unwrap();
+            tokio::fs::write(dir.path().join("index.m3u8"), &playlist)
+                .await
+                .unwrap();
+            assert_eq!(
+                startup_buffer(dir.path(), false, HLS_COPIED_VOD_TARGET_DURATION)
+                    .await
+                    .is_some(),
+                i == 2,
+                "unfinished copied VOD must buffer >= 6s before serving EXT-X-TARGETDURATION:6 (segment {i})"
+            );
+        }
+        // Short finished streams (< 6s) with #EXT-X-ENDLIST are ready immediately.
+        let short_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(short_dir.path().join("segment-000000000.m4s"), b"media")
+            .await
+            .unwrap();
+        tokio::fs::write(
+            short_dir.path().join("index.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nsegment-000000000.m4s\n#EXT-X-ENDLIST\n",
+        )
+        .await
+        .unwrap();
+        assert!(
+            startup_buffer(short_dir.path(), false, HLS_COPIED_VOD_TARGET_DURATION)
+                .await
+                .is_some()
+        );
     }
 }
 

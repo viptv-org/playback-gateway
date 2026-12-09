@@ -1061,7 +1061,7 @@ for last do :; done
 dir=${last%/*}
 printf 'init' > "$dir/init.mp4"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.mp4"\n' > "$last.tmp"
-for n in 000000000 000000001; do
+for n in 000000000 000000001 000000002; do
     printf 'fixture' > "$dir/segment-$n.m4s"
     printf '#EXTINF:2,\nsegment-%s.m4s\n' "$n" >> "$last.tmp"
 done

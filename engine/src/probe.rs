@@ -3,11 +3,11 @@ use super::*;
 const PROBE_STDOUT_LIMIT: usize = 1024 * 1024;
 const PROBE_STDERR_LIMIT: usize = 64 * 1024;
 
-pub(super) const PROBE_CACHE_TTL: Duration = Duration::from_secs(120);
+pub(super) const PROBE_CACHE_TTL: Duration = Duration::from_secs(1800);
 /// Live sources keep their stream identity while content rolls, so a short
 /// reuse window absorbs channel hopping without serving long-stale metadata.
 pub(super) const LIVE_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
-const PROBE_CACHE_CAP: usize = 128;
+const PROBE_CACHE_CAP: usize = 512;
 
 #[derive(Deserialize)]
 struct ProbeDocument {
@@ -86,6 +86,25 @@ fn hls_field_order_missing(probe: &Probe) -> bool {
             v.codec_name.as_deref() == Some("h264")
                 && matches!(v.field_order.as_deref(), None | Some("unknown"))
         })
+}
+
+fn fast_probe_complete(probe: &Probe) -> bool {
+    let has_complete_video = probe.streams.iter().any(|s| {
+        s.is_video()
+            && s.codec_name.as_deref().is_some_and(|c| !c.is_empty())
+            && s.width.is_some_and(|w| w > 0)
+            && s.height.is_some_and(|h| h > 0)
+            && s.pix_fmt.as_deref().is_some_and(|p| !p.is_empty())
+    });
+    let audio_complete = probe
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("audio"))
+        .all(|s| {
+            s.codec_name.as_deref().is_some_and(|c| !c.is_empty())
+                && s.channels.is_some_and(|ch| ch > 0)
+        });
+    has_complete_video && audio_complete
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +372,10 @@ impl PlaybackManager {
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         let input = source_input(&mut cmd, url, headers, sanitizer);
         cmd.args([
+            "-analyzeduration",
+            "1000000",
+            "-probesize",
+            "1500000",
             "-noaccurate_seek",
             "-copyts",
             "-ss",
@@ -639,6 +662,59 @@ impl PlaybackManager {
         sanitizer: Option<&sanitize::HlsSanitizer>,
         sample_frames: bool,
     ) -> Result<Probe, ProbeFailure> {
+        if !sample_frames && !reduced && sanitizer.is_none() {
+            match self
+                .probe_command_with_bounds(
+                    url,
+                    headers,
+                    permits.clone(),
+                    false,
+                    None,
+                    false,
+                    "1500000",
+                    "1500000",
+                )
+                .await
+            {
+                Ok(probe) if fast_probe_complete(&probe) => return Ok(probe),
+                Ok(_) => {
+                    tracing::debug!(
+                        "Fast VOD probe missing stream facts; retrying with standard probe bounds"
+                    );
+                }
+                Err(ProbeFailure::Exit) => {
+                    tracing::debug!(
+                        "Fast VOD probe exited without stream facts; retrying with standard probe bounds"
+                    );
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        self.probe_command_with_bounds(
+            url,
+            headers,
+            permits,
+            reduced,
+            sanitizer,
+            sample_frames,
+            "5000000",
+            "5000000",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_command_with_bounds(
+        &self,
+        url: &str,
+        headers: &str,
+        permits: Option<Arc<InputPermits>>,
+        reduced: bool,
+        sanitizer: Option<&sanitize::HlsSanitizer>,
+        sample_frames: bool,
+        analyze_duration: &str,
+        probe_size: &str,
+    ) -> Result<Probe, ProbeFailure> {
         let mut cmd = Command::new(&self.config.ffprobe);
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
@@ -670,9 +746,9 @@ impl PlaybackManager {
         };
         cmd.args([
             "-analyzeduration",
-            "5000000",
+            analyze_duration,
             "-probesize",
-            "5000000",
+            probe_size,
             "-show_entries",
             &entries,
             "-of",

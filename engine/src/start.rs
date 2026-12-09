@@ -340,20 +340,9 @@ impl PlaybackManager {
         // HDR, wide-gamut or otherwise unusual source is still playable whenever
         // the client can demux and decode it.
         let selected_input = probe.select_audio(&selection)?;
-        let caption_index = selection.subtitle_track_index.or_else(|| {
-            let language = selection.preferred_subtitle_language.as_deref()?;
-            probe
-                .streams
-                .iter()
-                .filter(|s| s.codec_type.as_deref() == Some("subtitle") && s.text_subtitle())
-                .filter(|s| {
-                    s.language().is_some_and(|actual| {
-                        normalize_audio_language(&actual) == normalize_audio_language(language)
-                    })
-                })
-                .take(32)
-                .find_map(|s| s.index.filter(|i| *i <= 65535))
-        });
+        let caption_index = selection
+            .subtitle_track_index
+            .or_else(|| probe.preferred_subtitle_index(&selection));
         let selected_caption = probe.select_subtitle(caption_index)?;
         let mut audio_tracks = probe.tracks("audio");
         let mut subtitle_tracks = probe.tracks("subtitle");
@@ -857,6 +846,11 @@ impl PlaybackManager {
                 .await
                 .map_err(|_| "Media storage unavailable".to_owned())?;
             let dir = root.join(&id);
+            let min_startup_target = if copy_video && !live {
+                HLS_COPIED_VOD_TARGET_DURATION
+            } else {
+                HLS_SEGMENT_SECONDS
+            };
             let mut session = Session {
                 caption_track: selected_subtitle
                     .as_ref()
@@ -871,7 +865,7 @@ impl PlaybackManager {
                 child: None,
                 touched: Instant::now(),
                 stable_target_duration: true,
-                target_duration: None,
+                target_duration: (copy_video && !live).then_some(HLS_COPIED_VOD_TARGET_DURATION),
                 supervised_live: false,
                 throttle: if live {
                     Throttle::default()
@@ -1215,7 +1209,7 @@ impl PlaybackManager {
                     if copy_audio {
                         cmd.args(["-c:a", "copy"]);
                     } else {
-                        cmd.args(["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"]);
+                        cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]);
                     }
                 }
                 if continuous && copy_video {
@@ -1413,7 +1407,9 @@ impl PlaybackManager {
                                     };
                                 }
                             }
-                            if let Some(buffer) = hls::startup_buffer(&dir, live).await {
+                            if let Some(buffer) =
+                                hls::startup_buffer(&dir, live, min_startup_target).await
+                            {
                                 let playable = if shared_captions {
                                     hls::shared_caption_ready(&dir, selected_subtitle.as_ref()).await
                                 } else {

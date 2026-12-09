@@ -939,3 +939,38 @@ fn receiver_gates_hdr_formats_dolby_vision_and_per_codec_levels() {
     assert!(h264_level(51).receiver_h264(&h264_l51_receiver, 3840, 2160));
     assert!(!h264_level(52).receiver_h264(&h264_l51_receiver, 3840, 2160));
 }
+
+#[test]
+fn missing_or_unknown_h264_level_copies_within_1080p_and_rejects_above() {
+    let make_h264 = |width: u32, height: u32, level: serde_json::Value| -> Probe {
+        let mut video = serde_json::json!({
+            "codec_type": "video",
+            "codec_name": "h264",
+            "profile": "High",
+            "pix_fmt": "yuv420p",
+            "width": width,
+            "height": height,
+            "avg_frame_rate": "24000/1001",
+            "r_frame_rate": "24000/1001"
+        });
+        if !level.is_null() {
+            video["level"] = level;
+        }
+        serde_json::from_value(serde_json::json!({
+            "streams": [video],
+            "format": {"format_name": "matroska,webm"}
+        }))
+        .unwrap()
+    };
+    for level in [serde_json::Value::Null, serde_json::json!(0), serde_json::json!(-99)] {
+        assert!(
+            make_h264(1920, 1080, level.clone()).compatible_video(1920, 1080, H264_COPY_LEVEL),
+            "1080p H.264 with level={level} should copy"
+        );
+        assert!(
+            !make_h264(3840, 2160, level.clone()).compatible_video(3840, 2160, H264_COPY_LEVEL),
+            "4K H.264 with missing/unknown level={level} must not copy blindly"
+        );
+    }
+    assert!(!make_h264(1920, 1080, serde_json::json!(52)).compatible_video(1920, 1080, H264_COPY_LEVEL));
+}

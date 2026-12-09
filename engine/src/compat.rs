@@ -202,6 +202,19 @@ impl Probe {
         }
         Ok(Some(stream))
     }
+    pub(super) fn preferred_subtitle_index(&self, selection: &TrackSelection) -> Option<u32> {
+        let language = selection.preferred_subtitle_language.as_deref()?;
+        self.streams
+            .iter()
+            .filter(|s| s.codec_type.as_deref() == Some("subtitle") && s.text_subtitle())
+            .filter(|s| {
+                s.language().is_some_and(|actual| {
+                    normalize_audio_language(&actual) == normalize_audio_language(language)
+                })
+            })
+            .take(32)
+            .find_map(|s| s.index.filter(|i| *i <= 65535))
+    }
     pub(super) fn select_audio(
         &self,
         selection: &TrackSelection,
@@ -412,15 +425,19 @@ impl Probe {
         let Ok(video) = self.video() else {
             return false;
         };
+        let level_ok = match video.level {
+            Some(level) if level > 0 => level <= max_h264_level,
+            _ => {
+                video.width.is_some_and(|w| w <= 1920) && video.height.is_some_and(|h| h <= 1080)
+            }
+        };
         video.codec_name.as_deref() == Some("h264")
             && video.pix_fmt.as_deref() == Some("yuv420p")
             && matches!(
                 video.profile.as_deref(),
                 Some("Constrained Baseline" | "Baseline" | "Main" | "High")
             )
-            && video
-                .level
-                .is_some_and(|level| level > 0 && level <= max_h264_level)
+            && level_ok
             && conservative_frame_rate(video.avg_frame_rate.as_deref())
             && conservative_frame_rate(video.r_frame_rate.as_deref())
             && video
