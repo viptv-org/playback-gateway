@@ -205,9 +205,9 @@ async fn original_file_ranges_resume_share_bytes_and_reject_expired_access() {
         .unwrap();
     assert_eq!(response.status(), 206);
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 4-9/16");
-    // GET must stream chunked: promising a byte count would turn any
-    // mid-stream termination into an HTTP/2 framing violation.
-    assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+    // A validated original file promises the exact range length so NativeMp4
+    // players and CDNs can plan buffering instead of receiving a chunked body.
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "6");
     assert_eq!(bytes(response).await, "456789");
     assert_eq!(
         bytes(
@@ -249,6 +249,67 @@ async fn original_file_ranges_resume_share_bytes_and_reject_expired_access() {
         .await
         .is_err());
     task.abort();
+}
+
+#[tokio::test]
+async fn native_mp4_stream_is_explicitly_typed_and_length_exact() {
+    let (base, _, task) = fixture().await;
+    let direct = Direct::prepare(
+        base.join("/movie.mp4").unwrap(),
+        &HashMap::new(),
+        "mp4",
+        permits(),
+    )
+    .await
+    .unwrap();
+    let response = direct
+        .serve("source.stream", Method::GET, HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "16");
+    assert_eq!(bytes(response).await, "0123456789abcdef");
+    task.abort();
+}
+
+#[tokio::test]
+async fn muxed_fmp4_hls_is_detected_for_demuxed_receivers() {
+    async fn media() -> &'static str {
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nseg.m4s\n"
+    }
+    let app = Router::new()
+        .route("/direct.m3u8", get(media))
+        .route(
+            "/master.m3u8",
+            get(|| async { "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\n" }),
+        )
+        .route("/variant.m3u8", get(media))
+        .route("/audio-master.m3u8", get(|| async {
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"aud\"\nvariant.m3u8\n"
+        }))
+        .route("/audio.m3u8", get(media))
+        .route("/init.mp4", get(|| async { b"init".to_vec() }))
+        .route("/seg.m4s", get(|| async { b"seg".to_vec() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (path, muxed) in [
+        ("/direct.m3u8", true),
+        ("/master.m3u8", true),
+        ("/audio-master.m3u8", false),
+    ] {
+        let direct = Direct::prepare(
+            base.join(path).unwrap(),
+            &HashMap::new(),
+            "hls",
+            permits(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct.muxed_fmp4_hls().await, muxed, "{path}");
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -299,7 +360,10 @@ async fn failed_chunk_fetches_retry_and_the_body_completes() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+    assert_eq!(
+        response.headers()[header::CONTENT_LENGTH],
+        data.len().to_string()
+    );
     let received = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap();

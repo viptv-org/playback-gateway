@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -373,14 +373,24 @@ fn media_cors(origins: &[String], request: &HeaderMap, mut response: Response) -
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     } else {
         headers.insert(header::VARY, "Origin".parse().unwrap());
-        match request
-            .get(header::ORIGIN)
-            .filter(|origin| origins.iter().any(|allowed| allowed.as_bytes() == origin.as_bytes()))
-        {
-            Some(origin) => {
+        match request.get(header::ORIGIN) {
+            // Packaged Tizen apps report a null origin. The capability URL is
+            // the authority here, so reflect `null` when the request carries an
+            // allowed origin or is such a packaged app.
+            Some(origin) if origin.as_bytes() == b"null" => {
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("null"),
+                );
+            }
+            Some(origin)
+                if origins
+                    .iter()
+                    .any(|allowed| allowed.as_bytes() == origin.as_bytes()) =>
+            {
                 headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
             }
-            None => return response,
+            _ => return response,
         }
     }
     headers.insert(
@@ -427,7 +437,10 @@ async fn media_options(State(state): State<Api>, headers: HeaderMap) -> Response
             header::ACCESS_CONTROL_ALLOW_METHODS,
             "GET, HEAD, OPTIONS".parse().unwrap(),
         );
-        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range".parse().unwrap());
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Range,If-Range,X-Viptv-Subtitle-Position".parse().unwrap(),
+        );
         headers.insert(header::ACCESS_CONTROL_MAX_AGE, "600".parse().unwrap());
     }
     response
@@ -476,6 +489,38 @@ mod tests {
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         (status, headers, bytes.to_vec())
+    }
+
+    #[test]
+    fn media_cors_reflects_allowed_and_null_origins_only() {
+        let origins = vec!["https://viptv.example".to_owned()];
+        let mut request = HeaderMap::new();
+        request.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        let response = media_cors(&origins, &request, StatusCode::OK.into_response());
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "null"
+        );
+        assert_eq!(response.headers()[header::VARY], "Origin");
+
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://viptv.example"),
+        );
+        let response = media_cors(&origins, &request, StatusCode::OK.into_response());
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://viptv.example"
+        );
+
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        let response = media_cors(&origins, &request, StatusCode::OK.into_response());
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 
     #[test]
@@ -556,7 +601,10 @@ mod tests {
                     allowed.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
                     "GET, HEAD, OPTIONS"
                 );
-                assert_eq!(allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "Range");
+                assert_eq!(
+                    allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                    "Range,If-Range,X-Viptv-Subtitle-Position"
+                );
             } else {
                 assert_eq!(
                     allowed.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
