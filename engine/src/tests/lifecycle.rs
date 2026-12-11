@@ -47,6 +47,7 @@ async fn open_segment_growth_and_stalled_leased_process_are_reaped() {
             touched: Instant::now(),
             stable_target_duration: false,
             target_duration: None,
+        audio_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits: Arc::new(InputPermits {
@@ -452,6 +453,7 @@ async fn capabilities_expiry_and_cleanup_are_enforced() {
             touched: Instant::now(),
             stable_target_duration: false,
             target_duration: None,
+        audio_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits: Arc::new(InputPermits {
@@ -569,6 +571,7 @@ async fn shutdown_reaps_children_and_cancelled_start_artifacts() {
             touched: Instant::now(),
             stable_target_duration: false,
             target_duration: None,
+        audio_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits: Arc::new(InputPermits {
@@ -638,6 +641,7 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         touched: Instant::now(),
         stable_target_duration: true,
         target_duration: None,
+        audio_target_duration: None,
         supervised_live: false,
         throttle: Throttle::default(),
         permits: Arc::new(InputPermits {
@@ -684,6 +688,7 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         touched: Instant::now(),
         stable_target_duration: true,
         target_duration: Some(HLS_COPIED_VOD_TARGET_DURATION),
+        audio_target_duration: None,
         supervised_live: false,
         throttle: Throttle::on_demand(),
         permits: Arc::new(InputPermits {

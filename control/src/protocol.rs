@@ -197,6 +197,8 @@ pub struct Receiver {
     pub hdr: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video: Vec<ReceiverVideo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub demuxed_audio: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -488,6 +490,14 @@ mod tests {
         let flat_receiver: Output = serde_json::from_value(receiver.clone()).unwrap();
         assert!(flat_receiver.validate().is_ok());
         assert!(!serde_json::to_string(&flat_receiver).unwrap().contains("\"video\""));
+        assert!(!serde_json::to_string(&flat_receiver).unwrap().contains("demuxed_audio"));
+
+        let mut demuxed = base.clone();
+        demuxed["receiver"] = serde_json::json!({"ten_bit": true, "hdr": true, "demuxed_audio": true});
+        let demuxed_receiver: Output = serde_json::from_value(demuxed).unwrap();
+        assert!(demuxed_receiver.validate().is_ok());
+        assert!(demuxed_receiver.receiver.as_ref().unwrap().demuxed_audio);
+        assert!(serde_json::to_string(&demuxed_receiver).unwrap().contains("\"demuxed_audio\":true"));
         let mut per_codec = base.clone();
         per_codec["receiver"] = serde_json::json!({
             "ten_bit": true,

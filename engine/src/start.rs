@@ -221,6 +221,7 @@ impl PlaybackManager {
                         touched: Instant::now(),
                         stable_target_duration: false,
                         target_duration: None,
+                        audio_target_duration: None,
                         supervised_live: false,
                         throttle: Throttle::default(),
                         permits,
@@ -566,6 +567,7 @@ impl PlaybackManager {
                                 touched: Instant::now(),
                                 stable_target_duration: false,
                                 target_duration: None,
+                                audio_target_duration: None,
                                 supervised_live: false,
                                 throttle: Throttle::default(),
                                 permits,
@@ -788,6 +790,49 @@ impl PlaybackManager {
             || (!copy_video || hevc_copy)
                 && selected_subtitle.is_none()
                 && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
+        let demuxed_fmp4_hls = fmp4_hls
+            && has_audio
+            && !continuous_output
+            && caps
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.demuxed_audio);
+        let demuxed_audio_meta = demuxed_fmp4_hls.then(|| {
+            let audio_lang = selected_audio
+                .as_ref()
+                .map(|audio| {
+                    if audio.language_status == "tagged_english" {
+                        "eng".to_owned()
+                    } else {
+                        audio
+                            .language
+                            .as_deref()
+                            .filter(|lang| {
+                                (2..=3).contains(&lang.len())
+                                    && lang.bytes().all(|b| b.is_ascii_lowercase())
+                            })
+                            .unwrap_or("und")
+                            .to_owned()
+                    }
+                })
+                .unwrap_or_else(|| "und".to_owned());
+            let channels = if copy_audio {
+                selected_input.and_then(|s| s.channels)
+            } else {
+                Some(2)
+            };
+            let (out_w, out_h) = if copy_video {
+                (video.width, video.height)
+            } else {
+                (Some(width), Some(height))
+            };
+            hls::DemuxedAudioMeta {
+                language: audio_lang,
+                channels,
+                width: out_w,
+                height: out_h,
+            }
+        });
         let plan = OutputPlan {
             mode: if remux { "remux" } else { "transcode" }.into(),
             format: if continuous_output { "fmp4" } else { "hls" }.into(),
@@ -829,6 +874,8 @@ impl PlaybackManager {
                 "{}:{}",
                 if continuous_output {
                     "continuous"
+                } else if demuxed_fmp4_hls {
+                    "fmp4_demuxed"
                 } else if fmp4_hls {
                     "fmp4"
                 } else {
@@ -878,6 +925,8 @@ impl PlaybackManager {
                 touched: Instant::now(),
                 stable_target_duration: true,
                 target_duration: (copy_video && !live).then_some(HLS_COPIED_VOD_TARGET_DURATION),
+                audio_target_duration: (copy_video && !live)
+                    .then_some(HLS_COPIED_VOD_TARGET_DURATION),
                 supervised_live: false,
                 throttle: if live {
                     Throttle::default()
@@ -1289,7 +1338,25 @@ impl PlaybackManager {
                         subtitles_supported: false,
                     });
                 }
-                if let Some(subtitle) = selected_subtitle.as_ref().filter(|_| !shared_captions) {
+                if demuxed_fmp4_hls {
+                    let audio_lang = demuxed_audio_meta
+                        .as_ref()
+                        .map(|meta| meta.language.as_str())
+                        .unwrap_or("und");
+                    if let Some(subtitle) = selected_subtitle.as_ref().filter(|_| !shared_captions)
+                    {
+                        let sub_lang = subtitle.language.as_deref().unwrap_or("und");
+                        cmd.arg("-var_stream_map").arg(format!(
+                            "a:0,agroup:aud,default:yes,language:{audio_lang},name:audio v:0,agroup:aud,s:0,sgroup:subs,language:{sub_lang},name:index"
+                        ));
+                    } else {
+                        cmd.arg("-var_stream_map").arg(format!(
+                            "a:0,agroup:aud,default:yes,language:{audio_lang},name:audio v:0,agroup:aud,name:index"
+                        ));
+                    }
+                } else if let Some(subtitle) =
+                    selected_subtitle.as_ref().filter(|_| !shared_captions)
+                {
                     let language = subtitle.language.as_deref().unwrap_or("und");
                     let audio_map = if selected_audio.is_some() { "a:0," } else { "" };
                     // Keep AV and WebVTT on the same post-seek timestamp clock. Without
@@ -1364,7 +1431,11 @@ impl PlaybackManager {
                         "-hls_segment_type",
                         "fmp4",
                         "-hls_fmp4_init_filename",
-                        "init.mp4",
+                        if demuxed_fmp4_hls {
+                            "init-%v.mp4"
+                        } else {
+                            "init.mp4"
+                        },
                     ]);
                 }
                 cmd.args(["-hls_time", &segment_seconds, "-hls_list_size", &list_size]);
@@ -1372,12 +1443,18 @@ impl PlaybackManager {
                     cmd.args(["-hls_delete_threshold", &delete_threshold]);
                 }
                 cmd.args(["-hls_flags", hls_flags, "-hls_segment_filename"]);
-                cmd.arg(dir.join(if fmp4_hls {
+                cmd.arg(dir.join(if demuxed_fmp4_hls {
+                    "segment-%v-%09d.m4s"
+                } else if fmp4_hls {
                     "segment-%09d.m4s"
                 } else {
                     "segment-%09d.ts"
                 }))
-                .arg(dir.join("index.m3u8"));
+                .arg(dir.join(if demuxed_fmp4_hls {
+                    "%v.m3u8"
+                } else {
+                    "index.m3u8"
+                }));
                 let mut output_changes = output_changes::OutputChanges::new(&dir);
                 session.child = Some(
                     cmd.spawn()
@@ -1413,20 +1490,42 @@ impl PlaybackManager {
                                         return false;
                                     }
                                     return if shared_captions {
-                                        hls::shared_caption_ready(&dir, selected_subtitle.as_ref()).await
+                                        hls::shared_caption_ready(&dir, selected_subtitle.as_ref())
+                                            .await
                                     } else {
-                                        playback_ready(&dir, selected_subtitle.as_ref()).await
+                                        hls::playback_ready_with_audio(
+                                            &dir,
+                                            selected_subtitle.as_ref(),
+                                            demuxed_audio_meta.as_ref(),
+                                        )
+                                        .await
                                     };
                                 }
                             }
                             if let Some(buffer) =
                                 hls::startup_buffer(&dir, live, min_startup_target).await
                             {
-                                let playable = if shared_captions {
-                                    hls::shared_caption_ready(&dir, selected_subtitle.as_ref()).await
-                                } else {
-                                    playback_ready(&dir, selected_subtitle.as_ref()).await
-                                };
+                                let audio_buffered = !demuxed_fmp4_hls
+                                    || hls::startup_buffer_for(
+                                        &dir,
+                                        "audio.m3u8",
+                                        live,
+                                        HLS_SEGMENT_SECONDS,
+                                    )
+                                    .await
+                                    .is_some();
+                                let playable = audio_buffered
+                                    && if shared_captions {
+                                        hls::shared_caption_ready(&dir, selected_subtitle.as_ref())
+                                            .await
+                                    } else {
+                                        hls::playback_ready_with_audio(
+                                            &dir,
+                                            selected_subtitle.as_ref(),
+                                            demuxed_audio_meta.as_ref(),
+                                        )
+                                        .await
+                                    };
                                 if playable {
                                     let epoch = std::time::UNIX_EPOCH;
                                     let published_wall_ns = buffer.published_at.and_then(|t| t.duration_since(epoch).ok()).map(|d| d.as_nanos() as u64);
@@ -1501,7 +1600,7 @@ impl PlaybackManager {
             Ok(PlaybackResponse {
                 url: format!(
                     "/media/{id}/{capability}/{}",
-                    if selected_subtitle.is_some() {
+                    if selected_subtitle.is_some() || demuxed_fmp4_hls {
                         "master.m3u8"
                     } else {
                         "index.m3u8"

@@ -49,11 +49,13 @@ fn receivers_copy_only_the_video_they_declare_and_can_decode() {
         ten_bit: true,
         hdr: false,
         video: Vec::new(),
+        demuxed_audio: false,
     };
     let hdr = Receiver {
         ten_bit: true,
         hdr: true,
         video: Vec::new(),
+        demuxed_audio: false,
     };
     let audio = serde_json::json!({"codec_type":"audio","codec_name":"dts","channels":6});
     let hevc_receiver = names(&["h264", "hevc"]);
@@ -164,6 +166,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("h264", Some(1920), 1080, false, false),
             video_limit("hevc", Some(3840), 2160, true, true),
         ],
+        demuxed_audio: false,
     };
     let declared = names(&["h264", "hevc", "vp9"]);
     assert!(!probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&mixed, 3840, 2160));
@@ -182,6 +185,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("hevc", Some(3840), 2160, false, false),
             video_limit("vp9", Some(3840), 2160, true, true),
         ],
+        demuxed_audio: false,
     };
     assert!(probe(hevc("yuv420p", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
     assert!(!probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
@@ -198,6 +202,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("h264", None, 1080, false, false),
             video_limit("H265", None, 2160, true, false),
         ],
+        demuxed_audio: false,
     };
     assert!(probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
     assert!(!probe(hevc("yuv420p10le", Some("smpte2084")), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
@@ -208,6 +213,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
         ten_bit: true,
         hdr: true,
         video: Vec::new(),
+        demuxed_audio: false,
     };
     assert!(probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&flat, 3840, 2160));
     assert!(probe(hevc("yuv420p10le", Some("smpte2084")), audio).receiver_video(&flat, &declared, 3840, 2160));
@@ -232,6 +238,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
                 video_limit("h264", Some(1920), 1080, false, false),
                 video_limit("hevc", Some(3840), 2160, true, true),
             ],
+            demuxed_audio: false,
         }),
         ..Capabilities::default()
     };
@@ -268,6 +275,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
                 video_limit("h264", Some(3840), 2160, false, false),
                 video_limit("hevc", Some(1920), 1080, false, false),
             ],
+            demuxed_audio: false,
         }),
         ..base_caps.clone()
     };
@@ -281,6 +289,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
             ten_bit: true,
             hdr: true,
             video: Vec::new(),
+            demuxed_audio: false,
         }),
         ..base_caps
     };
@@ -326,6 +335,7 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             hdr_formats: names(&["hdr10", "hlg"]),
             max_level: Some(153),
         }],
+        demuxed_audio: false,
     };
     let dv_receiver = Receiver {
         ten_bit: true,
@@ -339,13 +349,14 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             hdr_formats: names(&["hdr10", "dolby_vision"]),
             max_level: Some(153),
         }],
+        demuxed_audio: false,
     };
 
     // 1. DV Profile 5 without a Dolby Vision receiver must fail with a clear error instead of tone-mapping.
     for receiver in [
         None,
         Some(hdr10_only_receiver.clone()),
-        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new() }),
+        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false }),
     ] {
         let root = tempfile::tempdir().unwrap();
         let facts = serde_json::json!({
@@ -482,6 +493,7 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             video_limit("h264", Some(1920), 1080, false, false),
             video_limit("hevc", Some(3840), 2160, true, true),
         ],
+        demuxed_audio: false,
     };
     let receiver_720_h264_4k_hevc_8bit = Receiver {
         ten_bit: false,
@@ -490,11 +502,13 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             video_limit("h264", Some(1280), 720, false, false),
             video_limit("hevc", Some(3840), 2160, false, false),
         ],
+        demuxed_audio: false,
     };
     let receiver_flat_4k = Receiver {
         ten_bit: true,
         hdr: true,
         video: Vec::new(),
+        demuxed_audio: false,
     };
     let mut hevc_4k_hdr = hevc("yuv420p10le", Some("smpte2084"));
     hevc_4k_hdr["index"] = serde_json::json!(0);
@@ -724,6 +738,7 @@ async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
                 ten_bit: true,
                 hdr: false,
                 video: Vec::new(),
+                demuxed_audio: false,
             },
             names(&["h264", "hevc"]),
             names(&["aac", "ac3"]),
@@ -929,6 +944,7 @@ async fn receiver_copy_seek_keeps_audio_synced_from_segment_zero() {
             ten_bit: false,
             hdr: false,
             video: vec![video_limit("h264", Some(1920), 1080, false, false)],
+            demuxed_audio: false,
         }),
         ..Capabilities::default()
     };
@@ -1032,6 +1048,7 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
                     max_level: Some(153),
                 },
             ],
+            demuxed_audio: false,
         }),
         ..Capabilities::default()
     };
@@ -1204,4 +1221,372 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
     let mut default_hls = hdr_receiver.clone();
     default_hls.direct_hls = None;
     assert!(!crate::start::direct_play_allowed(&default_hls, Some("0")));
+}
+
+#[tokio::test]
+async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_reclaims_prefix() {
+    let ffmpeg = PathBuf::from(std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into()));
+    let ffprobe = PathBuf::from(std::env::var("FFPROBE_PATH").unwrap_or_else(|_| "ffprobe".into()));
+    if !Command::new(&ffmpeg)
+        .arg("-version")
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let srt_path = root.path().join("subs.srt");
+    tokio::fs::write(&srt_path, "1\n00:00:00,500 --> 00:00:05,000\nHello Roku\n")
+        .await
+        .unwrap();
+    let src_path = root.path().join("sample.mkv");
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=24:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+            "-i",
+        ])
+        .arg(&srt_path)
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+            "-c:a",
+            "eac3",
+            "-ac",
+            "6",
+            "-ar",
+            "48000",
+            "-b:a",
+            "384k",
+            "-c:s",
+            "srt",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "language=eng",
+        ])
+        .arg(&src_path)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+
+    let bytes = tokio::fs::read(&src_path).await.unwrap();
+    let router = axum::Router::new().route(
+        "/sample.mkv",
+        axum::routing::get({
+            let bytes = bytes.clone();
+            move |headers: axum::http::HeaderMap| {
+                let bytes = bytes.clone();
+                async move {
+                    if let Some(range) = headers
+                        .get(axum::http::header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(spec) = range.strip_prefix("bytes=") {
+                            let (a, b) = spec.split_once('-').unwrap_or(("0", ""));
+                            let start: usize = a.parse().unwrap_or(0);
+                            let end: usize = b
+                                .parse()
+                                .unwrap_or(bytes.len().saturating_sub(1))
+                                .min(bytes.len().saturating_sub(1));
+                            if start <= end && start < bytes.len() {
+                                return axum::response::Response::builder()
+                                    .status(axum::http::StatusCode::PARTIAL_CONTENT)
+                                    .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                                    .header(
+                                        axum::http::header::CONTENT_RANGE,
+                                        format!("bytes {start}-{end}/{}", bytes.len()),
+                                    )
+                                    .body(axum::body::Body::from(bytes[start..=end].to_vec()))
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                        .header(axum::http::header::CONTENT_LENGTH, bytes.len())
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sample.mkv", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe: ffprobe.clone(),
+        root: root.path().join("media"),
+        max_sessions: 3,
+        ttl: Duration::from_secs(60),
+    });
+
+    let roku_caps = Capabilities {
+        direct_play: false,
+        max_width: 1920,
+        max_height: 1080,
+        direct_video_codecs: Some(names(&["h264"])),
+        direct_audio_codecs: Some(names(&["aac", "eac3"])),
+        receiver: Some(Receiver {
+            ten_bit: false,
+            hdr: false,
+            video: vec![video_limit("h264", Some(1920), 1080, false, false)],
+            demuxed_audio: true,
+        }),
+        ..Capabilities::default()
+    };
+
+    // 1. Demuxed audio without subtitles -> master.m3u8 + separate video/audio fMP4 tracks.
+    let prepared = manager
+        .prepare_with_selection(
+            url.clone(),
+            HashMap::new(),
+            0.0,
+            Some(roku_caps.clone()),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan.as_ref().unwrap().segmentation, "fmp4_demuxed:split");
+    let response = prepared.start().await.unwrap();
+    assert_eq!(response.video_mode, "copy");
+    assert_eq!(response.audio_mode, "copy");
+    assert!(response.url.ends_with("/master.m3u8"), "url={}", response.url);
+    let cap = response.url.split('/').nth(3).unwrap();
+
+    let master_res = manager.serve(&response.id, cap, "master.m3u8").await.unwrap();
+    let master = String::from_utf8(
+        axum::body::to_bytes(master_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(master.contains("#EXT-X-VERSION:7"), "{master}");
+    assert!(
+        master.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"eng\",CHANNELS=\"6\",URI=\"audio.m3u8\""),
+        "{master}"
+    );
+    assert!(master.contains("RESOLUTION=640x360,AUDIO=\"aud\""), "{master}");
+    assert!(master.lines().any(|l| l == "index.m3u8"), "{master}");
+
+    let idx_res = manager.serve(&response.id, cap, "index.m3u8").await.unwrap();
+    let idx = String::from_utf8(
+        axum::body::to_bytes(idx_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(idx.contains("#EXT-X-MAP:URI=\"init-index.mp4\""), "{idx}");
+    let v_seg_name = idx
+        .lines()
+        .find(|l| l.starts_with("segment-index-") && l.ends_with(".m4s"))
+        .unwrap()
+        .to_owned();
+
+    let aud_res = manager.serve(&response.id, cap, "audio.m3u8").await.unwrap();
+    let aud = String::from_utf8(
+        axum::body::to_bytes(aud_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(aud.contains("#EXT-X-MAP:URI=\"init-audio.mp4\""), "{aud}");
+    let a_seg_name = aud
+        .lines()
+        .find(|l| l.starts_with("segment-audio-") && l.ends_with(".m4s"))
+        .unwrap()
+        .to_owned();
+
+    // Probe video rendition -> video-only (0 audio streams)
+    let v_init = axum::body::to_bytes(
+        manager
+            .serve(&response.id, cap, "init-index.mp4")
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let v_seg = axum::body::to_bytes(
+        manager
+            .serve(&response.id, cap, &v_seg_name)
+            .await
+            .unwrap()
+            .into_body(),
+        4 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let v_combined = root.path().join("v_check.mp4");
+    tokio::fs::write(&v_combined, [&v_init[..], &v_seg[..]].concat())
+        .await
+        .unwrap();
+    let v_probe = Command::new(&ffprobe)
+        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json"])
+        .arg(&v_combined)
+        .output()
+        .await
+        .unwrap();
+    let v_json: serde_json::Value = serde_json::from_slice(&v_probe.stdout).unwrap();
+    let v_streams = v_json["streams"].as_array().unwrap();
+    assert_eq!(v_streams.len(), 1, "video rendition must be video-only: {v_json}");
+    assert_eq!(v_streams[0]["codec_type"], "video");
+
+    // Probe audio rendition -> audio-only eac3 (0 video streams)
+    let a_init = axum::body::to_bytes(
+        manager
+            .serve(&response.id, cap, "init-audio.mp4")
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let a_seg = axum::body::to_bytes(
+        manager
+            .serve(&response.id, cap, &a_seg_name)
+            .await
+            .unwrap()
+            .into_body(),
+        4 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let a_combined = root.path().join("a_check.mp4");
+    tokio::fs::write(&a_combined, [&a_init[..], &a_seg[..]].concat())
+        .await
+        .unwrap();
+    let a_probe = Command::new(&ffprobe)
+        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json"])
+        .arg(&a_combined)
+        .output()
+        .await
+        .unwrap();
+    let a_json: serde_json::Value = serde_json::from_slice(&a_probe.stdout).unwrap();
+    let a_streams = a_json["streams"].as_array().unwrap();
+    assert_eq!(a_streams.len(), 1, "audio rendition must be audio-only: {a_json}");
+    assert_eq!(a_streams[0]["codec_type"], "audio");
+    assert_eq!(a_streams[0]["codec_name"], "eac3");
+
+    // 2. Demuxed audio + embedded WebVTT subtitles -> master.m3u8 carries both AUDIO and SUBTITLES.
+    let sub_response = manager
+        .start_with_selection(
+            url.clone(),
+            HashMap::new(),
+            0.0,
+            Some(roku_caps.clone()),
+            false,
+            false,
+            None,
+            TrackSelection {
+                subtitle_track_index: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sub_response.url.ends_with("/master.m3u8"));
+    let sub_cap = sub_response.url.split('/').nth(3).unwrap();
+    let sub_master = String::from_utf8(
+        axum::body::to_bytes(
+            manager
+                .serve(&sub_response.id, sub_cap, "master.m3u8")
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(sub_master.contains("TYPE=AUDIO") && sub_master.contains("URI=\"audio.m3u8\""), "{sub_master}");
+    assert!(sub_master.contains("TYPE=SUBTITLES") && sub_master.contains("URI=\"index_vtt.m3u8\""), "{sub_master}");
+    assert!(sub_master.contains("AUDIO=\"aud\",SUBTITLES=\"subs\""), "{sub_master}");
+    let vtt_pl = manager
+        .serve(&sub_response.id, sub_cap, "index_vtt.m3u8")
+        .await
+        .unwrap();
+    assert_eq!(vtt_pl.status(), axum::http::StatusCode::OK);
+
+    // 3. Non-demuxed receiver keeps muxed fMP4 plan distinct so sessions never cross-share.
+    let mut muxed_caps = roku_caps;
+    muxed_caps.receiver.as_mut().unwrap().demuxed_audio = false;
+    let muxed_prepared = manager
+        .prepare_with_selection(
+            url,
+            HashMap::new(),
+            0.0,
+            Some(muxed_caps),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(muxed_prepared.plan.as_ref().unwrap().segmentation, "fmp4:split");
+    drop(muxed_prepared);
+
+    // 4. Throttle prefix reclamation deletes both watched video AND watched audio demuxed segments.
+    let reclaim_dir = tempfile::tempdir().unwrap();
+    let mut v_pl = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init-index.mp4\"\n".to_owned();
+    let mut a_pl = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init-audio.mp4\"\n".to_owned();
+    tokio::fs::write(reclaim_dir.path().join("init-index.mp4"), b"initv").await.unwrap();
+    tokio::fs::write(reclaim_dir.path().join("init-audio.mp4"), b"inita").await.unwrap();
+    for i in 0..50u64 {
+        let vf = format!("segment-index-{i:09}.m4s");
+        let af = format!("segment-audio-{i:09}.m4s");
+        v_pl.push_str(&format!("#EXTINF:2.0,\n{vf}\n"));
+        a_pl.push_str(&format!("#EXTINF:2.0,\n{af}\n"));
+        tokio::fs::write(reclaim_dir.path().join(&vf), b"video").await.unwrap();
+        tokio::fs::write(reclaim_dir.path().join(&af), b"audio").await.unwrap();
+    }
+    tokio::fs::write(reclaim_dir.path().join("index.m3u8"), &v_pl).await.unwrap();
+    tokio::fs::write(reclaim_dir.path().join("audio.m3u8"), &a_pl).await.unwrap();
+    let mut throttle = Throttle::on_demand();
+    throttle.observe("segment-index-000000045.m4s");
+    throttle.observe("segment-audio-000000045.m4s");
+    hls::reclaim_vod_prefix(reclaim_dir.path(), &mut throttle).await;
+    // Segments well behind the 60s delete grace window (e.g. index 0..10) are reclaimed for BOTH video and audio.
+    assert!(!reclaim_dir.path().join("segment-index-000000000.m4s").exists());
+    assert!(!reclaim_dir.path().join("segment-audio-000000000.m4s").exists());
+    // Recent segments inside the grace window and init files remain intact.
+    assert!(reclaim_dir.path().join("segment-index-000000045.m4s").exists());
+    assert!(reclaim_dir.path().join("segment-audio-000000045.m4s").exists());
+    assert!(reclaim_dir.path().join("init-index.mp4").exists());
+    assert!(reclaim_dir.path().join("init-audio.mp4").exists());
+
+    manager.shutdown().await;
+    server.abort();
 }

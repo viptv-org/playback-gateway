@@ -40,6 +40,10 @@ pub struct Receiver {
     pub hdr: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video: Vec<ReceiverVideo>,
+    /// Emit demuxed audio + video fMP4 HLS renditions (`#EXT-X-MEDIA:TYPE=AUDIO`).
+    /// Required by receivers (such as Roku) that cannot decode muxed audio inside fMP4 segments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub demuxed_audio: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

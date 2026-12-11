@@ -39,6 +39,7 @@ pub(super) struct Session {
     pub(super) touched: Instant,
     pub(super) stable_target_duration: bool,
     pub(super) target_duration: Option<u32>,
+    pub(super) audio_target_duration: Option<u32>,
     pub(super) supervised_live: bool,
     pub(super) throttle: Throttle,
     pub(super) permits: Arc<InputPermits>,
