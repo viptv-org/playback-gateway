@@ -82,19 +82,24 @@ const HLS_THROTTLE_RESUME_GRACE: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub(super) struct Throttle {
     pub(super) enabled: bool,
-    /// Furthest AV segment a viewer fetched.
+    /// Furthest AV (or video) segment a viewer fetched.
     requested: u64,
+    /// Furthest separate audio segment a viewer fetched (demuxed fMP4 HLS).
+    audio_requested: Option<u64>,
     /// Furthest WebVTT caption segment a viewer fetched (if captions were ever requested).
     caption_requested: Option<u64>,
     paused: bool,
     resumed: Option<Instant>,
     timeline: HashMap<u64, f64>,
+    audio_timeline: HashMap<u64, f64>,
     caption_timeline: HashMap<u64, f64>,
     produced_seconds: f64,
     consumed_seconds: f64,
+    audio_consumed_seconds: f64,
     caption_consumed_seconds: f64,
     last_segment: Option<u64>,
     deleted_below: u64,
+    audio_deleted_below: u64,
     caption_deleted_below: u64,
     pending_deletions: Vec<String>,
     last_ahead: f64,
@@ -114,6 +119,11 @@ impl Throttle {
             self.requested = self.requested.max(segment);
             if let Some(end) = self.timeline.get(&segment) {
                 self.consumed_seconds = self.consumed_seconds.max(*end);
+            }
+        } else if let Some(audio) = audio_segment_number(file) {
+            self.audio_requested = Some(self.audio_requested.map_or(audio, |prev| prev.max(audio)));
+            if let Some(end) = self.audio_timeline.get(&audio) {
+                self.audio_consumed_seconds = self.audio_consumed_seconds.max(*end);
             }
         } else if let Some(caption) = caption_number(file) {
             self.caption_requested = Some(
@@ -179,6 +189,50 @@ impl Throttle {
             self.deleted_below = index + 1;
         }
         self.last_ahead = self.produced_seconds - self.consumed_seconds;
+    }
+    /// Separate audio rendition prefix cleanup for demuxed fMP4 HLS.
+    pub(super) fn apply_audio_playlist(&mut self, playlist: &str) {
+        let mut end = 0.0;
+        let mut duration = None;
+        let mut listed: Vec<(u64, f64, &str)> = Vec::new();
+        for line in playlist.lines() {
+            if let Some(value) = line.strip_prefix("#EXTINF:") {
+                duration = value
+                    .split(',')
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+            } else if !line.is_empty() && !line.starts_with('#') {
+                let Some(seconds) = duration.take() else {
+                    return;
+                };
+                let Some(index) = audio_segment_number(line) else {
+                    return;
+                };
+                end += seconds;
+                self.audio_timeline.insert(index, end);
+                if self.audio_requested.is_some_and(|req| index <= req) {
+                    self.audio_consumed_seconds = self.audio_consumed_seconds.max(end);
+                }
+                listed.push((index, end, line));
+            }
+        }
+        let below = if self.audio_requested.is_some() {
+            (self.audio_consumed_seconds - f64::from(HLS_DELETE_GRACE_SECONDS))
+                .max(self.consumed_seconds - f64::from(HLS_CAPTION_MAX_LAG_SECONDS))
+        } else {
+            self.consumed_seconds - f64::from(HLS_DELETE_GRACE_SECONDS)
+        };
+        for (index, segment_end, file) in listed {
+            if index < self.audio_deleted_below {
+                continue;
+            }
+            if segment_end >= below {
+                break;
+            }
+            self.pending_deletions.push(file.to_owned());
+            self.audio_deleted_below = index + 1;
+        }
     }
     /// Caption segment durations may differ from AV cuts. Reclaim only the
     /// caption prefix ending behind the viewer's caption consumption (or a wider
@@ -295,9 +349,18 @@ pub(super) fn segment_number(file: &str) -> Option<u64> {
     if !matches!(media_type(file), Some("video/mp2t" | "video/iso.segment")) {
         return None;
     }
-    file.strip_prefix("segment-")?
-        .rsplit_once('.')?
-        .0
+    let stem = file
+        .strip_prefix("segment-index-")
+        .or_else(|| file.strip_prefix("segment-"))?;
+    stem.rsplit_once('.')?.0.parse().ok()
+}
+
+pub(super) fn audio_segment_number(file: &str) -> Option<u64> {
+    if media_type(file) != Some("video/iso.segment") {
+        return None;
+    }
+    file.strip_prefix("segment-audio-")?
+        .strip_suffix(".m4s")?
         .parse()
         .ok()
 }
@@ -312,18 +375,25 @@ pub(super) fn caption_number(file: &str) -> Option<u64> {
         .ok()
 }
 
-/// Reclaim AV and WebVTT with their own playlist clocks, including after EOF.
+/// Reclaim AV, separate audio, and WebVTT with their own playlist clocks, including after EOF.
 /// Never relax the cache watchdog to compensate for missing prefix cleanup.
 pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Throttle) {
     let av_playlist = tokio::fs::read_to_string(dir.join("index.m3u8")).await.ok();
     if let Some(playlist) = &av_playlist {
         throttle.apply_playlist(playlist);
     }
+    let audio_playlist = tokio::fs::read_to_string(dir.join("audio.m3u8")).await.ok();
+    if let Some(playlist) = &audio_playlist {
+        throttle.apply_audio_playlist(playlist);
+    }
     if let Ok(playlist) = tokio::fs::read_to_string(dir.join("index_vtt.m3u8")).await {
         throttle.apply_caption_playlist(&playlist);
     }
     for file in throttle.take_pending_deletions() {
-        if segment_number(&file).is_some() || caption_number(&file).is_some() {
+        if segment_number(&file).is_some()
+            || audio_segment_number(&file).is_some()
+            || caption_number(&file).is_some()
+        {
             let _ = tokio::fs::remove_file(dir.join(file)).await;
         }
     }
@@ -335,6 +405,7 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
     };
     let mut total_bytes = 0u64;
     let mut sizes = HashMap::new();
+    let mut audio_sizes = HashMap::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let Ok(meta) = entry.metadata().await else {
             continue;
@@ -344,6 +415,8 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
         if let Some(name) = entry.file_name().to_str() {
             if let Some(index) = segment_number(name) {
                 sizes.insert(index, (name.to_owned(), len));
+            } else if let Some(index) = audio_segment_number(name) {
+                audio_sizes.insert(index, (name.to_owned(), len));
             }
         }
     }
@@ -373,6 +446,38 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
             }
         }
         throttle.deleted_below = index + 1;
+    }
+    if total_bytes > HLS_CACHE_TRIM_BYTES {
+        if let Some(audio_playlist) = audio_playlist {
+            let audio_min_below = if throttle.audio_requested.is_some() {
+                throttle.audio_consumed_seconds - f64::from(HLS_MIN_DELETE_GRACE_SECONDS)
+            } else {
+                min_below
+            };
+            for line in audio_playlist.lines() {
+                if total_bytes <= HLS_CACHE_TRIM_BYTES {
+                    break;
+                }
+                let Some(index) = audio_segment_number(line) else {
+                    continue;
+                };
+                if index < throttle.audio_deleted_below {
+                    continue;
+                }
+                let Some(&end) = throttle.audio_timeline.get(&index) else {
+                    break;
+                };
+                if end >= audio_min_below {
+                    break;
+                }
+                if let Some((file, len)) = audio_sizes.remove(&index) {
+                    if tokio::fs::remove_file(dir.join(file)).await.is_ok() {
+                        total_bytes = total_bytes.saturating_sub(len);
+                    }
+                }
+                throttle.audio_deleted_below = index + 1;
+            }
+        }
     }
 }
 
@@ -567,10 +672,13 @@ pub(super) fn without_drawing_cues(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 pub(super) fn media_type(file: &str) -> Option<&'static str> {
-    if file == "init.mp4" {
+    if matches!(file, "init.mp4" | "init-index.mp4" | "init-audio.mp4") {
         return Some("video/mp4");
     }
-    if matches!(file, "index.m3u8" | "master.m3u8" | "index_vtt.m3u8") {
+    if matches!(
+        file,
+        "index.m3u8" | "audio.m3u8" | "master.m3u8" | "index_vtt.m3u8"
+    ) {
         return Some("application/vnd.apple.mpegurl");
     }
     // Original containers are handed over whole; the WebCodecs client demuxes
@@ -594,6 +702,16 @@ pub(super) fn media_type(file: &str) -> Option<&'static str> {
             && digits.bytes().all(|b| b.is_ascii_digit()))
         .then_some("text/vtt");
     }
+    if let Some(digits) = file
+        .strip_prefix("segment-index-")
+        .or_else(|| file.strip_prefix("segment-audio-"))
+        .and_then(|f| f.strip_suffix(".m4s"))
+    {
+        return (digits.len() >= 9
+            && digits.len() <= 16
+            && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then_some("video/iso.segment");
+    }
     let digits = file
         .strip_prefix("segment-")?
         .strip_suffix(".ts")
@@ -616,6 +734,12 @@ pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) ->
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return false;
     };
+    let demuxed = tokio::fs::try_exists(dir.join("audio.m3u8"))
+        .await
+        .unwrap_or(false);
+    // Demuxed fMP4 HLS writes separate video and audio segment files alongside
+    // optional WebVTT files; raise only the file-count ceiling, never byte caps.
+    let max_files = if demuxed { 384 } else { 256 };
     let mut bytes = 0u64;
     let mut count = 0usize;
     loop {
@@ -631,7 +755,7 @@ pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) ->
         bytes = bytes.saturating_add(meta.len());
         // The configured 120s window plus 60s delete grace can retain up to
         // 180 two-second AV/VTT files; leave a small margin for playlists.
-        if count > 256 || meta.len() > 32 * 1024 * 1024 || bytes > HLS_CACHE_MAX_BYTES {
+        if count > max_files || meta.len() > 32 * 1024 * 1024 || bytes > HLS_CACHE_MAX_BYTES {
             tracing::warn!(file_count = count, file_bytes = meta.len(), total_bytes = bytes,
                 "Playback cache watchdog limit exceeded");
             return false;
@@ -652,37 +776,58 @@ pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) ->
     true
 }
 
+pub(super) struct DemuxedAudioMeta {
+    pub(super) language: String,
+    pub(super) channels: Option<u32>,
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
+}
+
 pub(super) async fn playback_ready(
     dir: &std::path::Path,
     subtitle: Option<&SelectedSubtitle>,
 ) -> bool {
-    if !playlist_ready(dir).await {
+    playback_ready_with_audio(dir, subtitle, None).await
+}
+
+pub(super) async fn playback_ready_with_audio(
+    dir: &std::path::Path,
+    subtitle: Option<&SelectedSubtitle>,
+    demuxed_audio: Option<&DemuxedAudioMeta>,
+) -> bool {
+    if !playlist_ready_for(dir, "index.m3u8").await {
         return false;
     }
-    let Some(subtitle) = subtitle else {
-        return true;
-    };
-    let Ok(playlist) = tokio::fs::read_to_string(dir.join("index_vtt.m3u8")).await else {
+    if demuxed_audio.is_some() && !playlist_ready_for(dir, "audio.m3u8").await {
         return false;
-    };
-    let mut caption_ready = false;
-    for file in playlist
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        if media_type(file) == Some("text/vtt")
-            && tokio::fs::metadata(dir.join(file))
-                .await
-                .is_ok_and(|m| m.len() > 0)
+    }
+    if let Some(subtitle) = subtitle {
+        let Ok(playlist) = tokio::fs::read_to_string(dir.join("index_vtt.m3u8")).await else {
+            return false;
+        };
+        let mut caption_ready = false;
+        for file in playlist
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
         {
-            caption_ready = true;
-            break;
+            if media_type(file) == Some("text/vtt")
+                && tokio::fs::metadata(dir.join(file))
+                    .await
+                    .is_ok_and(|m| m.len() > 0)
+            {
+                caption_ready = true;
+                break;
+            }
         }
+        if !caption_ready {
+            return false;
+        }
+        return write_master(dir, demuxed_audio, Some(subtitle)).await;
     }
-    if !caption_ready {
-        return false;
+    if demuxed_audio.is_some() {
+        return write_master(dir, demuxed_audio, None).await;
     }
-    subtitle_master(dir, subtitle).await
+    true
 }
 
 /// Readers reload an unfinished playlist at its advertised target duration,
@@ -699,11 +844,20 @@ pub(super) async fn startup_buffer(
     live: bool,
     min_target_seconds: u32,
 ) -> Option<PublishedBuffer> {
+    startup_buffer_for(dir, "index.m3u8", live, min_target_seconds).await
+}
+
+pub(super) async fn startup_buffer_for(
+    dir: &std::path::Path,
+    playlist_name: &str,
+    live: bool,
+    min_target_seconds: u32,
+) -> Option<PublishedBuffer> {
     use tokio::io::AsyncReadExt;
     // Read and stat the same published inode. A producer can replace the path
     // again before an external sampler sees it; that newer mtime would hide
     // the actual readiness interval.
-    let mut file = tokio::fs::File::open(dir.join("index.m3u8")).await.ok()?;
+    let mut file = tokio::fs::File::open(dir.join(playlist_name)).await.ok()?;
     let published_at = file.metadata().await.ok().and_then(|m| m.modified().ok());
     let mut playlist = String::new();
     file.read_to_string(&mut playlist).await.ok()?;
@@ -874,16 +1028,20 @@ pub(super) async fn shared_caption_ready(
     dir: &std::path::Path,
     subtitle: Option<&SelectedSubtitle>,
 ) -> bool {
-    if !playlist_ready(dir).await {
+    if !playlist_ready_for(dir, "index.m3u8").await {
         return false;
     }
     match subtitle {
-        Some(subtitle) => subtitle_master(dir, subtitle).await,
+        Some(subtitle) => write_master(dir, None, Some(subtitle)).await,
         None => true,
     }
 }
 
-async fn subtitle_master(dir: &std::path::Path, subtitle: &SelectedSubtitle) -> bool {
+async fn write_master(
+    dir: &std::path::Path,
+    demuxed_audio: Option<&DemuxedAudioMeta>,
+    subtitle: Option<&SelectedSubtitle>,
+) -> bool {
     let Ok(av) = tokio::fs::read_to_string(dir.join("index.m3u8")).await else {
         return false;
     };
@@ -903,15 +1061,56 @@ async fn subtitle_master(dir: &std::path::Path, subtitle: &SelectedSubtitle) -> 
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(HLS_SEGMENT_SECONDS as f64);
+    let mut seg_bytes = info.len();
+    if demuxed_audio.is_some() {
+        if let Ok(audio_pl) = tokio::fs::read_to_string(dir.join("audio.m3u8")).await {
+            if let Some(audio_seg) = audio_pl
+                .lines()
+                .find(|line| audio_segment_number(line).is_some())
+            {
+                if let Ok(audio_info) = tokio::fs::metadata(dir.join(audio_seg)).await {
+                    seg_bytes = seg_bytes.saturating_add(audio_info.len());
+                }
+            }
+        }
+    }
     let bandwidth =
-        ((info.len() as f64 * 8.0 / duration * 1.25).ceil() as u64).clamp(64000, 128000000);
-    let language = subtitle.language.as_deref().unwrap_or("und");
+        ((seg_bytes as f64 * 8.0 / duration * 1.25).ceil() as u64).clamp(64000, 128000000);
     // FFmpeg can omit STREAM-INF until a sparse subtitle's first packet arrives.
     // Publish our one-variant master from already ready local media instead. Its
     // bandwidth is an initial measured estimate, not a source/codec assertion.
-    let master = format!(
-        "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Subtitles\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"{language}\",URI=\"index_vtt.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},SUBTITLES=\"subs\"\nindex.m3u8\n"
-    );
+    let version = if demuxed_audio.is_some() { 7 } else { 6 };
+    let mut master = format!("#EXTM3U\n#EXT-X-VERSION:{version}\n");
+    if let Some(audio) = demuxed_audio {
+        let channels_attr = audio
+            .channels
+            .filter(|&ch| ch > 0)
+            .map(|ch| format!(",CHANNELS=\"{ch}\""))
+            .unwrap_or_default();
+        master.push_str(&format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"{}\"{channels_attr},URI=\"audio.m3u8\"\n",
+            audio.language
+        ));
+    }
+    if let Some(subtitle) = subtitle {
+        let language = subtitle.language.as_deref().unwrap_or("und");
+        master.push_str(&format!(
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Subtitles\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"{language}\",URI=\"index_vtt.m3u8\"\n"
+        ));
+    }
+    master.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}"));
+    if let Some(audio) = demuxed_audio {
+        if let (Some(w), Some(h)) = (audio.width, audio.height) {
+            if w > 0 && h > 0 {
+                master.push_str(&format!(",RESOLUTION={w}x{h}"));
+            }
+        }
+        master.push_str(",AUDIO=\"aud\"");
+    }
+    if subtitle.is_some() {
+        master.push_str(",SUBTITLES=\"subs\"");
+    }
+    master.push_str("\nindex.m3u8\n");
     if tokio::fs::write(dir.join("master.m3u8.tmp"), master)
         .await
         .is_err()
@@ -923,16 +1122,25 @@ async fn subtitle_master(dir: &std::path::Path, subtitle: &SelectedSubtitle) -> 
         .is_ok()
 }
 
-async fn playlist_ready(dir: &std::path::Path) -> bool {
-    let Ok(playlist) = tokio::fs::read_to_string(dir.join("index.m3u8")).await else {
+async fn playlist_ready_for(dir: &std::path::Path, playlist_name: &str) -> bool {
+    let Ok(playlist) = tokio::fs::read_to_string(dir.join(playlist_name)).await else {
         return false;
     };
-    if playlist.contains("#EXT-X-MAP:")
-        && !tokio::fs::metadata(dir.join("init.mp4"))
-            .await
-            .is_ok_and(|m| m.len() > 0)
-    {
-        return false;
+    if playlist.contains("#EXT-X-MAP:") {
+        let map_file = playlist
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("#EXT-X-MAP:URI=\"")?
+                    .strip_suffix('"')
+            })
+            .unwrap_or("init.mp4");
+        if media_type(map_file) != Some("video/mp4")
+            || !tokio::fs::metadata(dir.join(map_file))
+                .await
+                .is_ok_and(|m| m.len() > 0)
+        {
+            return false;
+        }
     }
     for line in playlist
         .lines()

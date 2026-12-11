@@ -512,7 +512,12 @@ impl PlaybackManager {
                     let target = {
                         let mut sessions = self.sessions.lock().await;
                         let session = sessions.get_mut(id).ok_or("Media expired")?;
-                        *session.target_duration.get_or_insert(advertised)
+                        let slot = if file == "audio.m3u8" {
+                            &mut session.audio_target_duration
+                        } else {
+                            &mut session.target_duration
+                        };
+                        *slot.get_or_insert(advertised)
                     };
                     if advertised > target {
                         return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());

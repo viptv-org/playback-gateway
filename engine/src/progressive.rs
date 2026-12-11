@@ -277,6 +277,7 @@ impl PlaybackManager {
             touched: Instant::now(),
             stable_target_duration: false,
             target_duration: None,
+            audio_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits,

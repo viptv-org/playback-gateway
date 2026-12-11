@@ -483,6 +483,7 @@ impl Workers {
                             max_level: video.max_level,
                         })
                         .collect(),
+                    demuxed_audio: receiver.demuxed_audio,
                 }
             }),
             ..Capabilities::default()
@@ -4339,6 +4340,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
                 hdr_formats: vec!["hdr10".into(), "hlg".into()],
                 max_level: Some(153),
             }],
+            demuxed_audio: false,
         });
 
         let viewer = workers
