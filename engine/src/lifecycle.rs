@@ -184,7 +184,9 @@ impl PlaybackManager {
         )
     }
     /// A late on-demand viewer can reuse this origin only while its initial
-    /// segments remain present in the bounded rolling playlist.
+    /// segments remain present in the bounded rolling playlist. Prefix
+    /// reclamation deletes watched segments from disk while the producer keeps
+    /// listing them, so the playlist's media sequence alone is not evidence.
     pub async fn timeline_origin_available(&self, id: &str) -> bool {
         let dir = match self.sessions.lock().await.get(id) {
             Some(s) => {
@@ -198,10 +200,31 @@ impl PlaybackManager {
         let Ok(bytes) = tokio::fs::read(dir.join("index.m3u8")).await else {
             return false;
         };
-        bytes.len() <= 128 * 1024
-            && String::from_utf8_lossy(&bytes)
-                .lines()
-                .any(|line| line == "#EXT-X-MEDIA-SEQUENCE:0")
+        if bytes.len() > 128 * 1024 {
+            return false;
+        }
+        let playlist = String::from_utf8_lossy(&bytes);
+        let first_listed = playlist
+            .lines()
+            .find_map(|line| hls::segment_number(line).or_else(|| hls::audio_segment_number(line)));
+        if first_listed != Some(0) {
+            return false;
+        }
+        // The initial segment must still exist; once the throttle reclaims it a
+        // new viewer would join a session whose origin is gone.
+        for name in [
+            "segment-000000000.ts",
+            "segment-000000000.m4s",
+            "segment-index-000000000.m4s",
+        ] {
+            if tokio::fs::metadata(dir.join(name))
+                .await
+                .is_ok_and(|metadata| metadata.len() > 0)
+            {
+                return true;
+            }
+        }
+        false
     }
     pub async fn active_count(&self) -> usize {
         self.sessions
@@ -388,7 +411,16 @@ impl PlaybackManager {
         file: &str,
     ) -> Result<axum::response::Response, String> {
         let mime = media_type(file).ok_or_else(|| "Media not found".to_owned())?;
-        let (path, stable_target_duration, shared_caption, on_demand, caption_deleted_below) = {
+        let (
+            path,
+            stable_target_duration,
+            shared_caption,
+            on_demand,
+            caption_deleted_below,
+            av_deleted_below,
+            audio_deleted_below,
+            fmp4_hls,
+        ) = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
                 .get_mut(id)
@@ -410,6 +442,9 @@ impl PlaybackManager {
                     .zip(session.caption_track),
                 session.throttle.enabled,
                 session.throttle.caption_deleted_below(),
+                session.throttle.deleted_below(),
+                session.throttle.audio_deleted_below(),
+                session.fmp4_hls,
             )
         };
         if let Some((captions, track)) = shared_caption {
@@ -476,12 +511,17 @@ impl PlaybackManager {
                 if mime == "text/vtt"
                     && hls::caption_number(file).is_some_and(|n| n < caption_deleted_below)
                 {
+                    let body = if fmp4_hls {
+                        b"WEBVTT\n\n".to_vec()
+                    } else {
+                        b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n".to_vec()
+                    };
                     return Ok((
                         [
                             (header::CONTENT_TYPE, mime),
                             (header::CACHE_CONTROL, "no-store"),
                         ],
-                        b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n".to_vec(),
+                        body,
                     )
                         .into_response());
                 }
@@ -498,8 +538,22 @@ impl PlaybackManager {
             let mut bytes = tokio::fs::read(&path)
                 .await
                 .map_err(|_| "Media not found".to_owned())?;
-            if mime == "application/vnd.apple.mpegurl" && on_demand {
-                bytes = hls::vod_start_playlist(bytes);
+            if mime == "application/vnd.apple.mpegurl" && on_demand && file != "master.m3u8" {
+                // VOD prefix reclamation deletes watched segments from disk but
+                // the producer keeps listing them. Drop those entries, advance
+                // the media sequence, and only advertise TIME-OFFSET=0 while
+                // segment zero is still the first retained segment.
+                let first_retained = if file == "audio.m3u8" {
+                    audio_deleted_below
+                } else if file == "index_vtt.m3u8" {
+                    caption_deleted_below
+                } else {
+                    av_deleted_below
+                };
+                bytes = hls::retain_reclaimed_prefix(bytes, first_retained);
+                if first_retained == 0 {
+                    bytes = hls::vod_start_playlist(bytes);
+                }
             }
             if mime == "application/vnd.apple.mpegurl" && stable_target_duration {
                 bytes = stable_hls_target_duration(bytes);
@@ -512,12 +566,21 @@ impl PlaybackManager {
                     let target = {
                         let mut sessions = self.sessions.lock().await;
                         let session = sessions.get_mut(id).ok_or("Media expired")?;
-                        let slot = if file == "audio.m3u8" {
-                            &mut session.audio_target_duration
+                        if file == "index_vtt.m3u8" {
+                            // WebVTT segments follow dialogue, not the video GOP.
+                            // Track their own target and grow it instead of
+                            // aborting a sparse caption gap with HTTP 406.
+                            let slot = session.vtt_target_duration.get_or_insert(advertised);
+                            *slot = (*slot).max(advertised);
+                            *slot
                         } else {
-                            &mut session.target_duration
-                        };
-                        *slot.get_or_insert(advertised)
+                            let slot = if file == "audio.m3u8" {
+                                &mut session.audio_target_duration
+                            } else {
+                                &mut session.target_duration
+                            };
+                            *slot.get_or_insert(advertised)
+                        }
                     };
                     if advertised > target {
                         return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
@@ -534,8 +597,9 @@ impl PlaybackManager {
             if mime == "text/vtt" {
                 bytes = hls::without_drawing_cues(bytes);
             }
-            if mime == "text/vtt" && bytes.starts_with(b"WEBVTT\n") {
-                // Caption-enabled MPEGTS uses copyts, so both renditions share clock0.
+            if mime == "text/vtt" && !fmp4_hls && bytes.starts_with(b"WEBVTT\n") {
+                // MPEG-TS captions use copyts, so both renditions share clock0.
+                // fMP4 HLS carries its own timeline and needs no timestamp map.
                 let mut mapped =
                     b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n".to_vec();
                 mapped.extend_from_slice(&bytes[7..]);

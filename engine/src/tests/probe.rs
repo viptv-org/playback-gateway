@@ -710,7 +710,7 @@ async fn high_rate_hls_fallback_fits_the_bounded_encoder_without_capping_ordinar
     ] {
         let root=tempfile::tempdir().unwrap();
         let facts=serde_json::json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264",
-            "width":3840,"height":2160,"pix_fmt":"yuv420p","profile":"High","level":51,
+            "width":3840,"height":2160,"pix_fmt":"yuv420p","profile":"High","level":41,
             "avg_frame_rate":"24/1","r_frame_rate":"24/1","field_order":"progressive","bit_rate":rate}],
             "format":{"duration":"180","format_name":"matroska,webm"}});
         let manager=scripted_probe(root.path(),&format!("printf '%s' '{}'",facts));

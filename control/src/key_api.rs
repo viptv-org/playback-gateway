@@ -60,9 +60,13 @@ async fn authenticate(State(state): State<KeyApi>, request: Request, next: Next)
 }
 
 pub(crate) async fn private_response(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    // Media responses set their own cache policy (`public, max-age=3600` for
+    // immutable original files); only default to private when none was chosen.
+    response.headers_mut().entry(header::CACHE_CONTROL).or_insert(
+        "no-store"
+            .parse()
+            .expect("static cache-control header is valid"),
+    );
     response
         .headers_mut()
         .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
@@ -250,6 +254,21 @@ mod tests {
                 serde_json::from_slice(&bytes).unwrap()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn private_response_preserves_an_explicit_cache_policy() {
+        let response = Response::builder()
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(Body::empty())
+            .unwrap();
+        let response = private_response(response).await;
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=3600"
+        );
+        let response = private_response(Response::new(Body::empty())).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
 
     #[tokio::test]

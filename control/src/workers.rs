@@ -484,6 +484,7 @@ impl Workers {
                         })
                         .collect(),
                     demuxed_audio: receiver.demuxed_audio,
+                    eac3_channels: receiver.eac3_channels,
                 }
             }),
             ..Capabilities::default()
@@ -4341,6 +4342,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
                 max_level: Some(153),
             }],
             demuxed_audio: false,
+            eac3_channels: None,
         });
 
         let viewer = workers

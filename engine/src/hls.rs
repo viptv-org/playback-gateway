@@ -114,6 +114,14 @@ impl Throttle {
     pub(super) fn caption_deleted_below(&self) -> u64 {
         self.caption_deleted_below
     }
+    /// First AV segment sequence still on disk (advanced by prefix reclamation).
+    pub(super) fn deleted_below(&self) -> u64 {
+        self.deleted_below
+    }
+    /// First separate-audio segment sequence still on disk.
+    pub(super) fn audio_deleted_below(&self) -> u64 {
+        self.audio_deleted_below
+    }
     pub(super) fn observe(&mut self, file: &str) {
         if let Some(segment) = segment_number(file) {
             self.requested = self.requested.max(segment);
@@ -611,6 +619,106 @@ pub(super) fn vod_start_playlist(bytes: Vec<u8>) -> Vec<u8> {
     playlist.into_bytes()
 }
 
+/// Per-segment tags that apply strictly to the single URI line that follows them.
+/// Playlist-wide sticky tags (`#EXT-X-MAP:`, `#EXT-X-KEY:`) are tracked
+/// separately so reclaiming segment 0 never strips an fMP4 initialization header.
+fn segment_tag(line: &str) -> bool {
+    line.starts_with("#EXTINF:")
+        || line.starts_with("#EXT-X-BYTERANGE:")
+        || line.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
+        || line.starts_with("#EXT-X-DISCONTINUITY")
+}
+
+/// VOD playlists list every segment they ever produced, even after the
+/// consumption throttle reclaims a watched prefix file from disk. Serving a URI
+/// whose file is gone stalls readers, so drop reclaimed entries, advance
+/// `#EXT-X-MEDIA-SEQUENCE` to the first retained segment, preserve the latest
+/// sticky `#EXT-X-MAP:` / `#EXT-X-KEY:` declarations, and stop advertising
+/// `TIME-OFFSET=0` (or any start hint) once segment zero is no longer on disk.
+pub(super) fn retain_reclaimed_prefix(bytes: Vec<u8>, first_retained: u64) -> Vec<u8> {
+    if first_retained == 0 {
+        return bytes;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => return error.into_bytes(),
+    };
+    let number = |line: &str| {
+        segment_number(line)
+            .or_else(|| audio_segment_number(line))
+            .or_else(|| caption_number(line))
+    };
+    let mut output = String::with_capacity(text.len());
+    let mut pending = String::new();
+    let mut active_map: Option<String> = None;
+    let mut active_key: Option<String> = None;
+    let mut emitted_retained = false;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if let Some(index) = number(line) {
+            if index >= first_retained {
+                if !emitted_retained {
+                    if let Some(key) = active_key.take() {
+                        output.push_str(&key);
+                    }
+                    if let Some(map) = active_map.take() {
+                        output.push_str(&map);
+                    }
+                    emitted_retained = true;
+                }
+                output.push_str(&pending);
+                output.push_str(raw);
+            }
+            pending.clear();
+            continue;
+        }
+        if line.starts_with("#EXT-X-START:") {
+            // The advertised origin is gone; a start hint would seek into a
+            // reclaimed prefix.
+            continue;
+        }
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            output.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first_retained}"));
+            if raw.ends_with('\n') {
+                output.push('\n');
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            if emitted_retained {
+                pending.push_str(raw);
+            } else {
+                active_map = Some(raw.to_owned());
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            if emitted_retained {
+                pending.push_str(raw);
+            } else {
+                active_key = Some(raw.to_owned());
+            }
+            continue;
+        }
+        if segment_tag(line) {
+            pending.push_str(raw);
+        } else {
+            output.push_str(raw);
+        }
+    }
+    if !text
+        .lines()
+        .any(|line| line.starts_with("#EXT-X-MEDIA-SEQUENCE:"))
+    {
+        if let Some(end) = output.find('\n') {
+            let rest = output.split_off(end + 1);
+            output.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first_retained}\n"));
+            output.push_str(&rest);
+        }
+    }
+    output.into_bytes()
+}
+
 #[cfg(test)]
 mod startup_hint_tests {
     use super::vod_start_playlist;
@@ -682,16 +790,19 @@ pub(super) fn media_type(file: &str) -> Option<&'static str> {
         return Some("application/vnd.apple.mpegurl");
     }
     // Original containers are handed over whole; the WebCodecs client demuxes
-    // them, so a neutral type is both accurate and preferable to a guess.
+    // them, so a neutral type is both accurate and preferable to a guess. The
+    // explicit NativeMp4 path is served as `source.stream`, whose neutral suffix
+    // must not win over the validated container: direct.rs resolves the real
+    // type from its own format (`source.mp4`) when this returns None.
     if file.starts_with("source.") {
-        return Some(match file.rsplit('.').next() {
-            Some("mp4") => "video/mp4",
-            Some("mov") => "video/quicktime",
-            Some("mkv") => "video/x-matroska",
-            Some("webm") => "video/webm",
-            Some("ts") => "video/mp2t",
-            _ => "application/octet-stream",
-        });
+        return match file.rsplit('.').next() {
+            Some("mp4") => Some("video/mp4"),
+            Some("mov") => Some("video/quicktime"),
+            Some("mkv") => Some("video/x-matroska"),
+            Some("webm") => Some("video/webm"),
+            Some("ts") => Some("video/mp2t"),
+            _ => None,
+        };
     }
     if let Some(digits) = file
         .strip_prefix("index")
@@ -781,6 +892,71 @@ pub(super) struct DemuxedAudioMeta {
     pub(super) channels: Option<u32>,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,
+    /// RFC 6381 codec string for the video variant (`avc1.640028`,
+    /// `hvc1.2.4.L150.B0`, `dvh1.05.06`).
+    pub(super) video_codec: String,
+    /// `SDR`, `PQ`, or `HLG` for `VIDEO-RANGE`.
+    pub(super) video_range: &'static str,
+    /// RFC 6381 codec string for the separate audio rendition (`mp4a.40.2`,
+    /// `ac-3`, `ec-3`).
+    pub(super) audio_codec: String,
+}
+
+/// RFC 6381 codec identifier for a variant whose video is copied or encoded.
+pub(super) fn rfc6381_video(video: &ProbeStream, hdr_kind: HdrKind, copied: bool) -> String {
+    if !copied {
+        // The managed fallback always encodes Main@4.0 H.264.
+        return "avc1.4d4028".into();
+    }
+    match video.codec_name.as_deref() {
+        Some("h264") => {
+            let (profile, constraints) = match video.profile.as_deref() {
+                Some("High") => ("64", "00"),
+                Some("Main") => ("4d", "40"),
+                _ => ("42", "e0"),
+            };
+            let level = video.level.unwrap_or(41).clamp(10, 62);
+            format!("avc1.{profile}{constraints}{level:02x}")
+        }
+        Some("hevc") => {
+            if hdr_kind == HdrKind::DolbyVisionOnly {
+                return "dvh1.05.06".into();
+            }
+            let (profile_idc, compatibility) = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
+                ("2", "4")
+            } else {
+                ("1", "6")
+            };
+            let level = video.level.unwrap_or(150).clamp(30, 186);
+            format!("hvc1.{profile_idc}.{compatibility}.L{level}.B0")
+        }
+        Some("av1") => "av01.0.08M.08".into(),
+        Some("vp9") => "vp09.00.40.08".into(),
+        _ => String::new(),
+    }
+}
+
+/// RFC 6381 identifier for a copied or encoded audio rendition.
+pub(super) fn rfc6381_audio(codec: Option<&str>) -> String {
+    match codec {
+        Some("aac") => "mp4a.40.2".into(),
+        Some("ac3") => "ac-3".into(),
+        Some("eac3") => "ec-3".into(),
+        Some(other)
+            if other.len() <= 16 && other.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+        {
+            other.to_owned()
+        }
+        _ => "mp4a.40.2".into(),
+    }
+}
+
+pub(super) fn video_range(hdr_kind: HdrKind) -> &'static str {
+    match hdr_kind {
+        HdrKind::Sdr => "SDR",
+        HdrKind::Hdr10 | HdrKind::DolbyVisionOnly => "PQ",
+        HdrKind::Hlg => "HLG",
+    }
 }
 
 pub(super) async fn playback_ready(
@@ -1105,6 +1281,13 @@ async fn write_master(
                 master.push_str(&format!(",RESOLUTION={w}x{h}"));
             }
         }
+        if !audio.video_codec.is_empty() && !audio.audio_codec.is_empty() {
+            master.push_str(&format!(
+                ",CODECS=\"{},{}\"",
+                audio.video_codec, audio.audio_codec
+            ));
+        }
+        master.push_str(&format!(",VIDEO-RANGE={}", audio.video_range));
         master.push_str(",AUDIO=\"aud\"");
     }
     if subtitle.is_some() {

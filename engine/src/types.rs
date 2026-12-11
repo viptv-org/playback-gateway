@@ -44,6 +44,10 @@ pub struct Receiver {
     /// Required by receivers (such as Roku) that cannot decode muxed audio inside fMP4 segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub demuxed_audio: bool,
+    /// Highest E-AC-3 channel count this receiver decodes. Absent keeps the
+    /// conservative 6ch (5.1) default; only an explicit 8 allows 7.1 copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eac3_channels: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

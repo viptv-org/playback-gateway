@@ -68,6 +68,11 @@ fn probe_level<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u32>
 /// tag alone never forces a re-encode of otherwise compatible video.
 pub(super) const H264_COPY_LEVEL: u32 = 51;
 
+/// Safe-baseline copy ceiling when no receiver capability report exists. Old
+/// browsers and TV shells only guarantee High@4.1 decode, so higher-tagged
+/// H.264 is left to managed transcoding instead of failing in the client.
+pub(super) const H264_BASELINE_COPY_LEVEL: u32 = 41;
+
 pub(super) fn conservative_frame_rate(rate: Option<&str>) -> bool {
     frame_rate_within(rate, 60)
 }
@@ -371,6 +376,19 @@ impl Probe {
         }
         Ok(HdrKind::Sdr)
     }
+    /// Dolby Vision profile from the video stream's DOVI configuration record.
+    pub(super) fn dolby_vision_profile(&self) -> Option<u8> {
+        self.video()
+            .ok()?
+            .side_data_list
+            .iter()
+            .find(|item| {
+                item.side_data_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("DOVI configuration record"))
+            })?
+            .dv_profile
+    }
     pub(super) fn duration(&self) -> Option<f64> {
         let v = &self.format["duration"];
         v.as_f64()
@@ -473,15 +491,35 @@ impl Probe {
         let Some(limit) = receiver.video_limit(codec, width, height) else {
             return false;
         };
+        // Roku-class demuxed-audio receivers cannot play VP9 fMP4 HLS and
+        // restrict AV1 to DASH; a raw Dolby Vision Profile 7 RPU (BL+EL+RPU)
+        // must not be copied through either. Managed transcoding handles both.
+        if receiver.demuxed_audio {
+            if matches!(codec, "vp9" | "av1") {
+                return false;
+            }
+            if self.dolby_vision_profile() == Some(7) {
+                return false;
+            }
+        }
         let hdr_ok = match hdr_kind {
             HdrKind::Sdr => true,
             HdrKind::Hdr10 => limit.hdr10 || limit.dolby_vision,
             HdrKind::Hlg => limit.hlg,
             HdrKind::DolbyVisionOnly => limit.dolby_vision,
         };
-        let level_ok = limit
-            .max_level
-            .is_none_or(|max_level| video.level.is_some_and(|l| l > 0 && l <= max_level));
+        let level_ok = match video.level {
+            Some(level) if level > 0 => limit.max_level.is_none_or(|max_level| level <= max_level),
+            // HEVC often reports no level (-99/0). Mirror H.264's conservative
+            // 1080p ceiling so 4K60 (L5.1) untagged streams don't break L5.0 TVs.
+            _ if codec == "hevc" => {
+                video.width.is_some_and(|w| w <= 1920)
+                    && video.height.is_some_and(|h| h <= 1080)
+            }
+            _ => limit
+                .max_level
+                .is_none_or(|max_level| video.level.is_some_and(|l| l > 0 && l <= max_level)),
+        };
         let ten_bit = video.pix_fmt.as_deref() == Some("yuv420p10le");
         let profile = match codec {
             "hevc" => matches!(video.profile.as_deref(), Some("Main" | "Main 10")),
@@ -504,11 +542,18 @@ impl Probe {
                 .height
                 .is_some_and(|h| h >= 2 && h <= limit.max_height && h % 2 == 0)
     }
-    pub(super) fn receiver_audio(&self, audio: Option<&ProbeStream>, declared: &[String]) -> bool {
+    pub(super) fn receiver_audio(
+        &self,
+        audio: Option<&ProbeStream>,
+        declared: &[String],
+        receiver: &Receiver,
+    ) -> bool {
         audio.is_some_and(|stream| {
             let channels = match stream.codec_name.as_deref() {
                 Some("ac3") => 6,
-                Some("eac3") => 8,
+                // Roku-class receivers commonly cap E-AC-3 at 6ch; only a
+                // receiver that declares 8ch may copy a 7.1 track.
+                Some("eac3") => receiver.eac3_channels.unwrap_or(6).clamp(1, 8),
                 _ => return false,
             };
             direct_gate::declared_codec(declared, stream.codec_name.as_deref())
