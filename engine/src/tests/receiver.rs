@@ -50,12 +50,14 @@ fn receivers_copy_only_the_video_they_declare_and_can_decode() {
         hdr: false,
         video: Vec::new(),
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let hdr = Receiver {
         ten_bit: true,
         hdr: true,
         video: Vec::new(),
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let audio = serde_json::json!({"codec_type":"audio","codec_name":"dts","channels":6});
     let hevc_receiver = names(&["h264", "hevc"]);
@@ -100,20 +102,39 @@ fn receivers_copy_only_the_video_they_declare_and_can_decode() {
 #[test]
 fn receivers_copy_ac3_only_when_declared_and_within_its_channels() {
     let video = hevc("yuv420p", None);
-    for (codec, channels, declared, copy) in [
-        ("ac3", 6, names(&["aac", "ac3"]), true),
-        ("ac3", 6, names(&["aac"]), false),
-        ("eac3", 8, names(&["aac", "eac3"]), true),
-        ("eac3", 8, names(&["aac", "ac3"]), false),
-        ("dts", 6, names(&["aac", "ac3", "dts"]), false),
-        ("truehd", 8, names(&["aac", "ac3", "eac3"]), false),
+    let stereo_receiver = Receiver::default();
+    let eight_channel_receiver = Receiver {
+        eac3_channels: Some(8),
+        ..Receiver::default()
+    };
+    for (codec, channels, receiver, declared, copy) in [
+        ("ac3", 6, &stereo_receiver, names(&["aac", "ac3"]), true),
+        ("ac3", 6, &stereo_receiver, names(&["aac"]), false),
+        ("eac3", 8, &stereo_receiver, names(&["aac", "eac3"]), false),
+        ("eac3", 8, &eight_channel_receiver, names(&["aac", "eac3"]), true),
+        ("eac3", 6, &stereo_receiver, names(&["aac", "eac3"]), true),
+        ("eac3", 8, &eight_channel_receiver, names(&["aac", "ac3"]), false),
+        (
+            "dts",
+            6,
+            &stereo_receiver,
+            names(&["aac", "ac3", "dts"]),
+            false,
+        ),
+        (
+            "truehd",
+            8,
+            &stereo_receiver,
+            names(&["aac", "ac3", "eac3"]),
+            false,
+        ),
     ] {
         let probe = probe(
             video.clone(),
             serde_json::json!({"codec_type":"audio","codec_name":codec,"channels":channels}),
         );
         assert_eq!(
-            probe.receiver_audio(probe.streams.get(1), &declared),
+            probe.receiver_audio(probe.streams.get(1), &declared, receiver),
             copy,
             "{codec} {declared:?}"
         );
@@ -167,6 +188,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("hevc", Some(3840), 2160, true, true),
         ],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let declared = names(&["h264", "hevc", "vp9"]);
     assert!(!probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&mixed, 3840, 2160));
@@ -186,6 +208,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("vp9", Some(3840), 2160, true, true),
         ],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     assert!(probe(hevc("yuv420p", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
     assert!(!probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
@@ -203,6 +226,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("H265", None, 2160, true, false),
         ],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     assert!(probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
     assert!(!probe(hevc("yuv420p10le", Some("smpte2084")), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
@@ -214,6 +238,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
         hdr: true,
         video: Vec::new(),
         demuxed_audio: false,
+        eac3_channels: None,
     };
     assert!(probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&flat, 3840, 2160));
     assert!(probe(hevc("yuv420p10le", Some("smpte2084")), audio).receiver_video(&flat, &declared, 3840, 2160));
@@ -239,6 +264,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
                 video_limit("hevc", Some(3840), 2160, true, true),
             ],
             demuxed_audio: false,
+            eac3_channels: None,
         }),
         ..Capabilities::default()
     };
@@ -276,6 +302,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
                 video_limit("hevc", Some(1920), 1080, false, false),
             ],
             demuxed_audio: false,
+            eac3_channels: None,
         }),
         ..base_caps.clone()
     };
@@ -290,6 +317,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
             hdr: true,
             video: Vec::new(),
             demuxed_audio: false,
+            eac3_channels: None,
         }),
         ..base_caps
     };
@@ -336,6 +364,7 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             max_level: Some(153),
         }],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let dv_receiver = Receiver {
         ten_bit: true,
@@ -350,13 +379,14 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             max_level: Some(153),
         }],
         demuxed_audio: false,
+        eac3_channels: None,
     };
 
     // 1. DV Profile 5 without a Dolby Vision receiver must fail with a clear error instead of tone-mapping.
     for receiver in [
         None,
         Some(hdr10_only_receiver.clone()),
-        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false }),
+        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false, eac3_channels: None }),
     ] {
         let root = tempfile::tempdir().unwrap();
         let facts = serde_json::json!({
@@ -494,6 +524,7 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             video_limit("hevc", Some(3840), 2160, true, true),
         ],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let receiver_720_h264_4k_hevc_8bit = Receiver {
         ten_bit: false,
@@ -503,12 +534,14 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             video_limit("hevc", Some(3840), 2160, false, false),
         ],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let receiver_flat_4k = Receiver {
         ten_bit: true,
         hdr: true,
         video: Vec::new(),
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let mut hevc_4k_hdr = hevc("yuv420p10le", Some("smpte2084"));
     hevc_4k_hdr["index"] = serde_json::json!(0);
@@ -739,6 +772,7 @@ async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
                 hdr: false,
                 video: Vec::new(),
                 demuxed_audio: false,
+                eac3_channels: None,
             },
             names(&["h264", "hevc"]),
             names(&["aac", "ac3"]),
@@ -945,6 +979,7 @@ async fn receiver_copy_seek_keeps_audio_synced_from_segment_zero() {
             hdr: false,
             video: vec![video_limit("h264", Some(1920), 1080, false, false)],
             demuxed_audio: false,
+            eac3_channels: None,
         }),
         ..Capabilities::default()
     };
@@ -1049,6 +1084,7 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
                 },
             ],
             demuxed_audio: false,
+            eac3_channels: None,
         }),
         ..Capabilities::default()
     };
@@ -1072,15 +1108,15 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
         Some("mp4")
     );
 
-    // Explicit NativeMp4 still proxies directly when only implicit preferred_subtitle_language
-    // is present (client renders external/addon subtitles), while an explicit subtitle_track_index
-    // (or non-NativeMp4 direct mode) stays on managed HLS WebVTT delivery.
+    // An embedded mov_text track matching the profile's preferred subtitle
+    // language is not silently dropped: NativeMp4 hands over the untouched file,
+    // so this must fall back to managed WebVTT delivery.
     hdr_eac3_mp4.streams.push(serde_json::from_value(serde_json::json!({
         "index": 2, "codec_type": "subtitle", "codec_name": "mov_text", "tags": {"language": "eng"}
     })).unwrap());
     assert_eq!(
         direct_format(&hdr_eac3_mp4, &hdr_receiver, hdr_eac3_mp4.streams.get(1), &pref_en_subs),
-        Some("mp4")
+        None
     );
     assert_eq!(
         direct_format(
@@ -1353,6 +1389,7 @@ async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_rec
             hdr: false,
             video: vec![video_limit("h264", Some(1920), 1080, false, false)],
             demuxed_audio: true,
+            eac3_channels: None,
         }),
         ..Capabilities::default()
     };
@@ -1371,7 +1408,10 @@ async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_rec
         )
         .await
         .unwrap();
-    assert_eq!(prepared.plan.as_ref().unwrap().segmentation, "fmp4_demuxed:split");
+    assert_eq!(
+        prepared.plan.as_ref().unwrap().segmentation,
+        "fmp4_demuxed:keyframes"
+    );
     let response = prepared.start().await.unwrap();
     assert_eq!(response.video_mode, "copy");
     assert_eq!(response.audio_mode, "copy");
@@ -1391,7 +1431,11 @@ async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_rec
         master.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"eng\",CHANNELS=\"6\",URI=\"audio.m3u8\""),
         "{master}"
     );
-    assert!(master.contains("RESOLUTION=640x360,AUDIO=\"aud\""), "{master}");
+    assert!(master.contains("RESOLUTION=640x360"), "{master}");
+    assert!(master.contains("CODECS=\"avc1."), "{master}");
+    assert!(master.contains(",ec-3\""), "{master}");
+    assert!(master.contains("VIDEO-RANGE=SDR"), "{master}");
+    assert!(master.contains("AUDIO=\"aud\""), "{master}");
     assert!(master.lines().any(|l| l == "index.m3u8"), "{master}");
 
     let idx_res = manager.serve(&response.id, cap, "index.m3u8").await.unwrap();
@@ -1555,7 +1599,10 @@ async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_rec
         )
         .await
         .unwrap();
-    assert_eq!(muxed_prepared.plan.as_ref().unwrap().segmentation, "fmp4:split");
+    assert_eq!(
+        muxed_prepared.plan.as_ref().unwrap().segmentation,
+        "fmp4:keyframes"
+    );
     drop(muxed_prepared);
 
     // 4. Throttle prefix reclamation deletes both watched video AND watched audio demuxed segments.
@@ -1589,4 +1636,156 @@ async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_rec
 
     manager.shutdown().await;
     server.abort();
+}
+
+#[test]
+fn native_mp4_gates_receiver_aac_channels_quicktime_and_safe_h264_level() {
+    let audio = serde_json::json!({"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":6});
+    let mut mp4 = probe(h264(1920, 1080, 41), audio);
+    mp4.format["format_name"] = serde_json::json!("mov,mp4,m4a,3gp,3g2,mj2");
+    let receiver_caps = Capabilities {
+        direct_play: true,
+        direct_mp4: Some(true),
+        direct_hls: Some(false),
+        max_width: 1920,
+        max_height: 1080,
+        direct_video_codecs: Some(names(&["h264"])),
+        direct_audio_codecs: Some(names(&["aac"])),
+        receiver: Some(Receiver::default()),
+        ..Capabilities::default()
+    };
+    // A receiver only guarantees stereo AAC in NativeMp4; 5.1 must use managed
+    // audio downmix instead of being handed over silently.
+    assert_eq!(
+        direct_format(
+            &mp4,
+            &receiver_caps,
+            mp4.streams.get(1),
+            &TrackSelection::default()
+        ),
+        None
+    );
+    let mut stereo = mp4.clone();
+    stereo.streams[1].channels = Some(2);
+    assert_eq!(
+        direct_format(
+            &stereo,
+            &receiver_caps,
+            stereo.streams.get(1),
+            &TrackSelection::default()
+        ),
+        Some("mp4")
+    );
+
+    let browser = Capabilities {
+        direct_play: true,
+        direct_mp4: Some(true),
+        direct_hls: Some(false),
+        max_width: 1920,
+        max_height: 1080,
+        direct_video_codecs: Some(names(&["h264"])),
+        direct_audio_codecs: Some(names(&["aac"])),
+        ..Capabilities::default()
+    };
+    let mut mov_only = stereo.clone();
+    mov_only.format["format_name"] = serde_json::json!("mov");
+    assert_eq!(
+        direct_format(
+            &mov_only,
+            &browser,
+            mov_only.streams.get(1),
+            &TrackSelection::default()
+        ),
+        None,
+        "a client that declared mp4 does not imply QuickTime support"
+    );
+
+    // Safe baseline (no receiver report) no longer copies level 5.1 H.264.
+    let mut level51 = stereo.clone();
+    level51.streams[0].level = Some(51);
+    assert_eq!(
+        direct_format(
+            &level51,
+            &browser,
+            level51.streams.get(1),
+            &TrackSelection::default()
+        ),
+        None
+    );
+}
+
+#[test]
+fn demuxed_receivers_reject_vp9_av1_and_raw_dolby_vision_profile_7() {
+    let mut hdr = Receiver {
+        ten_bit: true,
+        hdr: true,
+        video: vec![
+            video_limit("hevc", Some(3840), 2160, true, true),
+            video_limit("vp9", Some(1920), 1080, false, false),
+            video_limit("av1", Some(1920), 1080, false, false),
+        ],
+        demuxed_audio: true,
+        eac3_channels: None,
+    };
+    let declared = names(&["hevc", "vp9", "av1"]);
+    let dv7 = serde_json::json!({"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,
+        "pix_fmt":"yuv420p10le","profile":"Main 10","level":153,
+        "avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","color_transfer":"smpte2084",
+        "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":7,"dv_bl_signal_compatibility_id":1}]});
+    let dv7_probe = probe(
+        dv7,
+        serde_json::json!({"codec_type":"audio","codec_name":"eac3","channels":6}),
+    );
+    assert!(
+        !dv7_probe.receiver_video(&hdr, &declared, 3840, 2160),
+        "raw DV Profile 7 must not be copied to a demuxed-audio receiver"
+    );
+    hdr.demuxed_audio = false;
+    assert!(dv7_probe.receiver_video(&hdr, &declared, 3840, 2160));
+
+    hdr.demuxed_audio = true;
+    for codec in ["vp9", "av1"] {
+        let profile = if codec == "vp9" { "Profile 0" } else { "Main" };
+        let probe = probe(
+            serde_json::json!({"codec_type":"video","codec_name":codec,"profile":profile,
+                "width":1920,"height":1080,"pix_fmt":"yuv420p",
+                "avg_frame_rate":"25/1","r_frame_rate":"25/1"}),
+            serde_json::json!({"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}),
+        );
+        assert!(
+            !probe.receiver_video(&hdr, &declared, 1920, 1080),
+            "{codec} must not be copied into demuxed fMP4 HLS"
+        );
+    }
+}
+
+#[test]
+fn unknown_hevc_level_falls_back_to_resolution_bounds() {
+    let receiver = Receiver {
+        ten_bit: false,
+        hdr: false,
+        video: vec![ReceiverVideo {
+            codec: "hevc".into(),
+            max_width: Some(3840),
+            max_height: 2160,
+            ten_bit: false,
+            hdr: false,
+            hdr_formats: Vec::new(),
+            max_level: Some(150),
+        }],
+        demuxed_audio: false,
+        eac3_channels: None,
+    };
+    let declared = names(&["hevc"]);
+    let mut probe = probe(
+        hevc("yuv420p", None),
+        serde_json::json!({"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}),
+    );
+    probe.streams[0].level = None;
+    probe.streams[0].width = Some(1920);
+    probe.streams[0].height = Some(1080);
+    assert!(probe.receiver_video(&receiver, &declared, 3840, 2160));
+    probe.streams[0].width = Some(3840);
+    probe.streams[0].height = Some(2160);
+    assert!(!probe.receiver_video(&receiver, &declared, 3840, 2160));
 }

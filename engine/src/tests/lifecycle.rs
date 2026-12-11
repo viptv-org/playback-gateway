@@ -48,6 +48,8 @@ async fn open_segment_growth_and_stalled_leased_process_are_reaped() {
             stable_target_duration: false,
             target_duration: None,
         audio_target_duration: None,
+        fmp4_hls: false,
+        vtt_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits: Arc::new(InputPermits {
@@ -454,6 +456,8 @@ async fn capabilities_expiry_and_cleanup_are_enforced() {
             stable_target_duration: false,
             target_duration: None,
         audio_target_duration: None,
+        fmp4_hls: false,
+        vtt_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits: Arc::new(InputPermits {
@@ -572,6 +576,8 @@ async fn shutdown_reaps_children_and_cancelled_start_artifacts() {
             stable_target_duration: false,
             target_duration: None,
         audio_target_duration: None,
+        fmp4_hls: false,
+        vtt_target_duration: None,
             supervised_live: false,
             throttle: Throttle::default(),
             permits: Arc::new(InputPermits {
@@ -642,6 +648,8 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         stable_target_duration: true,
         target_duration: None,
         audio_target_duration: None,
+        fmp4_hls: false,
+        vtt_target_duration: None,
         supervised_live: false,
         throttle: Throttle::default(),
         permits: Arc::new(InputPermits {
@@ -689,6 +697,8 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         stable_target_duration: true,
         target_duration: Some(HLS_COPIED_VOD_TARGET_DURATION),
         audio_target_duration: None,
+        fmp4_hls: false,
+        vtt_target_duration: None,
         supervised_live: false,
         throttle: Throttle::on_demand(),
         permits: Arc::new(InputPermits {
@@ -753,4 +763,356 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         MSG_COPIED_HLS_GOP_INCOMPATIBLE
     );
     manager.shutdown().await;
+}
+
+#[test]
+fn source_stream_resolves_its_container_type_but_unknown_suffixes_do_not() {
+    assert_eq!(media_type("source.stream"), None);
+    assert_eq!(media_type("source.mp4"), Some("video/mp4"));
+    assert_eq!(media_type("source.mov"), Some("video/quicktime"));
+    assert_eq!(media_type("source.mkv"), Some("video/x-matroska"));
+    assert_eq!(media_type("source.webm"), Some("video/webm"));
+    assert_eq!(media_type("source.ts"), Some("video/mp2t"));
+}
+
+#[test]
+fn reclaimed_vod_prefix_playlists_drop_gone_files_and_advance_the_media_sequence() {
+    let playlist = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TARGETDURATION:2\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n#EXTINF:2.0,\nsegment-000000000.ts\n#EXTINF:2.0,\nsegment-000000001.ts\n#EXTINF:2.0,\nsegment-000000002.ts\n";
+    let output =
+        String::from_utf8(hls::retain_reclaimed_prefix(playlist.to_vec(), 2)).unwrap();
+    assert!(!output.contains("segment-000000000"), "{output}");
+    assert!(!output.contains("segment-000000001"), "{output}");
+    assert!(output.contains("segment-000000002"), "{output}");
+    assert!(output.contains("#EXT-X-MEDIA-SEQUENCE:2\n"), "{output}");
+    assert!(!output.contains("#EXT-X-START"), "{output}");
+    assert_eq!(
+        output.matches("#EXTINF:").count(),
+        1,
+        "reclaimed entries must not leave orphaned segment tags: {output}"
+    );
+
+    let audio = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nsegment-audio-000000000.m4s\n#EXTINF:2.0,\nsegment-audio-000000005.m4s\n";
+    let output = String::from_utf8(hls::retain_reclaimed_prefix(audio.to_vec(), 5)).unwrap();
+    assert!(output.contains("#EXT-X-MEDIA-SEQUENCE:5\n"), "{output}");
+    assert!(!output.contains("segment-audio-000000000"), "{output}");
+    assert!(output.contains("segment-audio-000000005"), "{output}");
+
+    let captions = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nindex000000000.vtt\n#EXTINF:2.0,\nindex000000002.vtt\n";
+    let output =
+        String::from_utf8(hls::retain_reclaimed_prefix(captions.to_vec(), 2)).unwrap();
+    assert!(!output.contains("index000000000.vtt"), "{output}");
+    assert!(output.contains("index000000002.vtt"), "{output}");
+
+    // Nothing reclaimed: byte-identical passthrough.
+    assert_eq!(
+        hls::retain_reclaimed_prefix(playlist.to_vec(), 0),
+        playlist.to_vec()
+    );
+}
+
+#[tokio::test]
+async fn timeline_origin_requires_segment_zero_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: "missing".into(),
+        ffprobe: "missing".into(),
+        root: root.path().into(),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let dir = root.path().join("origin");
+    tokio::fs::create_dir(&dir).await.unwrap();
+    tokio::fs::write(
+        dir.join("index.m3u8"),
+        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nsegment-000000000.m4s\n#EXTINF:2.0,\nsegment-000000001.m4s\n",
+    )
+    .await
+    .unwrap();
+    let session = Session {
+        caption_track: None,
+        ingest: None,
+        stream: None,
+        _source_probe: None,
+        sanitizer: None,
+        direct: None,
+        capability: "capability".into(),
+        dir: dir.clone(),
+        child: None,
+        touched: Instant::now(),
+        stable_target_duration: true,
+        target_duration: None,
+        audio_target_duration: None,
+        fmp4_hls: true,
+        vtt_target_duration: None,
+        supervised_live: false,
+        throttle: Throttle::on_demand(),
+        permits: Arc::new(InputPermits {
+            _playback: manager.slots.clone().try_acquire_owned().unwrap().into(),
+            _provider: None,
+        }),
+        cleanup_tasks: manager.cleanup_tasks.clone(),
+        upstream: None,
+    };
+    manager.sessions.lock().await.insert("origin".into(), session);
+    assert!(!manager.timeline_origin_available("origin").await);
+    tokio::fs::write(dir.join("segment-000000000.m4s"), b"media")
+        .await
+        .unwrap();
+    assert!(manager.timeline_origin_available("origin").await);
+    tokio::fs::remove_file(dir.join("segment-000000000.m4s"))
+        .await
+        .unwrap();
+    assert!(
+        !manager.timeline_origin_available("origin").await,
+        "reclaimed segment zero must not be advertised to new viewers"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn sparse_subtitle_gop_never_trips_the_video_gop_gate() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: "missing".into(),
+        ffprobe: "missing".into(),
+        root: root.path().into(),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let dir = root.path().join("captions");
+    tokio::fs::create_dir(&dir).await.unwrap();
+    tokio::fs::write(
+        dir.join("index.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nsegment-000000000.ts\n",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        dir.join("index_vtt.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:30\n#EXTINF:30.0,\nindex000000000.vtt\n",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        dir.join("index000000000.vtt"),
+        "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n",
+    )
+    .await
+    .unwrap();
+    let session = Session {
+        caption_track: None,
+        ingest: None,
+        stream: None,
+        _source_probe: None,
+        sanitizer: None,
+        direct: None,
+        capability: "capability".into(),
+        dir: dir.clone(),
+        child: None,
+        touched: Instant::now(),
+        stable_target_duration: true,
+        target_duration: Some(2),
+        audio_target_duration: None,
+        fmp4_hls: false,
+        vtt_target_duration: None,
+        supervised_live: false,
+        throttle: Throttle::default(),
+        permits: Arc::new(InputPermits {
+            _playback: manager.slots.clone().try_acquire_owned().unwrap().into(),
+            _provider: None,
+        }),
+        cleanup_tasks: manager.cleanup_tasks.clone(),
+        upstream: None,
+    };
+    manager.sessions.lock().await.insert("captions".into(), session);
+    let response = manager
+        .serve("captions", "capability", "index_vtt.m3u8")
+        .await
+        .unwrap();
+    let playlist = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(playlist.contains("#EXT-X-TARGETDURATION:30"), "{playlist}");
+    let response = manager
+        .serve("captions", "capability", "index000000000.vtt")
+        .await
+        .unwrap();
+    let vtt = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(vtt.contains("X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0"), "{vtt}");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn fmp4_subtitles_do_not_inject_the_mpegts_timestamp_map() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: "missing".into(),
+        ffprobe: "missing".into(),
+        root: root.path().into(),
+        max_sessions: 2,
+        ttl: Duration::from_secs(60),
+    });
+    for (id, fmp4_hls, expects_map) in [("fmp4", true, false), ("mpegts", false, true)] {
+        let dir = root.path().join(id);
+        tokio::fs::create_dir(&dir).await.unwrap();
+        tokio::fs::write(
+            dir.join("index000000000.vtt"),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n",
+        )
+        .await
+        .unwrap();
+        let session = Session {
+            caption_track: None,
+            ingest: None,
+            stream: None,
+            _source_probe: None,
+            sanitizer: None,
+            direct: None,
+            capability: "capability".into(),
+            dir,
+            child: None,
+            touched: Instant::now(),
+            stable_target_duration: false,
+            target_duration: None,
+            audio_target_duration: None,
+            fmp4_hls,
+            vtt_target_duration: None,
+            supervised_live: false,
+            throttle: Throttle::default(),
+            permits: Arc::new(InputPermits {
+                _playback: manager.slots.clone().try_acquire_owned().unwrap().into(),
+                _provider: None,
+            }),
+            cleanup_tasks: manager.cleanup_tasks.clone(),
+            upstream: None,
+        };
+        manager.sessions.lock().await.insert(id.into(), session);
+        let response = manager
+            .serve(id, "capability", "index000000000.vtt")
+            .await
+            .unwrap();
+        let vtt = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(vtt.contains("X-TIMESTAMP-MAP"), expects_map, "{id}: {vtt}");
+    }
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn demuxed_master_emits_rfc6381_codecs_and_video_range() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::fs::write(
+        dir.path().join("index.m3u8"),
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init-index.mp4\"\n#EXTINF:2.0,\nsegment-index-000000000.m4s\n",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        dir.path().join("audio.m3u8"),
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init-audio.mp4\"\n#EXTINF:2.0,\nsegment-audio-000000000.m4s\n",
+    )
+    .await
+    .unwrap();
+    for (name, body) in [
+        ("init-index.mp4", b"initv".as_slice()),
+        ("init-audio.mp4", b"inita".as_slice()),
+        ("segment-index-000000000.m4s", b"video".as_slice()),
+        ("segment-audio-000000000.m4s", b"audio".as_slice()),
+    ] {
+        tokio::fs::write(dir.path().join(name), body).await.unwrap();
+    }
+    let meta = hls::DemuxedAudioMeta {
+        language: "eng".into(),
+        channels: Some(6),
+        width: Some(1920),
+        height: Some(1080),
+        video_codec: "hvc1.2.4.L150.B0".into(),
+        video_range: "PQ",
+        audio_codec: "ec-3".into(),
+    };
+    assert!(hls::playback_ready_with_audio(dir.path(), None, Some(&meta)).await);
+    let master = tokio::fs::read_to_string(dir.path().join("master.m3u8"))
+        .await
+        .unwrap();
+    assert!(
+        master.contains("CODECS=\"hvc1.2.4.L150.B0,ec-3\""),
+        "{master}"
+    );
+    assert!(master.contains("VIDEO-RANGE=PQ"), "{master}");
+    assert!(master.contains("RESOLUTION=1920x1080"), "{master}");
+    assert!(master.contains("AUDIO=\"aud\""), "{master}");
+}
+
+#[test]
+fn copied_fmp4_vod_uses_independent_segments_and_keyframe_cuts() {
+    assert_eq!(
+        crate::start::copied_hls_flags(false, false, true),
+        "temp_file+independent_segments"
+    );
+    assert_eq!(
+        crate::start::copied_hls_flags(true, false, true),
+        "delete_segments+temp_file+independent_segments"
+    );
+    assert_eq!(
+        crate::start::copied_hls_flags(false, false, false),
+        "temp_file+split_by_time"
+    );
+    assert_eq!(
+        crate::start::copied_hls_flags(true, false, false),
+        "delete_segments+temp_file"
+    );
+    assert_eq!(
+        crate::start::copied_segmentation(false, false, true),
+        "keyframes"
+    );
+    assert_eq!(
+        crate::start::copied_segmentation(false, false, false),
+        "split"
+    );
+    assert_eq!(
+        crate::start::copied_segmentation(true, false, false),
+        "keyframes"
+    );
+}
+
+#[test]
+fn hardware_encoders_force_closed_gops_without_scene_change_idr_drift() {
+    fn value_after<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| arg == name)
+            .map(|index| args[index + 1].as_str())
+    }
+    for args in [
+        crate::start::vaapi_video_args("60", "expr:gte(t,0)"),
+        crate::start::qsv_video_args("60", "expr:gte(t,0)"),
+    ] {
+        assert_eq!(value_after(&args, "-sc_threshold"), Some("0"), "{args:?}");
+        assert_eq!(
+            value_after(&args, "-force_key_frames"),
+            Some("expr:gte(t,0)")
+        );
+    }
+    let qsv = crate::start::qsv_video_args("60", "x");
+    assert_eq!(value_after(&qsv, "-forced_idr"), Some("1"));
+    let vaapi = crate::start::vaapi_video_args("60", "x");
+    assert_eq!(
+        value_after(&vaapi, "-forced_idr"),
+        None,
+        "h264_vaapi emits an IDR for every forced I-frame"
+    );
 }

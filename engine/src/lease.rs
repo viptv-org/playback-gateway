@@ -40,6 +40,12 @@ pub(super) struct Session {
     pub(super) stable_target_duration: bool,
     pub(super) target_duration: Option<u32>,
     pub(super) audio_target_duration: Option<u32>,
+    /// WebVTT subtitle segments have their own (often sparse) durations; a long
+    /// dialogue gap must never trip the video GOP-incompatibility check.
+    pub(super) vtt_target_duration: Option<u32>,
+    /// Whether this session's AV output is fragmented MP4. Only MPEG-TS copyts
+    /// responses need the `MPEGTS:0` WebVTT timestamp map.
+    pub(super) fmp4_hls: bool,
     pub(super) supervised_live: bool,
     pub(super) throttle: Throttle,
     pub(super) permits: Arc<InputPermits>,

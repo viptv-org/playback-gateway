@@ -12,6 +12,105 @@ fn cpu_filter_threads() -> usize {
         .clamp(2, 6)
 }
 
+/// Copied VOD fMP4 fragments must begin on IDR frames, so the muxer may only
+/// cut at independent segments. Copied MPEG-TS VOD keeps short time slices.
+pub(super) fn copied_hls_flags(live: bool, browser: bool, fmp4_hls: bool) -> &'static str {
+    if browser || fmp4_hls {
+        if live {
+            "delete_segments+temp_file+independent_segments"
+        } else {
+            "temp_file+independent_segments"
+        }
+    } else if live {
+        "delete_segments+temp_file"
+    } else {
+        "temp_file+split_by_time"
+    }
+}
+
+/// Copied video cuts at keyframes whenever segments must be independently
+/// decodable: browser clients, live joins, and fMP4 fragments.
+pub(super) fn copied_segmentation(browser: bool, live: bool, fmp4_hls: bool) -> &'static str {
+    if browser || live || fmp4_hls {
+        "keyframes"
+    } else {
+        "split"
+    }
+}
+
+/// VAAPI H.264 encoder args. VAAPI emits an IDR for every forced I-frame and
+/// must not let scene-change detection insert extra boundaries between them.
+pub(super) fn vaapi_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
+    [
+        "-c:v",
+        "h264_vaapi",
+        "-profile:v",
+        "main",
+        "-level:v",
+        "4",
+        "-rc_mode",
+        "VBR",
+        "-b:v",
+        "4000k",
+        "-maxrate",
+        "5000k",
+        "-bufsize",
+        "10000k",
+        "-bf",
+        "0",
+        "-fpsmax",
+        "30",
+        "-g",
+        gop,
+        "-sc_threshold",
+        "0",
+        "-force_key_frames",
+        force_key_frames,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// QSV H.264 encoder args, closed-GOP and IDR-forced at every boundary.
+pub(super) fn qsv_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
+    [
+        "-c:v",
+        "h264_qsv",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "main",
+        "-level:v",
+        "4.0",
+        "-b:v",
+        "4000k",
+        "-maxrate",
+        "5000k",
+        "-bufsize",
+        "10000k",
+        "-look_ahead",
+        "0",
+        "-async_depth",
+        "4",
+        "-bf",
+        "0",
+        "-fpsmax",
+        "30",
+        "-g",
+        gop,
+        "-forced_idr",
+        "1",
+        "-sc_threshold",
+        "0",
+        "-force_key_frames",
+        force_key_frames,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 impl PlaybackManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_with_selection(
@@ -222,6 +321,8 @@ impl PlaybackManager {
                         stable_target_duration: false,
                         target_duration: None,
                         audio_target_duration: None,
+                        fmp4_hls: false,
+                        vtt_target_duration: None,
                         supervised_live: false,
                         throttle: Throttle::default(),
                         permits,
@@ -479,10 +580,26 @@ impl PlaybackManager {
             && direct_play_allowed(&caps, std::env::var("PLAYBACK_DIRECT_PLAY").ok().as_deref())
         {
             if let Some(format) = direct_format(&probe, &caps, selected_input, &selection) {
-                if let Ok(transport) =
+                let transport =
                     direct::Direct::prepare(validated.clone(), &headers, format, permits.clone())
                         .await
-                {
+                        .ok();
+                // A Roku-class receiver that needs demuxed audio cannot play a
+                // muxed fMP4 passthrough (its in-band audio is silently ignored).
+                // Route those sources through managed demuxed fMP4 HLS instead.
+                let muxed_fmp4_passthrough = match &transport {
+                    Some(transport)
+                        if format == "hls"
+                            && caps
+                                .receiver
+                                .as_ref()
+                                .is_some_and(|receiver| receiver.demuxed_audio) =>
+                    {
+                        transport.muxed_fmp4_hls().await
+                    }
+                    _ => false,
+                };
+                if let Some(transport) = transport.filter(|_| !muxed_fmp4_passthrough) {
                     let plan = OutputPlan {
                         mode: "direct".into(),
                         format: format.into(),
@@ -568,6 +685,8 @@ impl PlaybackManager {
                                 stable_target_duration: false,
                                 target_duration: None,
                                 audio_target_duration: None,
+                                fmp4_hls: false,
+                                vtt_target_duration: None,
                                 supervised_live: false,
                                 throttle: Throttle::default(),
                                 permits,
@@ -584,10 +703,17 @@ impl PlaybackManager {
                         Ok(response)
                     }));
                 }
-                tracing::info!(
-                    reason = "original_transport_unavailable",
-                    "Using managed playback fallback"
-                );
+                if muxed_fmp4_passthrough {
+                    tracing::info!(
+                        reason = "muxed_fmp4_demuxed_receiver",
+                        "Using managed playback fallback"
+                    );
+                } else {
+                    tracing::info!(
+                        reason = "original_transport_unavailable",
+                        "Using managed playback fallback"
+                    );
+                }
             }
         }
         // Managed output re-encodes into the envelope the browser declared, so the
@@ -600,10 +726,32 @@ impl PlaybackManager {
         let video_bit_rate = probe.video_bit_rate();
         let rate_limited = !live && !continuous
             && video_bit_rate.is_some_and(|rate| rate > hls::HLS_VOD_COPY_MAX_BIT_RATE);
-        let receiver_fmp4 = caps.receiver.is_some() && !(live && selected_subtitle.is_some());
+        // Live shared-ingest captions run through MPEG-TS copyts. fMP4 output
+        // would carry a mismatched clock, and its master playlist is written by
+        // the caption path only for a selected subtitle. Keep those sessions on
+        // plain MPEG-TS so `/master.m3u8` is never advertised without a master.
+        let shared_caption_ingest = live
+            && shared_scope.is_some()
+            && probe
+                .streams
+                .iter()
+                .any(|stream| stream.codec_type.as_deref() == Some("subtitle"));
+        let receiver_fmp4 = caps.receiver.is_some()
+            && !(live && selected_subtitle.is_some())
+            && !shared_caption_ingest;
         let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
+        // UHD Blu-ray Dolby Vision Profile 7 carries a BL+EL+RPU structure that a
+        // Roku demuxed-audio path cannot consume raw; fall back to a managed
+        // HDR10/SDR-compatible encode instead of copying the RPU through.
+        let dv_profile = probe.dolby_vision_profile();
+        let raw_dv7_blocked = dv_profile == Some(7)
+            && caps
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.demuxed_audio);
         let receiver_copy = !force_video
             && !rate_limited
+            && !raw_dv7_blocked
             && caps
                 .receiver
                 .as_ref()
@@ -613,7 +761,9 @@ impl PlaybackManager {
                 });
         let h264_copy = match &caps.receiver {
             Some(receiver) => probe.receiver_h264(receiver, cap_width, cap_height),
-            None => probe.compatible_video(cap_width, cap_height, H264_COPY_LEVEL),
+            // No receiver report is the safe baseline: old browsers and TV
+            // shells only guarantee High@4.1, so higher levels transcode.
+            None => probe.compatible_video(cap_width, cap_height, H264_BASELINE_COPY_LEVEL),
         };
         // The bounded encoders advertise H.264 level 4.0 at up to 30 fps.
         // Keep receiver and high-rate fallback encodes inside that envelope.
@@ -779,17 +929,21 @@ impl PlaybackManager {
             && (position == 0.0 || seek_origin.is_some())
             && (probe.compatible_audio_stream(selected_input)
                 || receiver_fmp4
-                    && probe.receiver_audio(
-                        selected_input,
-                        caps.direct_audio_codecs.as_deref().unwrap_or_default(),
-                    ));
+                    && caps.receiver.as_ref().is_some_and(|receiver| {
+                        probe.receiver_audio(
+                            selected_input,
+                            caps.direct_audio_codecs.as_deref().unwrap_or_default(),
+                            receiver,
+                        )
+                    }));
         let remux = copy_video && copy_audio;
         let has_audio = selected_input.is_some();
         let continuous_output = continuous && copy_video;
-        let fmp4_hls = receiver_fmp4
-            || (!copy_video || hevc_copy)
-                && selected_subtitle.is_none()
-                && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
+        let fmp4_hls = !shared_caption_ingest
+            && (receiver_fmp4
+                || (!copy_video || hevc_copy)
+                    && selected_subtitle.is_none()
+                    && caps.browser.as_ref().is_some_and(|browser| browser.fmp4));
         let demuxed_fmp4_hls = fmp4_hls
             && has_audio
             && !continuous_output
@@ -831,6 +985,13 @@ impl PlaybackManager {
                 channels,
                 width: out_w,
                 height: out_h,
+                video_codec: hls::rfc6381_video(video, hdr_kind, copy_video),
+                video_range: hls::video_range(hdr_kind),
+                audio_codec: hls::rfc6381_audio(if copy_audio {
+                    selected_input.and_then(|stream| stream.codec_name.as_deref())
+                } else {
+                    Some("aac")
+                }),
             }
         });
         let plan = OutputPlan {
@@ -881,8 +1042,8 @@ impl PlaybackManager {
                 } else {
                     "mpegts"
                 },
-                if copy_video && caps.browser.is_none() && !live {
-                    "split"
+                if copy_video {
+                    copied_segmentation(caps.browser.is_some(), live, fmp4_hls)
                 } else {
                     "keyframes"
                 }
@@ -927,6 +1088,8 @@ impl PlaybackManager {
                 target_duration: (copy_video && !live).then_some(HLS_COPIED_VOD_TARGET_DURATION),
                 audio_target_duration: (copy_video && !live)
                     .then_some(HLS_COPIED_VOD_TARGET_DURATION),
+                fmp4_hls,
+                vtt_target_duration: None,
                 supervised_live: false,
                 throttle: if live {
                     Throttle::default()
@@ -1102,10 +1265,12 @@ impl PlaybackManager {
                 }
                 if copy_video {
                     cmd.args(["-c:v", "copy"]);
-                    if hevc_copy
-                        && (continuous_output || fmp4_hls)
-                        && !(receiver_copy && hdr_kind == HdrKind::DolbyVisionOnly && fmp4_hls)
-                    {
+                    // Dolby Vision Profile 5 is HEVC with a DV RPU only: the
+                    // fMP4 sample entry must be `dvh1` or players fall back to
+                    // an SDR/HLG interpretation. Other HEVC copies stay `hvc1`.
+                    if hdr_kind == HdrKind::DolbyVisionOnly && (continuous_output || fmp4_hls) {
+                        cmd.args(["-tag:v", "dvh1"]);
+                    } else if hevc_copy && (continuous_output || fmp4_hls) {
                         cmd.args(["-tag:v", "hvc1"]);
                     }
                 } else {
@@ -1166,64 +1331,11 @@ impl PlaybackManager {
                         ]);
                     }
                     if pipeline.vaapi() {
-                        // Same envelope as Quick Sync. `-level:v 4` is h264_vaapi's
-                        // named constant for level 4.0 (a literal 4.0 parses as 4).
-                        cmd.args([
-                            "-c:v",
-                            "h264_vaapi",
-                            "-profile:v",
-                            "main",
-                            "-level:v",
-                            "4",
-                            "-rc_mode",
-                            "VBR",
-                            "-b:v",
-                            "4000k",
-                            "-maxrate",
-                            "5000k",
-                            "-bufsize",
-                            "10000k",
-                            "-bf",
-                            "0",
-                            "-fpsmax",
-                            "30",
-                            "-g",
-                            &gop,
-                            // VAAPI encodes every forced I-frame as an IDR.
-                            "-force_key_frames",
-                            &force_key_frames,
-                        ]);
+                        // Same envelope as Quick Sync, closed GOP with no
+                        // scene-change boundaries between forced IDRs.
+                        cmd.args(vaapi_video_args(&gop, &force_key_frames));
                     } else if pipeline.accelerated() {
-                        cmd.args([
-                            "-c:v",
-                            "h264_qsv",
-                            "-preset",
-                            "veryfast",
-                            "-profile:v",
-                            "main",
-                            "-level:v",
-                            "4.0",
-                            "-b:v",
-                            "4000k",
-                            "-maxrate",
-                            "5000k",
-                            "-bufsize",
-                            "10000k",
-                            "-look_ahead",
-                            "0",
-                            "-async_depth",
-                            "4",
-                            "-bf",
-                            "0",
-                            "-fpsmax",
-                            "30",
-                            "-g",
-                            &gop,
-                            "-forced_idr",
-                            "1",
-                            "-force_key_frames",
-                            &force_key_frames,
-                        ]);
+                        cmd.args(qsv_video_args(&gop, &force_key_frames));
                     } else {
                         // No `-tune zerolatency`: ultrafast already disables B-frames,
                         // lookahead and mbtree, so the tune mainly swapped frame threads
@@ -1402,25 +1514,7 @@ impl PlaybackManager {
                     &initial_segment_seconds,
                 ]);
                 let hls_flags = if copy_video {
-                    if caps.browser.is_some() {
-                        if live {
-                            "delete_segments+temp_file+independent_segments"
-                        } else {
-                            "temp_file+independent_segments"
-                        }
-                    } else {
-                        if live {
-                            // A live reader may join at any advertised fragment.
-                            // Keep complete GOPs and decoder headers at each join.
-                            "delete_segments+temp_file"
-                        } else {
-                            // VOD starts at segment zero and decodes continuously.
-                            // Retain short time slices without claiming independent
-                            // segments: scene-dependent GOP lengths must not change
-                            // TARGETDURATION after the first playlist was served.
-                            "temp_file+split_by_time"
-                        }
-                    }
+                    copied_hls_flags(live, caps.browser.is_some(), fmp4_hls)
                 } else if live {
                     "delete_segments+temp_file"
                 } else {
