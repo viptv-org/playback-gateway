@@ -619,20 +619,21 @@ pub(super) fn vod_start_playlist(bytes: Vec<u8>) -> Vec<u8> {
     playlist.into_bytes()
 }
 
-/// Per-segment tags that apply to the URI line that follows them.
+/// Per-segment tags that apply strictly to the single URI line that follows them.
+/// Playlist-wide sticky tags (`#EXT-X-MAP:`, `#EXT-X-KEY:`) are tracked
+/// separately so reclaiming segment 0 never strips an fMP4 initialization header.
 fn segment_tag(line: &str) -> bool {
     line.starts_with("#EXTINF:")
         || line.starts_with("#EXT-X-BYTERANGE:")
         || line.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
         || line.starts_with("#EXT-X-DISCONTINUITY")
-        || line.starts_with("#EXT-X-KEY:")
-        || line.starts_with("#EXT-X-MAP:")
 }
 
 /// VOD playlists list every segment they ever produced, even after the
 /// consumption throttle reclaims a watched prefix file from disk. Serving a URI
 /// whose file is gone stalls readers, so drop reclaimed entries, advance
-/// `#EXT-X-MEDIA-SEQUENCE` to the first retained segment, and stop advertising
+/// `#EXT-X-MEDIA-SEQUENCE` to the first retained segment, preserve the latest
+/// sticky `#EXT-X-MAP:` / `#EXT-X-KEY:` declarations, and stop advertising
 /// `TIME-OFFSET=0` (or any start hint) once segment zero is no longer on disk.
 pub(super) fn retain_reclaimed_prefix(bytes: Vec<u8>, first_retained: u64) -> Vec<u8> {
     if first_retained == 0 {
@@ -649,10 +650,22 @@ pub(super) fn retain_reclaimed_prefix(bytes: Vec<u8>, first_retained: u64) -> Ve
     };
     let mut output = String::with_capacity(text.len());
     let mut pending = String::new();
+    let mut active_map: Option<String> = None;
+    let mut active_key: Option<String> = None;
+    let mut emitted_retained = false;
     for raw in text.split_inclusive('\n') {
         let line = raw.trim_end_matches(['\r', '\n']);
         if let Some(index) = number(line) {
             if index >= first_retained {
+                if !emitted_retained {
+                    if let Some(key) = active_key.take() {
+                        output.push_str(&key);
+                    }
+                    if let Some(map) = active_map.take() {
+                        output.push_str(&map);
+                    }
+                    emitted_retained = true;
+                }
                 output.push_str(&pending);
                 output.push_str(raw);
             }
@@ -668,6 +681,22 @@ pub(super) fn retain_reclaimed_prefix(bytes: Vec<u8>, first_retained: u64) -> Ve
             output.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first_retained}"));
             if raw.ends_with('\n') {
                 output.push('\n');
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            if emitted_retained {
+                pending.push_str(raw);
+            } else {
+                active_map = Some(raw.to_owned());
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            if emitted_retained {
+                pending.push_str(raw);
+            } else {
+                active_key = Some(raw.to_owned());
             }
             continue;
         }

@@ -545,6 +545,8 @@ impl PlaybackManager {
                 // segment zero is still the first retained segment.
                 let first_retained = if file == "audio.m3u8" {
                     audio_deleted_below
+                } else if file == "index_vtt.m3u8" {
+                    caption_deleted_below
                 } else {
                     av_deleted_below
                 };

@@ -510,8 +510,8 @@ impl Probe {
         };
         let level_ok = match video.level {
             Some(level) if level > 0 => limit.max_level.is_none_or(|max_level| level <= max_level),
-            // HEVC often reports no level. Mirror H.264's resolution fallback so
-            // a conforming 1080p stream is not needlessly transcoded.
+            // HEVC often reports no level (-99/0). Mirror H.264's conservative
+            // 1080p ceiling so 4K60 (L5.1) untagged streams don't break L5.0 TVs.
             _ if codec == "hevc" => {
                 video.width.is_some_and(|w| w <= 1920)
                     && video.height.is_some_and(|h| h <= 1080)

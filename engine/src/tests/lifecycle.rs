@@ -1116,3 +1116,32 @@ fn hardware_encoders_force_closed_gops_without_scene_change_idr_drift() {
         "h264_vaapi emits an IDR for every forced I-frame"
     );
 }
+
+#[test]
+fn retain_reclaimed_prefix_preserves_sticky_fmp4_map_header() {
+    let playlist = concat!(
+        "#EXTM3U\n",
+        "#EXT-X-VERSION:7\n",
+        "#EXT-X-TARGETDURATION:6\n",
+        "#EXT-X-MEDIA-SEQUENCE:0\n",
+        "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n",
+        "#EXT-X-MAP:URI=\"init-index.mp4\"\n",
+        "#EXTINF:6.0,\n",
+        "segment-index-000000000.m4s\n",
+        "#EXTINF:6.0,\n",
+        "segment-index-000000001.m4s\n",
+        "#EXTINF:6.0,\n",
+        "segment-index-000000002.m4s\n",
+    );
+    let rewritten =
+        String::from_utf8(crate::hls::retain_reclaimed_prefix(playlist.as_bytes().to_vec(), 2))
+            .unwrap();
+    assert!(rewritten.contains("#EXT-X-MEDIA-SEQUENCE:2"), "{rewritten}");
+    assert!(!rewritten.contains("#EXT-X-START:"), "{rewritten}");
+    assert!(
+        rewritten.contains("#EXT-X-MAP:URI=\"init-index.mp4\"\n#EXTINF:6.0,\nsegment-index-000000002.m4s"),
+        "fMP4 init map must survive segment-0 reclamation:\n{rewritten}"
+    );
+    assert!(!rewritten.contains("segment-index-000000000.m4s"), "{rewritten}");
+    assert!(!rewritten.contains("segment-index-000000001.m4s"), "{rewritten}");
+}
