@@ -96,6 +96,18 @@ selection and language preferences are passed to the inspected engine planner.
 `subtitles_off` cannot be combined with a subtitle index or preferred subtitle
 language.
 
+A preferred subtitle language picks a text track in that language, the default
+one first, skipping signs-only tracks (forced, or titled signs/songs/forced
+without full/dialogue). Optional `subtitle_mode` is `always` (default) or
+`foreign`: with `foreign`, when the selected audio's language equals
+`preferred_audio_language` (English when absent), the signs-only track in the
+subtitle language is picked instead, and none when the file has none or the
+audio language is unknown.
+
+Each entry of `audio_tracks` / `subtitle_tracks` has a `title` (the file's
+title tag, else `"audio track N"` / `"subtitle track N"`); audio entries also
+carry `channels` when the probe reports it.
+
 `receiver` (optional, `{"ten_bit": bool, "hdr": bool, "video": [{"codec": str, "max_width": u32?, "max_height": u32, "ten_bit": bool, "hdr": bool}]}`)
 marks a cast receiver (Google Cast, AirPlay). Its `video_codecs`/`audio_codecs`
 are the receiver's decoders (`h264`, `hevc`, `vp9`, `av1`; `aac`, `ac3`,
