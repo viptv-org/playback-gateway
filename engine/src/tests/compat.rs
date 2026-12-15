@@ -980,3 +980,132 @@ fn missing_or_unknown_h264_level_copies_within_1080p_and_rejects_above() {
     }
     assert!(!make_h264(1920, 1080, serde_json::json!(52)).compatible_video(1920, 1080, H264_COPY_LEVEL));
 }
+
+fn anime_probe() -> Probe {
+    serde_json::from_value(serde_json::json!({"streams":[
+        {"index":0,"codec_type":"video","codec_name":"hevc"},
+        {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"tags":{"language":"jpn","title":"Japanese"},"disposition":{"default":1}},
+        {"index":2,"codec_type":"audio","codec_name":"eac3","channels":6,"tags":{"language":"eng"}},
+        {"index":3,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng","title":"Signs & Songs"},"disposition":{"default":1,"forced":1}},
+        {"index":4,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng","title":"Full Subtitles"}},
+        {"index":5,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"spa","title":"Forced"}},
+        {"index":6,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"fre"}}
+    ]})).unwrap()
+}
+
+#[test]
+fn preferred_subtitle_skips_signs_only_tracks() {
+    let probe = anime_probe();
+    let japanese = probe.streams.get(1);
+    let english = probe.streams.get(2);
+    let selection = |language: &str, mode: Option<SubtitleMode>| TrackSelection {
+        preferred_audio_language: Some("en".into()),
+        preferred_subtitle_language: Some(language.into()),
+        subtitle_mode: mode,
+        ..TrackSelection::default()
+    };
+    for mode in [None, Some(SubtitleMode::Always)] {
+        for audio in [japanese, english] {
+            assert_eq!(
+                probe.preferred_subtitle_index(&selection("en", mode), audio),
+                Some(4)
+            );
+        }
+    }
+    assert_eq!(
+        probe.preferred_subtitle_index(&selection("es", None), japanese),
+        None
+    );
+    assert_eq!(
+        probe.preferred_subtitle_index(&selection("fr", None), japanese),
+        None
+    );
+    let foreign = selection("eng", Some(SubtitleMode::Foreign));
+    assert_eq!(probe.preferred_subtitle_index(&foreign, japanese), Some(4));
+    assert_eq!(probe.preferred_subtitle_index(&foreign, english), Some(3));
+    assert_eq!(probe.preferred_subtitle_index(&foreign, None), None);
+    let untagged: Probe = serde_json::from_value(serde_json::json!({"streams":[
+        {"index":1,"codec_type":"audio","codec_name":"aac"},
+        {"index":2,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng","title":"Signs"}}
+    ]})).unwrap();
+    assert_eq!(
+        untagged.preferred_subtitle_index(&foreign, untagged.streams.first()),
+        None
+    );
+    let no_signs: Probe = serde_json::from_value(serde_json::json!({"streams":[
+        {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"eng"}},
+        {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        no_signs.preferred_subtitle_index(&foreign, no_signs.streams.first()),
+        None
+    );
+    assert_eq!(
+        no_signs.preferred_subtitle_index(&selection("en", None), no_signs.streams.first()),
+        Some(2)
+    );
+}
+
+#[test]
+fn preferred_subtitle_prefers_the_default_dialogue_track() {
+    let probe: Probe = serde_json::from_value(serde_json::json!({"streams":[
+        {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng","title":"SDH"}},
+        {"index":3,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng","title":"Full Dialogue"},"disposition":{"default":1}}
+    ]})).unwrap();
+    let selection = TrackSelection {
+        preferred_subtitle_language: Some("en".into()),
+        ..TrackSelection::default()
+    };
+    assert_eq!(probe.preferred_subtitle_index(&selection, None), Some(3));
+}
+
+#[test]
+fn signs_only_names_match_the_client_rule() {
+    for name in [
+        "Signs & Songs",
+        "signs",
+        "Songs",
+        "FORCED",
+        "S&S",
+        "English [Signs/Songs]",
+        "Sign",
+    ] {
+        assert!(signs_only_name(name), "{name}");
+    }
+    for name in [
+        "Full Subtitles",
+        "Dialogue",
+        "Signs & Songs + Full Dialog",
+        "English",
+        "Designs",
+        "Songbird",
+        "SS&S",
+        "",
+    ] {
+        assert!(!signs_only_name(name), "{name}");
+    }
+}
+
+#[test]
+fn audio_tracks_carry_channel_counts() {
+    let probe = anime_probe();
+    let audio = serde_json::to_value(probe.tracks("audio")).unwrap();
+    assert_eq!(audio[0]["channels"], 2);
+    assert_eq!(audio[1]["channels"], 6);
+    let subtitles = serde_json::to_value(probe.tracks("subtitle")).unwrap();
+    assert!(subtitles[0].get("channels").is_none());
+    let odd: Probe = serde_json::from_value(serde_json::json!({"streams":[
+        {"index":1,"codec_type":"audio","channels":0},
+        {"index":2,"codec_type":"audio","channels":65},
+        {"index":3,"codec_type":"audio"}
+    ]}))
+    .unwrap();
+    assert!(odd
+        .tracks("audio")
+        .iter()
+        .all(|track| track.channels.is_none()));
+    assert!(probe.streams[3].signs_only());
+    assert!(!probe.streams[4].signs_only());
+    assert_eq!(probe.streams[4].title_tag(), Some("Full Subtitles"));
+}

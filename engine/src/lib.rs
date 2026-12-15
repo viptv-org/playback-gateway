@@ -64,7 +64,7 @@ pub use process::contain_media_process;
 #[cfg(feature = "media")]
 pub use types::{
     Capabilities, Config, MediaTrack, PlaybackResponse, Receiver, ReceiverVideo, SelectedAudio,
-    SelectedSubtitle, TrackDisposition, TrackSelection,
+    SelectedSubtitle, SubtitleMode, TrackDisposition, TrackSelection,
 };
 
 #[cfg(feature = "media")]
@@ -72,6 +72,9 @@ use compat::{
     conservative_frame_rate, normalize_audio_language, HdrKind, Probe, ProbeStream,
     H264_BASELINE_COPY_LEVEL, H264_COPY_LEVEL,
 };
+#[cfg(test)]
+#[cfg(feature = "media")]
+use compat::signs_only_name;
 #[cfg(test)]
 #[cfg(feature = "media")]
 use direct_gate::direct_file_extension;

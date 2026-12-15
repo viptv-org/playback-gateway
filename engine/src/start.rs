@@ -442,7 +442,7 @@ impl PlaybackManager {
         let selected_input = probe.select_audio(&selection)?;
         let caption_index = selection
             .subtitle_track_index
-            .or_else(|| probe.preferred_subtitle_index(&selection));
+            .or_else(|| probe.preferred_subtitle_index(&selection, selected_input));
         let selected_caption = probe.select_subtitle(caption_index)?;
         let mut audio_tracks = probe.tracks("audio");
         let mut subtitle_tracks = probe.tracks("subtitle");
@@ -452,12 +452,7 @@ impl PlaybackManager {
                 .iter()
                 .find(|s| s.index == Some(track.input_index))
             {
-                if let Some(title) = stream
-                    .tags
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("title"))
-                    .map(|(_, value)| value)
-                {
+                if let Some(title) = stream.title_tag() {
                     let title =
                         crate::source_display_text(title, 128, validated.as_str(), &headers);
                     if !title.is_empty() {

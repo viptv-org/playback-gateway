@@ -92,7 +92,7 @@ pub(super) fn direct_format(
     // NativeMp4 hands over the file untouched and would drop embedded text subtitles.
     if selection.required_audio_index.is_some()
         || selection.subtitle_track_index.is_some()
-        || probe.preferred_subtitle_index(selection).is_some()
+        || probe.preferred_subtitle_index(selection, audio).is_some()
     {
         return None;
     }
