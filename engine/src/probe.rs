@@ -724,7 +724,7 @@ impl PlaybackManager {
         // The reduced form keeps every field the delivery decision needs, including
         // SDR/HDR transfer evidence, while shrinking a response that failed to parse.
         let entries = if reduced {
-            "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,channels,avg_frame_rate,color_transfer:stream_tags=BPS,BPS-eng"
+            "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,channels,avg_frame_rate,color_transfer:stream_tags=BPS,BPS-eng:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id"
         } else {
             FULL_PROBE_ENTRIES
         };

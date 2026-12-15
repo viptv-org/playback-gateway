@@ -89,15 +89,10 @@ pub(super) fn direct_format(
     audio: Option<&ProbeStream>,
     selection: &TrackSelection,
 ) -> Option<&'static str> {
-    // Chosen subtitle tracks (or a matching embedded text subtitle selected via
-    // preferred language on non-NativeMp4 sessions) are delivered by a managed
-    // session, never by handing the untouched file to the client. Explicit
-    // NativeMp4 advertises external_subtitles_supported=true so implicit profile
-    // preferences do not force an HLS remux when no embedded track was picked.
-    let explicit_native_mp4 = caps.direct_mp4 == Some(true) && caps.direct_hls == Some(false);
+    // NativeMp4 hands over the file untouched and would drop embedded text subtitles.
     if selection.required_audio_index.is_some()
         || selection.subtitle_track_index.is_some()
-        || (!explicit_native_mp4 && probe.preferred_subtitle_index(selection).is_some())
+        || probe.preferred_subtitle_index(selection).is_some()
     {
         return None;
     }
@@ -135,17 +130,20 @@ pub(super) fn direct_format(
         && audio.is_some_and(|stream| {
             stream.codec_name.as_deref() == Some("aac")
                 && matches!(stream.profile.as_deref(), Some("LC") | None)
-                && stream
-                    .channels
-                    .is_some_and(|channels| (1..=6).contains(&channels))
+                && stream.channels.is_some_and(|channels| match caps.receiver {
+                    Some(_) => (1..=2).contains(&channels),
+                    None => (1..=6).contains(&channels),
+                })
         });
     let mp4_audio_ok = hls_audio_ok
         || mp4_multichannel_aac_ok
-        || (caps.receiver.is_some()
-            && probe.receiver_audio(
+        || caps.receiver.as_ref().is_some_and(|receiver| {
+            probe.receiver_audio(
                 audio,
                 caps.direct_audio_codecs.as_deref().unwrap_or_default(),
-            ));
+                receiver,
+            )
+        });
     if multi_audio_blocked
         || probe.streams.iter().filter(|s| s.is_video()).count() != 1
         || (!hls_audio_ok && !mp4_audio_ok)
@@ -188,10 +186,15 @@ pub(super) fn direct_format(
             }),
         ),
     };
+    let default_h264_level = if caps.receiver.is_some() {
+        H264_BASELINE_COPY_LEVEL
+    } else {
+        H264_COPY_LEVEL
+    };
     let h264 = h264_limit.is_some_and(|limit| {
         let max_level = limit
             .max_level
-            .unwrap_or(H264_COPY_LEVEL)
+            .unwrap_or(default_h264_level)
             .min(H264_COPY_LEVEL);
         probe.compatible_video(limit.max_width, limit.max_height, max_level)
     });
@@ -231,8 +234,10 @@ pub(super) fn direct_format(
             && caps.direct_hls.unwrap_or(true)
             && (h264 || (hevc && caps.receiver.is_none())))
         .then_some("hls")
-    } else if format.split(',').any(|f| f == "mp4" || f == "mov") {
+    } else if format.split(',').any(|f| f == "mp4") {
         (mp4_audio_ok && caps.direct_mp4.unwrap_or(true)).then_some("mp4")
+    } else if format.split(',').any(|f| f == "mov") {
+        None
     } else {
         None
     }

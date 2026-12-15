@@ -360,6 +360,9 @@ pub fn media_origins(value: &str) -> Option<Vec<String>> {
         .map(str::trim)
         .filter(|origin| !origin.is_empty())
         .map(|origin| {
+            if origin == "null" {
+                return Some(origin.to_owned());
+            }
             let url = url::Url::parse(origin).ok()?;
             let serialized = url.origin().ascii_serialization();
             (matches!(url.scheme(), "http" | "https") && serialized == origin)
@@ -373,10 +376,11 @@ fn media_cors(origins: &[String], request: &HeaderMap, mut response: Response) -
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     } else {
         headers.insert(header::VARY, "Origin".parse().unwrap());
-        match request
-            .get(header::ORIGIN)
-            .filter(|origin| origins.iter().any(|allowed| allowed.as_bytes() == origin.as_bytes()))
-        {
+        match request.get(header::ORIGIN).filter(|origin| {
+            origins
+                .iter()
+                .any(|allowed| allowed.as_bytes() == origin.as_bytes())
+        }) {
             Some(origin) => {
                 headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
             }
@@ -427,7 +431,10 @@ async fn media_options(State(state): State<Api>, headers: HeaderMap) -> Response
             header::ACCESS_CONTROL_ALLOW_METHODS,
             "GET, HEAD, OPTIONS".parse().unwrap(),
         );
-        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range".parse().unwrap());
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Range,If-Range,X-Viptv-Subtitle-Position".parse().unwrap(),
+        );
         headers.insert(header::ACCESS_CONTROL_MAX_AGE, "600".parse().unwrap());
     }
     response
@@ -445,7 +452,7 @@ mod tests {
     use crate::workers::tests::{fixture, request, BOOTSTRAP};
     use axum::{
         body::{to_bytes, Body},
-        http::Request,
+        http::{HeaderValue, Request},
     };
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -479,13 +486,53 @@ mod tests {
     }
 
     #[test]
+    fn media_cors_reflects_allowed_and_opt_in_null_origins_only() {
+        let origins = vec!["https://viptv.example".to_owned()];
+        let mut request = HeaderMap::new();
+        request.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        let response = media_cors(&origins, &request, StatusCode::OK.into_response());
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert_eq!(response.headers()[header::VARY], "Origin");
+
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://viptv.example"),
+        );
+        let response = media_cors(&origins, &request, StatusCode::OK.into_response());
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://viptv.example"
+        );
+
+        request.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        let response = media_cors(&origins, &request, StatusCode::OK.into_response());
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        let with_null = vec!["https://viptv.example".to_owned(), "null".to_owned()];
+        request.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        let response = media_cors(&with_null, &request, StatusCode::OK.into_response());
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "null"
+        );
+    }
+
+    #[test]
     fn media_origins_are_exact_web_origins() {
         assert_eq!(media_origins(""), Some(Vec::new()));
         assert_eq!(
-            media_origins("https://viptv.example, http://127.0.0.1:41629"),
+            media_origins("https://viptv.example, http://127.0.0.1:41629, null"),
             Some(vec![
                 "https://viptv.example".to_owned(),
-                "http://127.0.0.1:41629".to_owned()
+                "http://127.0.0.1:41629".to_owned(),
+                "null".to_owned()
             ])
         );
         for bad in [
@@ -556,7 +603,10 @@ mod tests {
                     allowed.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
                     "GET, HEAD, OPTIONS"
                 );
-                assert_eq!(allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "Range");
+                assert_eq!(
+                    allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                    "Range,If-Range,X-Viptv-Subtitle-Position"
+                );
             } else {
                 assert_eq!(
                     allowed.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],

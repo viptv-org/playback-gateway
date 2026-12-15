@@ -199,6 +199,8 @@ pub struct Receiver {
     pub video: Vec<ReceiverVideo>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub demuxed_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eac3_channels: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

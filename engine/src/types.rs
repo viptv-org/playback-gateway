@@ -44,6 +44,8 @@ pub struct Receiver {
     /// Required by receivers (such as Roku) that cannot decode muxed audio inside fMP4 segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub demuxed_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eac3_channels: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

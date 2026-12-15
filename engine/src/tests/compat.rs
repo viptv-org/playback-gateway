@@ -853,6 +853,7 @@ fn receiver_gates_hdr_formats_dolby_vision_and_per_codec_levels() {
             max_level,
         }],
         demuxed_audio: false,
+        eac3_channels: None,
     };
 
     // HDR10-only receiver: accepts 10-bit SDR, HDR10, DV 8.1; rejects HLG and DV Profile 5.
@@ -890,7 +891,7 @@ fn receiver_gates_hdr_formats_dolby_vision_and_per_codec_levels() {
 
     // Legacy hdr: true (flat and per-codec): allows HDR10, HLG, DV 8.1; never blindly allows DV Profile 5.
     for legacy in [
-        Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false },
+        Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false, eac3_channels: None },
         mk_receiver(true, true, &[], None),
     ] {
         assert!(hevc_hdr10.receiver_video(&legacy, &declared, 3840, 2160));
@@ -921,6 +922,7 @@ fn receiver_gates_hdr_formats_dolby_vision_and_per_codec_levels() {
             max_level: Some(42),
         }],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     let h264_l51_receiver = Receiver {
         ten_bit: false,
@@ -935,6 +937,7 @@ fn receiver_gates_hdr_formats_dolby_vision_and_per_codec_levels() {
             max_level: Some(51),
         }],
         demuxed_audio: false,
+        eac3_channels: None,
     };
     assert!(h264_level(42).receiver_h264(&h264_l42_receiver, 3840, 2160));
     assert!(!h264_level(51).receiver_h264(&h264_l42_receiver, 3840, 2160));

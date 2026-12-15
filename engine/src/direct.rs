@@ -263,6 +263,52 @@ impl Direct {
 }
 
 impl Direct {
+    pub(super) async fn muxed_fmp4_hls(&self) -> bool {
+        let root = self.root.as_str().to_owned();
+        let root_text = self
+            .playlists
+            .lock()
+            .await
+            .get(&root)
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned());
+        let Some(root_text) = root_text else {
+            return false;
+        };
+        let declares_audio = |text: &str| {
+            text.lines()
+                .any(|line| line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO"))
+        };
+        if root_text
+            .lines()
+            .any(|line| line.starts_with("#EXT-X-MAP:"))
+        {
+            return !declares_audio(&root_text);
+        }
+        if declares_audio(&root_text) {
+            return false;
+        }
+        let Some(key) = root_text
+            .lines()
+            .skip_while(|line| !line.starts_with("#EXT-X-STREAM-INF:"))
+            .skip(1)
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+        else {
+            return false;
+        };
+        let Some(url) = self.resources.lock().await.get(key).cloned() else {
+            return false;
+        };
+        let Ok(bytes) = self.playlist(url).await else {
+            return false;
+        };
+        let variant = String::from_utf8_lossy(&bytes);
+        variant
+            .lines()
+            .any(|line| line.starts_with("#EXT-X-MAP:"))
+            && !declares_audio(&variant)
+    }
+
     pub async fn serve(
         self: Arc<Self>,
         file: &str,
@@ -302,6 +348,7 @@ impl Direct {
                         .unwrap_or("application/octet-stream"),
                 )
                 .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
                 .header(header::CACHE_CONTROL, "public, max-age=3600");
             if range.is_some() {
                 builder =
@@ -311,20 +358,10 @@ impl Direct {
                 builder = builder.header(header::ETAG, value);
             }
             if method == Method::HEAD {
-                // HEAD carries no body, so the exact length stays safe to
-                // promise.
                 return builder
-                    .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
                     .body(Body::empty())
                     .map_err(|_| "Invalid media response".into());
             }
-            // GET streams without CONTENT_LENGTH on purpose: chunked transfer
-            // means a mid-stream termination ends the response cleanly
-            // instead of promising bytes the framing can never deliver. While
-            // the client consumes chunk N, chunks N+1..N+LOOKAHEAD are already
-            // in flight upstream, so one response sustains well above one
-            // chunk per round trip. Permits are held only during upstream I/O,
-            // never while waiting on the client.
             let (send, mut receive) =
                 tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(CHUNK_LOOKAHEAD);
             let streaming = self.clone();
@@ -348,10 +385,6 @@ impl Direct {
                         offset = last + 1;
                     }
                     if streaming.closed.load(Ordering::Acquire) {
-                        // The session was replaced or stopped: no new fetches,
-                        // pending ones abort, completed chunks still stream
-                        // out, and the body ends cleanly so the client retries
-                        // against the new session instead of a protocol error.
                         for task in in_flight.drain(..) {
                             task.abort();
                             if let Ok(Ok(bytes)) = task.await {

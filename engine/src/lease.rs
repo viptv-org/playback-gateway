@@ -40,6 +40,8 @@ pub(super) struct Session {
     pub(super) stable_target_duration: bool,
     pub(super) target_duration: Option<u32>,
     pub(super) audio_target_duration: Option<u32>,
+    pub(super) vtt_target_duration: Option<u32>,
+    pub(super) fmp4_hls: bool,
     pub(super) supervised_live: bool,
     pub(super) throttle: Throttle,
     pub(super) permits: Arc<InputPermits>,
