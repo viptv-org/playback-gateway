@@ -181,6 +181,8 @@ changing the body under that key returns `409`.
   are advisory snapshots, not reservations. Stopping jobs remain charged until
   teardown; a compatible viewer may reuse an existing job despite no room for
   a new input/output.
+  `subtitle_mode: true` means `output.subtitle_mode` is accepted; send it only
+  to gateways that report it.
 
 Leases last 60 seconds; renew every 20. Media reads do not renew leases. Shared
 on-demand workers have 15 seconds of zero-viewer grace; a live worker stops as
