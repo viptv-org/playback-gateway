@@ -114,11 +114,9 @@ impl Throttle {
     pub(super) fn caption_deleted_below(&self) -> u64 {
         self.caption_deleted_below
     }
-    /// First AV segment sequence still on disk (advanced by prefix reclamation).
     pub(super) fn deleted_below(&self) -> u64 {
         self.deleted_below
     }
-    /// First separate-audio segment sequence still on disk.
     pub(super) fn audio_deleted_below(&self) -> u64 {
         self.audio_deleted_below
     }
@@ -619,9 +617,6 @@ pub(super) fn vod_start_playlist(bytes: Vec<u8>) -> Vec<u8> {
     playlist.into_bytes()
 }
 
-/// Per-segment tags that apply strictly to the single URI line that follows them.
-/// Playlist-wide sticky tags (`#EXT-X-MAP:`, `#EXT-X-KEY:`) are tracked
-/// separately so reclaiming segment 0 never strips an fMP4 initialization header.
 fn segment_tag(line: &str) -> bool {
     line.starts_with("#EXTINF:")
         || line.starts_with("#EXT-X-BYTERANGE:")
@@ -629,12 +624,6 @@ fn segment_tag(line: &str) -> bool {
         || line.starts_with("#EXT-X-DISCONTINUITY")
 }
 
-/// VOD playlists list every segment they ever produced, even after the
-/// consumption throttle reclaims a watched prefix file from disk. Serving a URI
-/// whose file is gone stalls readers, so drop reclaimed entries, advance
-/// `#EXT-X-MEDIA-SEQUENCE` to the first retained segment, preserve the latest
-/// sticky `#EXT-X-MAP:` / `#EXT-X-KEY:` declarations, and stop advertising
-/// `TIME-OFFSET=0` (or any start hint) once segment zero is no longer on disk.
 pub(super) fn retain_reclaimed_prefix(bytes: Vec<u8>, first_retained: u64) -> Vec<u8> {
     if first_retained == 0 {
         return bytes;
@@ -673,8 +662,6 @@ pub(super) fn retain_reclaimed_prefix(bytes: Vec<u8>, first_retained: u64) -> Ve
             continue;
         }
         if line.starts_with("#EXT-X-START:") {
-            // The advertised origin is gone; a start hint would seek into a
-            // reclaimed prefix.
             continue;
         }
         if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
@@ -790,10 +777,7 @@ pub(super) fn media_type(file: &str) -> Option<&'static str> {
         return Some("application/vnd.apple.mpegurl");
     }
     // Original containers are handed over whole; the WebCodecs client demuxes
-    // them, so a neutral type is both accurate and preferable to a guess. The
-    // explicit NativeMp4 path is served as `source.stream`, whose neutral suffix
-    // must not win over the validated container: direct.rs resolves the real
-    // type from its own format (`source.mp4`) when this returns None.
+    // them, so a neutral type is both accurate and preferable to a guess.
     if file.starts_with("source.") {
         return match file.rsplit('.').next() {
             Some("mp4") => Some("video/mp4"),
@@ -892,26 +876,20 @@ pub(super) struct DemuxedAudioMeta {
     pub(super) channels: Option<u32>,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,
-    /// RFC 6381 codec string for the video variant (`avc1.640028`,
-    /// `hvc1.2.4.L150.B0`, `dvh1.05.06`).
     pub(super) video_codec: String,
-    /// `SDR`, `PQ`, or `HLG` for `VIDEO-RANGE`.
     pub(super) video_range: &'static str,
-    /// RFC 6381 codec string for the separate audio rendition (`mp4a.40.2`,
-    /// `ac-3`, `ec-3`).
     pub(super) audio_codec: String,
 }
 
-/// RFC 6381 codec identifier for a variant whose video is copied or encoded.
 pub(super) fn rfc6381_video(video: &ProbeStream, hdr_kind: HdrKind, copied: bool) -> String {
     if !copied {
-        // The managed fallback always encodes Main@4.0 H.264.
         return "avc1.4d4028".into();
     }
     match video.codec_name.as_deref() {
         Some("h264") => {
             let (profile, constraints) = match video.profile.as_deref() {
                 Some("High") => ("64", "00"),
+                Some("High 10") => ("6e", "00"),
                 Some("Main") => ("4d", "40"),
                 _ => ("42", "e0"),
             };
@@ -936,7 +914,6 @@ pub(super) fn rfc6381_video(video: &ProbeStream, hdr_kind: HdrKind, copied: bool
     }
 }
 
-/// RFC 6381 identifier for a copied or encoded audio rendition.
 pub(super) fn rfc6381_audio(codec: Option<&str>) -> String {
     match codec {
         Some("aac") => "mp4a.40.2".into(),

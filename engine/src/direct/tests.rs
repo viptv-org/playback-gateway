@@ -205,8 +205,6 @@ async fn original_file_ranges_resume_share_bytes_and_reject_expired_access() {
         .unwrap();
     assert_eq!(response.status(), 206);
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 4-9/16");
-    // A validated original file promises the exact range length so NativeMp4
-    // players and CDNs can plan buffering instead of receiving a chunked body.
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "6");
     assert_eq!(bytes(response).await, "456789");
     assert_eq!(

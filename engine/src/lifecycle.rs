@@ -184,9 +184,7 @@ impl PlaybackManager {
         )
     }
     /// A late on-demand viewer can reuse this origin only while its initial
-    /// segments remain present in the bounded rolling playlist. Prefix
-    /// reclamation deletes watched segments from disk while the producer keeps
-    /// listing them, so the playlist's media sequence alone is not evidence.
+    /// segments remain present in the bounded rolling playlist.
     pub async fn timeline_origin_available(&self, id: &str) -> bool {
         let dir = match self.sessions.lock().await.get(id) {
             Some(s) => {
@@ -210,8 +208,6 @@ impl PlaybackManager {
         if first_listed != Some(0) {
             return false;
         }
-        // The initial segment must still exist; once the throttle reclaims it a
-        // new viewer would join a session whose origin is gone.
         for name in [
             "segment-000000000.ts",
             "segment-000000000.m4s",
@@ -539,10 +535,6 @@ impl PlaybackManager {
                 .await
                 .map_err(|_| "Media not found".to_owned())?;
             if mime == "application/vnd.apple.mpegurl" && on_demand && file != "master.m3u8" {
-                // VOD prefix reclamation deletes watched segments from disk but
-                // the producer keeps listing them. Drop those entries, advance
-                // the media sequence, and only advertise TIME-OFFSET=0 while
-                // segment zero is still the first retained segment.
                 let first_retained = if file == "audio.m3u8" {
                     audio_deleted_below
                 } else if file == "index_vtt.m3u8" {
@@ -567,9 +559,6 @@ impl PlaybackManager {
                         let mut sessions = self.sessions.lock().await;
                         let session = sessions.get_mut(id).ok_or("Media expired")?;
                         if file == "index_vtt.m3u8" {
-                            // WebVTT segments follow dialogue, not the video GOP.
-                            // Track their own target and grow it instead of
-                            // aborting a sparse caption gap with HTTP 406.
                             let slot = session.vtt_target_duration.get_or_insert(advertised);
                             *slot = (*slot).max(advertised);
                             *slot
@@ -598,8 +587,7 @@ impl PlaybackManager {
                 bytes = hls::without_drawing_cues(bytes);
             }
             if mime == "text/vtt" && !fmp4_hls && bytes.starts_with(b"WEBVTT\n") {
-                // MPEG-TS captions use copyts, so both renditions share clock0.
-                // fMP4 HLS carries its own timeline and needs no timestamp map.
+                // Caption-enabled MPEGTS uses copyts, so both renditions share clock0.
                 let mut mapped =
                     b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n".to_vec();
                 mapped.extend_from_slice(&bytes[7..]);

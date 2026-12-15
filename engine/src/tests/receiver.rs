@@ -240,7 +240,8 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
         demuxed_audio: false,
         eac3_channels: None,
     };
-    assert!(probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&flat, 3840, 2160));
+    assert!(!probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&flat, 3840, 2160));
+    assert!(probe(h264(1920, 1080, 41), audio.clone()).receiver_h264(&flat, 3840, 2160));
     assert!(probe(hevc("yuv420p10le", Some("smpte2084")), audio).receiver_video(&flat, &declared, 3840, 2160));
 }
 
@@ -321,10 +322,16 @@ fn direct_format_respects_receiver_per_codec_limits() {
         }),
         ..base_caps
     };
-    let mut h264_4k_mp4 = probe(h264(3840, 2160, 51), audio);
+    let mut h264_4k_mp4 = probe(h264(3840, 2160, 51), audio.clone());
     h264_4k_mp4.format["format_name"] = serde_json::json!("mov,mp4");
     assert_eq!(
         direct_format(&h264_4k_mp4, &flat_caps, h264_4k_mp4.streams.get(1), &selection),
+        None
+    );
+    let mut h264_1080_mp4 = probe(h264(1920, 1080, 41), audio);
+    h264_1080_mp4.format["format_name"] = serde_json::json!("mov,mp4");
+    assert_eq!(
+        direct_format(&h264_1080_mp4, &flat_caps, h264_1080_mp4.streams.get(1), &selection),
         Some("mp4")
     );
 }
@@ -618,14 +625,25 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             "fmp4:",
         ),
         (
-            "4k-h264-on-flat-4k-receiver-copies",
+            "4k-h264-level-51-on-flat-receiver-encodes-1080p",
             h264(3840, 2160, 51),
+            receiver_flat_4k.clone(),
+            false,
+            None,
+            "encode",
+            "h264",
+            (1920, 1080),
+            "fmp4:",
+        ),
+        (
+            "1080p-h264-level-41-on-flat-receiver-copies",
+            h264(1920, 1080, 41),
             receiver_flat_4k,
             false,
             None,
             "copy",
             "h264",
-            (3840, 2160),
+            (1920, 1080),
             "fmp4:",
         ),
         (
@@ -1108,9 +1126,6 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
         Some("mp4")
     );
 
-    // An embedded mov_text track matching the profile's preferred subtitle
-    // language is not silently dropped: NativeMp4 hands over the untouched file,
-    // so this must fall back to managed WebVTT delivery.
     hdr_eac3_mp4.streams.push(serde_json::from_value(serde_json::json!({
         "index": 2, "codec_type": "subtitle", "codec_name": "mov_text", "tags": {"language": "eng"}
     })).unwrap());
@@ -1654,8 +1669,6 @@ fn native_mp4_gates_receiver_aac_channels_quicktime_and_safe_h264_level() {
         receiver: Some(Receiver::default()),
         ..Capabilities::default()
     };
-    // A receiver only guarantees stereo AAC in NativeMp4; 5.1 must use managed
-    // audio downmix instead of being handed over silently.
     assert_eq!(
         direct_format(
             &mp4,
@@ -1700,7 +1713,6 @@ fn native_mp4_gates_receiver_aac_channels_quicktime_and_safe_h264_level() {
         "a client that declared mp4 does not imply QuickTime support"
     );
 
-    // Safe baseline (no receiver report) no longer copies level 5.1 H.264.
     let mut level51 = stereo.clone();
     level51.streams[0].level = Some(51);
     assert_eq!(
@@ -1710,8 +1722,104 @@ fn native_mp4_gates_receiver_aac_channels_quicktime_and_safe_h264_level() {
             level51.streams.get(1),
             &TrackSelection::default()
         ),
+        Some("mp4")
+    );
+    let conservative = Capabilities {
+        receiver: Some(Receiver {
+            video: vec![video_limit("h264", Some(1920), 1080, false, false)],
+            ..Receiver::default()
+        }),
+        ..receiver_caps.clone()
+    };
+    assert_eq!(
+        direct_format(
+            &level51,
+            &conservative,
+            level51.streams.get(1),
+            &TrackSelection::default()
+        ),
         None
     );
+    let explicit_51 = Capabilities {
+        receiver: Some(Receiver {
+            video: vec![ReceiverVideo {
+                max_level: Some(51),
+                ..video_limit("h264", Some(1920), 1080, false, false)
+            }],
+            ..Receiver::default()
+        }),
+        ..receiver_caps
+    };
+    assert_eq!(
+        direct_format(
+            &level51,
+            &explicit_51,
+            level51.streams.get(1),
+            &TrackSelection::default()
+        ),
+        Some("mp4")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_without_receiver_facts_copies_h264_51_while_conservative_receivers_default_to_41() {
+    let facts = serde_json::json!({
+        "streams": [
+            h264(1920, 1080, 51),
+            {"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}
+        ],
+        "format": {"duration": "180", "format_name": "matroska,webm"}
+    });
+    let conservative_receiver = Receiver {
+        video: vec![video_limit("h264", Some(1920), 1080, false, false)],
+        ..Receiver::default()
+    };
+    let flat_receiver = Receiver::default();
+    let explicit_51_receiver = Receiver {
+        video: vec![ReceiverVideo {
+            max_level: Some(51),
+            ..video_limit("h264", Some(1920), 1080, false, false)
+        }],
+        ..Receiver::default()
+    };
+    for (case, receiver, mode) in [
+        ("web-no-receiver-facts", None, "copy"),
+        (
+            "conservative-receiver",
+            Some(conservative_receiver),
+            "encode",
+        ),
+        ("flat-receiver", Some(flat_receiver), "encode"),
+        ("explicit-51-receiver", Some(explicit_51_receiver), "copy"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
+        let prepared = manager
+            .prepare_with_selection(
+                "https://fixture.invalid/level51.mkv".into(),
+                HashMap::new(),
+                0.0,
+                Some(Capabilities {
+                    max_width: 1920,
+                    max_height: 1080,
+                    receiver,
+                    ..Capabilities::default()
+                }),
+                false,
+                false,
+                None,
+                TrackSelection::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.plan.as_ref().unwrap().video_mode,
+            mode,
+            "{case}"
+        );
+        drop(prepared);
+    }
 }
 
 #[test]

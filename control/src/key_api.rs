@@ -60,8 +60,6 @@ async fn authenticate(State(state): State<KeyApi>, request: Request, next: Next)
 }
 
 pub(crate) async fn private_response(mut response: Response) -> Response {
-    // Media responses set their own cache policy (`public, max-age=3600` for
-    // immutable original files); only default to private when none was chosen.
     response.headers_mut().entry(header::CACHE_CONTROL).or_insert(
         "no-store"
             .parse()

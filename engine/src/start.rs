@@ -12,8 +12,6 @@ fn cpu_filter_threads() -> usize {
         .clamp(2, 6)
 }
 
-/// Copied VOD fMP4 fragments must begin on IDR frames, so the muxer may only
-/// cut at independent segments. Copied MPEG-TS VOD keeps short time slices.
 pub(super) fn copied_hls_flags(live: bool, browser: bool, fmp4_hls: bool) -> &'static str {
     if browser || fmp4_hls {
         if live {
@@ -28,8 +26,6 @@ pub(super) fn copied_hls_flags(live: bool, browser: bool, fmp4_hls: bool) -> &'s
     }
 }
 
-/// Copied video cuts at keyframes whenever segments must be independently
-/// decodable: browser clients, live joins, and fMP4 fragments.
 pub(super) fn copied_segmentation(browser: bool, live: bool, fmp4_hls: bool) -> &'static str {
     if browser || live || fmp4_hls {
         "keyframes"
@@ -38,8 +34,6 @@ pub(super) fn copied_segmentation(browser: bool, live: bool, fmp4_hls: bool) -> 
     }
 }
 
-/// VAAPI H.264 encoder args. VAAPI emits an IDR for every forced I-frame and
-/// must not let scene-change detection insert extra boundaries between them.
 pub(super) fn vaapi_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
     [
         "-c:v",
@@ -72,7 +66,6 @@ pub(super) fn vaapi_video_args(gop: &str, force_key_frames: &str) -> Vec<String>
     .collect()
 }
 
-/// QSV H.264 encoder args, closed-GOP and IDR-forced at every boundary.
 pub(super) fn qsv_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
     [
         "-c:v",
@@ -584,9 +577,6 @@ impl PlaybackManager {
                     direct::Direct::prepare(validated.clone(), &headers, format, permits.clone())
                         .await
                         .ok();
-                // A Roku-class receiver that needs demuxed audio cannot play a
-                // muxed fMP4 passthrough (its in-band audio is silently ignored).
-                // Route those sources through managed demuxed fMP4 HLS instead.
                 let muxed_fmp4_passthrough = match &transport {
                     Some(transport)
                         if format == "hls"
@@ -726,10 +716,6 @@ impl PlaybackManager {
         let video_bit_rate = probe.video_bit_rate();
         let rate_limited = !live && !continuous
             && video_bit_rate.is_some_and(|rate| rate > hls::HLS_VOD_COPY_MAX_BIT_RATE);
-        // Live shared-ingest captions run through MPEG-TS copyts. fMP4 output
-        // would carry a mismatched clock, and its master playlist is written by
-        // the caption path only for a selected subtitle. Keep those sessions on
-        // plain MPEG-TS so `/master.m3u8` is never advertised without a master.
         let shared_caption_ingest = live
             && shared_scope.is_some()
             && probe
@@ -740,9 +726,6 @@ impl PlaybackManager {
             && !(live && selected_subtitle.is_some())
             && !shared_caption_ingest;
         let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
-        // UHD Blu-ray Dolby Vision Profile 7 carries a BL+EL+RPU structure that a
-        // Roku demuxed-audio path cannot consume raw; fall back to a managed
-        // HDR10/SDR-compatible encode instead of copying the RPU through.
         let dv_profile = probe.dolby_vision_profile();
         let raw_dv7_blocked = dv_profile == Some(7)
             && caps
@@ -761,9 +744,7 @@ impl PlaybackManager {
                 });
         let h264_copy = match &caps.receiver {
             Some(receiver) => probe.receiver_h264(receiver, cap_width, cap_height),
-            // No receiver report is the safe baseline: old browsers and TV
-            // shells only guarantee High@4.1, so higher levels transcode.
-            None => probe.compatible_video(cap_width, cap_height, H264_BASELINE_COPY_LEVEL),
+            None => probe.compatible_video(cap_width, cap_height, H264_COPY_LEVEL),
         };
         // The bounded encoders advertise H.264 level 4.0 at up to 30 fps.
         // Keep receiver and high-rate fallback encodes inside that envelope.
@@ -1265,9 +1246,7 @@ impl PlaybackManager {
                 }
                 if copy_video {
                     cmd.args(["-c:v", "copy"]);
-                    // Dolby Vision Profile 5 is HEVC with a DV RPU only: the
-                    // fMP4 sample entry must be `dvh1` or players fall back to
-                    // an SDR/HLG interpretation. Other HEVC copies stay `hvc1`.
+                    // Dolby Vision Profile 5 fMP4 must use the dvh1 sample entry.
                     if hdr_kind == HdrKind::DolbyVisionOnly && (continuous_output || fmp4_hls) {
                         cmd.args(["-tag:v", "dvh1"]);
                     } else if hevc_copy && (continuous_output || fmp4_hls) {
@@ -1331,8 +1310,6 @@ impl PlaybackManager {
                         ]);
                     }
                     if pipeline.vaapi() {
-                        // Same envelope as Quick Sync, closed GOP with no
-                        // scene-change boundaries between forced IDRs.
                         cmd.args(vaapi_video_args(&gop, &force_key_frames));
                     } else if pipeline.accelerated() {
                         cmd.args(qsv_video_args(&gop, &force_key_frames));

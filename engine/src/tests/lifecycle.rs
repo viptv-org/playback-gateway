@@ -803,7 +803,6 @@ fn reclaimed_vod_prefix_playlists_drop_gone_files_and_advance_the_media_sequence
     assert!(!output.contains("index000000000.vtt"), "{output}");
     assert!(output.contains("index000000002.vtt"), "{output}");
 
-    // Nothing reclaimed: byte-identical passthrough.
     assert_eq!(
         hls::retain_reclaimed_prefix(playlist.to_vec(), 0),
         playlist.to_vec()
@@ -1056,6 +1055,22 @@ async fn demuxed_master_emits_rfc6381_codecs_and_video_range() {
     assert!(master.contains("VIDEO-RANGE=PQ"), "{master}");
     assert!(master.contains("RESOLUTION=1920x1080"), "{master}");
     assert!(master.contains("AUDIO=\"aud\""), "{master}");
+}
+
+#[test]
+fn rfc6381_video_uses_high_10_profile_idc() {
+    let probe: Probe = serde_json::from_value(serde_json::json!({
+        "streams": [{
+            "codec_type": "video", "codec_name": "h264", "profile": "High 10",
+            "level": 41
+        }],
+        "format": {}
+    }))
+    .unwrap();
+    let video = probe.video().unwrap();
+    let codec = hls::rfc6381_video(video, HdrKind::Sdr, true);
+    assert_eq!(codec, "avc1.6e0029");
+    assert!(!codec.starts_with("avc1.42"));
 }
 
 #[test]

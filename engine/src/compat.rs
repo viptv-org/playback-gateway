@@ -68,9 +68,6 @@ fn probe_level<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u32>
 /// tag alone never forces a re-encode of otherwise compatible video.
 pub(super) const H264_COPY_LEVEL: u32 = 51;
 
-/// Safe-baseline copy ceiling when no receiver capability report exists. Old
-/// browsers and TV shells only guarantee High@4.1 decode, so higher-tagged
-/// H.264 is left to managed transcoding instead of failing in the client.
 pub(super) const H264_BASELINE_COPY_LEVEL: u32 = 41;
 
 pub(super) fn conservative_frame_rate(rate: Option<&str>) -> bool {
@@ -376,7 +373,6 @@ impl Probe {
         }
         Ok(HdrKind::Sdr)
     }
-    /// Dolby Vision profile from the video stream's DOVI configuration record.
     pub(super) fn dolby_vision_profile(&self) -> Option<u8> {
         self.video()
             .ok()?
@@ -471,7 +467,7 @@ impl Probe {
         };
         let max_level = limit
             .max_level
-            .unwrap_or(H264_COPY_LEVEL)
+            .unwrap_or(H264_BASELINE_COPY_LEVEL)
             .min(H264_COPY_LEVEL);
         self.compatible_video(limit.max_width, limit.max_height, max_level)
     }
@@ -491,9 +487,6 @@ impl Probe {
         let Some(limit) = receiver.video_limit(codec, width, height) else {
             return false;
         };
-        // Roku-class demuxed-audio receivers cannot play VP9 fMP4 HLS and
-        // restrict AV1 to DASH; a raw Dolby Vision Profile 7 RPU (BL+EL+RPU)
-        // must not be copied through either. Managed transcoding handles both.
         if receiver.demuxed_audio {
             if matches!(codec, "vp9" | "av1") {
                 return false;
@@ -510,8 +503,6 @@ impl Probe {
         };
         let level_ok = match video.level {
             Some(level) if level > 0 => limit.max_level.is_none_or(|max_level| level <= max_level),
-            // HEVC often reports no level (-99/0). Mirror H.264's conservative
-            // 1080p ceiling so 4K60 (L5.1) untagged streams don't break L5.0 TVs.
             _ if codec == "hevc" => {
                 video.width.is_some_and(|w| w <= 1920)
                     && video.height.is_some_and(|h| h <= 1080)
@@ -551,8 +542,6 @@ impl Probe {
         audio.is_some_and(|stream| {
             let channels = match stream.codec_name.as_deref() {
                 Some("ac3") => 6,
-                // Roku-class receivers commonly cap E-AC-3 at 6ch; only a
-                // receiver that declares 8ch may copy a 7.1 track.
                 Some("eac3") => receiver.eac3_channels.unwrap_or(6).clamp(1, 8),
                 _ => return false,
             };

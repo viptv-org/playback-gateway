@@ -263,11 +263,6 @@ impl Direct {
 }
 
 impl Direct {
-    /// True when this HLS source is a muxed fMP4 rendition: its media playlist
-    /// carries an initialization section (`#EXT-X-MAP`) but no separate
-    /// `#EXT-X-MEDIA:TYPE=AUDIO` group. Receivers that require demuxed audio
-    /// (Roku) cannot play muxed fMP4 HLS, so callers fall back to managed
-    /// delivery instead of passing the playlist through.
     pub(super) async fn muxed_fmp4_hls(&self) -> bool {
         let root = self.root.as_str().to_owned();
         let root_text = self
@@ -289,7 +284,6 @@ impl Direct {
         {
             return !declares_audio(&root_text);
         }
-        // A master playlist: follow its first variant descriptor.
         if declares_audio(&root_text) {
             return false;
         }
@@ -354,9 +348,6 @@ impl Direct {
                         .unwrap_or("application/octet-stream"),
                 )
                 .header(header::ACCEPT_RANGES, "bytes")
-                // The size was validated with a real range request, so an exact
-                // length is safe. NativeMp4 players (Roku, Smart TV shells) and
-                // CDNs need it to avoid chunked responses and to plan buffering.
                 .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
                 .header(header::CACHE_CONTROL, "public, max-age=3600");
             if range.is_some() {
@@ -371,12 +362,6 @@ impl Direct {
                     .body(Body::empty())
                     .map_err(|_| "Invalid media response".into());
             }
-            // GET streams the exact promised length; a failed upstream chunk
-            // aborts the response instead of being hidden by chunked framing.
-            // While the client consumes chunk N, chunks N+1..N+LOOKAHEAD are
-            // already in flight upstream, so one response sustains well above one
-            // chunk per round trip. Permits are held only during upstream I/O,
-            // never while waiting on the client.
             let (send, mut receive) =
                 tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(CHUNK_LOOKAHEAD);
             let streaming = self.clone();
@@ -400,10 +385,6 @@ impl Direct {
                         offset = last + 1;
                     }
                     if streaming.closed.load(Ordering::Acquire) {
-                        // The session was replaced or stopped: no new fetches,
-                        // pending ones abort, completed chunks still stream
-                        // out, and the body ends cleanly so the client retries
-                        // against the new session instead of a protocol error.
                         for task in in_flight.drain(..) {
                             task.abort();
                             if let Ok(Ok(bytes)) = task.await {

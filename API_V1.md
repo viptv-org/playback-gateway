@@ -309,7 +309,8 @@ key revocation deny subsequent requests. Media CORS permits GET/HEAD and Range
 without cookies, allowing browsers to consume their private capability URL. With
 `MEDIA_ORIGINS` set (comma-separated exact origins such as the cast receiver's
 `https://viptv.example`), only those origins are answered, including the
-`OPTIONS` preflight; unset, any origin is.
+`OPTIONS` preflight; unset, any origin is. A literal `null` entry opts in to
+opaque origins such as packaged TV apps.
 All API/media responses use `Cache-Control: no-store` and `Referrer-Policy:
 no-referrer`; do not place capability URLs in logs or analytics.
 

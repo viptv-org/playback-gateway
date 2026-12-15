@@ -89,9 +89,7 @@ pub(super) fn direct_format(
     audio: Option<&ProbeStream>,
     selection: &TrackSelection,
 ) -> Option<&'static str> {
-    // Chosen or preferred embedded subtitles need the managed WebVTT rendition:
-    // NativeMp4 hands over the untouched file and would silently drop an active
-    // embedded `mov_text` track.
+    // NativeMp4 hands over the file untouched and would drop embedded text subtitles.
     if selection.required_audio_index.is_some()
         || selection.subtitle_track_index.is_some()
         || probe.preferred_subtitle_index(selection).is_some()
@@ -133,8 +131,6 @@ pub(super) fn direct_format(
             stream.codec_name.as_deref() == Some("aac")
                 && matches!(stream.profile.as_deref(), Some("LC") | None)
                 && stream.channels.is_some_and(|channels| match caps.receiver {
-                    // Receivers (Roku) only guarantee stereo AAC in NativeMp4;
-                    // multichannel must route through managed audio downmix.
                     Some(_) => (1..=2).contains(&channels),
                     None => (1..=6).contains(&channels),
                 })
@@ -173,7 +169,7 @@ pub(super) fn direct_format(
             Some(types::VideoLimit {
                 max_width: caps.max_width,
                 max_height: caps.max_height,
-                max_level: Some(H264_BASELINE_COPY_LEVEL),
+                max_level: None,
                 ten_bit: false,
                 hdr10: false,
                 hlg: false,
@@ -190,10 +186,15 @@ pub(super) fn direct_format(
             }),
         ),
     };
+    let default_h264_level = if caps.receiver.is_some() {
+        H264_BASELINE_COPY_LEVEL
+    } else {
+        H264_COPY_LEVEL
+    };
     let h264 = h264_limit.is_some_and(|limit| {
         let max_level = limit
             .max_level
-            .unwrap_or(H264_COPY_LEVEL)
+            .unwrap_or(default_h264_level)
             .min(H264_COPY_LEVEL);
         probe.compatible_video(limit.max_width, limit.max_height, max_level)
     });
@@ -236,8 +237,6 @@ pub(super) fn direct_format(
     } else if format.split(',').any(|f| f == "mp4") {
         (mp4_audio_ok && caps.direct_mp4.unwrap_or(true)).then_some("mp4")
     } else if format.split(',').any(|f| f == "mov") {
-        // QuickTime-only containers are not NativeMp4; a client that declared
-        // `mp4` support does not also imply `mov`. Managed HLS remuxes them.
         None
     } else {
         None

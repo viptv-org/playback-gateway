@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -360,6 +360,9 @@ pub fn media_origins(value: &str) -> Option<Vec<String>> {
         .map(str::trim)
         .filter(|origin| !origin.is_empty())
         .map(|origin| {
+            if origin == "null" {
+                return Some(origin.to_owned());
+            }
             let url = url::Url::parse(origin).ok()?;
             let serialized = url.origin().ascii_serialization();
             (matches!(url.scheme(), "http" | "https") && serialized == origin)
@@ -373,24 +376,15 @@ fn media_cors(origins: &[String], request: &HeaderMap, mut response: Response) -
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     } else {
         headers.insert(header::VARY, "Origin".parse().unwrap());
-        match request.get(header::ORIGIN) {
-            // Packaged Tizen apps report a null origin. The capability URL is
-            // the authority here, so reflect `null` when the request carries an
-            // allowed origin or is such a packaged app.
-            Some(origin) if origin.as_bytes() == b"null" => {
-                headers.insert(
-                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                    HeaderValue::from_static("null"),
-                );
-            }
-            Some(origin)
-                if origins
-                    .iter()
-                    .any(|allowed| allowed.as_bytes() == origin.as_bytes()) =>
-            {
+        match request.get(header::ORIGIN).filter(|origin| {
+            origins
+                .iter()
+                .any(|allowed| allowed.as_bytes() == origin.as_bytes())
+        }) {
+            Some(origin) => {
                 headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
             }
-            _ => return response,
+            None => return response,
         }
     }
     headers.insert(
@@ -458,7 +452,7 @@ mod tests {
     use crate::workers::tests::{fixture, request, BOOTSTRAP};
     use axum::{
         body::{to_bytes, Body},
-        http::Request,
+        http::{HeaderValue, Request},
     };
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -492,15 +486,14 @@ mod tests {
     }
 
     #[test]
-    fn media_cors_reflects_allowed_and_null_origins_only() {
+    fn media_cors_reflects_allowed_and_opt_in_null_origins_only() {
         let origins = vec!["https://viptv.example".to_owned()];
         let mut request = HeaderMap::new();
         request.insert(header::ORIGIN, HeaderValue::from_static("null"));
         let response = media_cors(&origins, &request, StatusCode::OK.into_response());
-        assert_eq!(
-            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-            "null"
-        );
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
         assert_eq!(response.headers()[header::VARY], "Origin");
 
         request.insert(
@@ -521,16 +514,25 @@ mod tests {
         assert!(!response
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        let with_null = vec!["https://viptv.example".to_owned(), "null".to_owned()];
+        request.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        let response = media_cors(&with_null, &request, StatusCode::OK.into_response());
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "null"
+        );
     }
 
     #[test]
     fn media_origins_are_exact_web_origins() {
         assert_eq!(media_origins(""), Some(Vec::new()));
         assert_eq!(
-            media_origins("https://viptv.example, http://127.0.0.1:41629"),
+            media_origins("https://viptv.example, http://127.0.0.1:41629, null"),
             Some(vec![
                 "https://viptv.example".to_owned(),
-                "http://127.0.0.1:41629".to_owned()
+                "http://127.0.0.1:41629".to_owned(),
+                "null".to_owned()
             ])
         );
         for bad in [
