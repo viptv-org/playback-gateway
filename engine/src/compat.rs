@@ -129,6 +129,19 @@ impl ProbeStream {
                     && v != "mul"
             })
     }
+    pub(super) fn title_tag(&self) -> Option<&str> {
+        self.tags
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("title"))
+            .map(|(_, value)| value.as_str())
+    }
+    pub(super) fn signs_only(&self) -> bool {
+        self.disposition.as_ref().is_some_and(|d| d.forced == 1)
+            || self.title_tag().is_some_and(signs_only_name)
+    }
+    fn is_default(&self) -> bool {
+        self.disposition.as_ref().is_some_and(|d| d.default == 1)
+    }
     pub(super) fn language_status(&self) -> &'static str {
         match self.language().as_deref() {
             Some("en" | "eng") => "tagged_english",
@@ -136,6 +149,23 @@ impl ProbeStream {
             None => "unknown",
         }
     }
+}
+
+pub(super) fn signs_only_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |set: &[&str]| words.iter().any(|word| set.contains(word));
+    let chars: Vec<char> = name.chars().collect();
+    let s_and_s = chars.windows(3).enumerate().any(|(at, window)| {
+        window == ['s', '&', 's']
+            && (at == 0 || !chars[at - 1].is_alphanumeric())
+            && chars.get(at + 3).is_none_or(|next| !next.is_alphanumeric())
+    });
+    (s_and_s || has(&["sign", "signs", "song", "songs", "forced"]))
+        && !has(&["full", "dialogue", "dialog"])
 }
 
 pub(super) fn normalize_audio_language(language: &str) -> &str {
@@ -175,6 +205,9 @@ impl Probe {
                 language: s.language(),
                 language_status: s.language_status().into(),
                 title: format!("{kind} track {input_index}"),
+                channels: s
+                    .channels
+                    .filter(|channels| kind == "audio" && (1..=64).contains(channels)),
                 disposition: s.disposition.as_ref().map(ProbeDisposition::public),
                 selected: false,
                 supported: s.selectable(),
@@ -204,18 +237,32 @@ impl Probe {
         }
         Ok(Some(stream))
     }
-    pub(super) fn preferred_subtitle_index(&self, selection: &TrackSelection) -> Option<u32> {
-        let language = selection.preferred_subtitle_language.as_deref()?;
+    pub(super) fn preferred_subtitle_index(
+        &self,
+        selection: &TrackSelection,
+        audio: Option<&ProbeStream>,
+    ) -> Option<u32> {
+        let language = normalize_audio_language(selection.preferred_subtitle_language.as_deref()?);
+        let dub_signs = selection.subtitle_mode == Some(SubtitleMode::Foreign) && {
+            let audio_language = audio.and_then(ProbeStream::language)?;
+            let preferred_audio = selection
+                .preferred_audio_language
+                .as_deref()
+                .unwrap_or("en");
+            normalize_audio_language(&audio_language) == normalize_audio_language(preferred_audio)
+        };
         self.streams
             .iter()
-            .filter(|s| s.codec_type.as_deref() == Some("subtitle") && s.text_subtitle())
-            .filter(|s| {
-                s.language().is_some_and(|actual| {
-                    normalize_audio_language(&actual) == normalize_audio_language(language)
-                })
-            })
+            .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
+            .filter(|s| s.index.is_some_and(|i| i <= 65535))
             .take(32)
-            .find_map(|s| s.index.filter(|i| *i <= 65535))
+            .filter(|s| s.text_subtitle() && s.signs_only() == dub_signs)
+            .filter(|s| {
+                s.language()
+                    .is_some_and(|actual| normalize_audio_language(&actual) == language)
+            })
+            .min_by_key(|s| (!s.is_default(), s.index))
+            .and_then(|s| s.index)
     }
     pub(super) fn select_audio(
         &self,

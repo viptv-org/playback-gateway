@@ -1393,6 +1393,7 @@ mod tests {
                 audio_language: None,
                 preferred_audio_language: None,
                 preferred_subtitle_language: None,
+                subtitle_mode: None,
                 subtitles_off: false,
                 receiver: None,
                 protocol: OutputProtocol::Hls,

@@ -236,6 +236,15 @@ pub struct TrackSelection {
     pub subtitle_track_index: Option<u32>,
     pub preferred_audio_language: Option<String>,
     pub preferred_subtitle_language: Option<String>,
+    pub subtitle_mode: Option<SubtitleMode>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleMode {
+    #[default]
+    Always,
+    Foreign,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -278,6 +287,8 @@ pub struct MediaTrack {
     pub language: Option<String>,
     pub language_status: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>,
     /// None means these disposition flags were not provided by the probe.
     pub disposition: Option<TrackDisposition>,
     pub selected: bool,

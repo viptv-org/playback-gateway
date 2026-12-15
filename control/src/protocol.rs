@@ -182,6 +182,8 @@ pub struct Output {
     pub audio_language: Option<String>,
     pub preferred_audio_language: Option<String>,
     pub preferred_subtitle_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_mode: Option<playback_engine::SubtitleMode>,
     #[serde(default)]
     pub subtitles_off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +466,23 @@ mod tests {
         let automatic: Output = serde_json::from_value(base.clone()).unwrap();
         assert_eq!(automatic.conversion, Conversion::Auto);
         assert!(automatic.validate().is_ok());
+        assert_eq!(automatic.subtitle_mode, None);
+        assert!(!serde_json::to_string(&automatic)
+            .unwrap()
+            .contains("subtitle_mode"));
+        for (mode, expected) in [
+            ("always", playback_engine::SubtitleMode::Always),
+            ("foreign", playback_engine::SubtitleMode::Foreign),
+        ] {
+            let mut value = base.clone();
+            value["subtitle_mode"] = serde_json::json!(mode);
+            let output: Output = serde_json::from_value(value).unwrap();
+            assert_eq!(output.subtitle_mode, Some(expected));
+            assert!(output.validate().is_ok());
+        }
+        let mut never = base.clone();
+        never["subtitle_mode"] = serde_json::json!("never");
+        assert!(serde_json::from_value::<Output>(never).is_err());
         for conversion in ["auto", "audio", "video", "audio_video"] {
             let mut value = base.clone();
             value["conversion"] = serde_json::json!(conversion);
