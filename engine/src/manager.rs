@@ -1,5 +1,21 @@
 use super::*;
 
+async fn log_engine_exit(id: &str, status: std::process::ExitStatus, session: &mut Session) {
+    let reason = match session.diagnostics.as_mut() {
+        Some(tail) => tail.reason().await,
+        None => failure::classify(b""),
+    };
+    log_reason(id, status, &reason);
+}
+
+fn log_reason(id: &str, status: std::process::ExitStatus, reason: &failure::Reason) {
+    if status.success() {
+        tracing::warn!(engine_id = %id, exit_code = ?status.code(), reason = reason.category, detail = %reason.detail, "Live playback engine ended");
+    } else {
+        tracing::warn!(engine_id = %id, exit_code = ?status.code(), exit_meaning = failure::exit_meaning(status.code()), reason = reason.category, detail = %reason.detail, "Playback engine failed");
+    }
+}
+
 pub struct PlaybackManager {
     pub(super) config: Config,
     pub(super) slots: Arc<Semaphore>,
@@ -402,6 +418,7 @@ impl PlaybackManager {
 
     pub(super) async fn reap(&self) {
         let _lifecycle = self.lifecycle.read().await;
+        let mut exits = HashMap::new();
         let expired = {
             let mut sessions = self.sessions.lock().await;
             let mut ids = Vec::new();
@@ -411,9 +428,8 @@ impl PlaybackManager {
                         if let Some(stream) = &session.stream {
                             stream.complete(status.success());
                         }
-                        if !status.success() {
-                            // Never log raw stderr, arguments, URLs, or provider headers.
-                            tracing::warn!(engine_id = %id, exit_code = ?status.code(), "Playback engine failed");
+                        if !status.success() || session.ingest.is_some() {
+                            exits.insert(id.clone(), status);
                         }
                         (false, !status.success())
                     }
@@ -438,11 +454,26 @@ impl PlaybackManager {
                 }
             }
             ids.into_iter()
-                .filter_map(|id| sessions.remove(&id))
+                .filter_map(|id| sessions.remove(&id).map(|session| (id, session)))
                 .collect::<Vec<_>>()
         };
-        for session in expired {
+        for (id, mut session) in expired {
+            if let Some(status) = exits.remove(&id) {
+                log_engine_exit(&id, status, &mut session).await;
+            }
             session.cleanup().await;
+        }
+        for (id, status) in exits {
+            let tail = self
+                .sessions
+                .lock()
+                .await
+                .get_mut(&id)
+                .and_then(|session| session.diagnostics.take());
+            if let Some(mut tail) = tail {
+                let reason = tail.reason().await;
+                log_reason(&id, status, &reason);
+            }
         }
     }
 

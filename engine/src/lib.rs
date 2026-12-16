@@ -16,6 +16,8 @@ mod direct_gate;
 #[cfg(feature = "media")]
 mod fmp4;
 #[cfg(feature = "media")]
+mod failure;
+#[cfg(feature = "media")]
 mod hardware;
 #[cfg(feature = "media")]
 mod hls;

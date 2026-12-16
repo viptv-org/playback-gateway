@@ -36,6 +36,7 @@ pub(super) struct Session {
     pub(super) capability: String,
     pub(super) dir: PathBuf,
     pub(super) child: Option<Child>,
+    pub(super) diagnostics: Option<failure::StderrTail>,
     pub(super) touched: Instant,
     pub(super) stable_target_duration: bool,
     pub(super) target_duration: Option<u32>,

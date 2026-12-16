@@ -274,6 +274,7 @@ impl PlaybackManager {
             capability: capability.clone(),
             dir: PathBuf::new(),
             child: Some(child),
+            diagnostics: None,
             touched: Instant::now(),
             stable_target_duration: false,
             target_duration: None,

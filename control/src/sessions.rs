@@ -112,6 +112,17 @@ impl Failure {
             Self::StartupTimeout => "startup_timeout",
         }
     }
+    fn from_code(code: &str) -> Option<Self> {
+        [
+            Self::SourceUnavailable,
+            Self::SourceConnectionLimit,
+            Self::UnsupportedMedia,
+            Self::ProcessingFailed,
+            Self::StartupTimeout,
+        ]
+        .into_iter()
+        .find(|failure| failure.code() == code)
+    }
 }
 
 pub struct Sessions {
@@ -873,7 +884,13 @@ impl Sessions {
             .iter()
             .zip(supplied)
             .fold(0u8, |difference, (a, b)| difference | (a ^ b));
-        if difference != 0 || viewer.view.status != Status::Ready || viewer.view.expires_at <= now {
+        if difference != 0 {
+            return Err(denied);
+        }
+        let failure = (viewer.view.status == Status::Failed)
+            .then(|| viewer.view.error_code.as_deref().and_then(Failure::from_code))
+            .flatten();
+        if failure.is_none() && (viewer.view.status != Status::Ready || viewer.view.expires_at <= now) {
             return Err(denied);
         }
         let timestamp = i64::try_from(now).map_err(|_| denied)?;
@@ -884,6 +901,9 @@ impl Sessions {
             .map_err(|_| denied)?
         {
             return Err(denied);
+        }
+        if let Some(failure) = failure {
+            return Err(failure.code());
         }
         if !self
             .jobs
@@ -911,7 +931,6 @@ impl Sessions {
                     viewer.view.status = Status::Failed;
                     viewer.view.error_code = Some(failure.code().into());
                     viewer.view.expires_at = now;
-                    viewer.media_hash = None;
                     viewer.captions.clear();
                     viewer.subtitle_sync = None;
                 }
@@ -1972,6 +1991,48 @@ mod tests {
         assert!(sessions
             .authorize_media(&credentials, &two.id, &second.token, 60)
             .is_err());
+    }
+
+    #[test]
+    fn media_for_a_failed_job_answers_its_failure_only_to_the_viewer_credential() {
+        let bootstrap = "test-bootstrap-key-long-enough-for-fixture";
+        let credentials = Credentials::from_connection(
+            rusqlite::Connection::open_in_memory().unwrap(),
+            bootstrap,
+        )
+        .unwrap();
+        let issued = credentials
+            .issue(bootstrap, principal("template", "family").key.spec, 0)
+            .unwrap();
+        let p = credentials.authenticate(&issued.secret, 0).unwrap();
+        let mut sessions = Sessions::default();
+        let one = sessions
+            .reserve(&p, &request("family"), &plan(), "one", 0)
+            .unwrap()
+            .viewer;
+        let two = sessions
+            .reserve(&p, &request("family"), &plan(), "two", 0)
+            .unwrap()
+            .viewer;
+        assert_eq!(one.job_id, two.job_id);
+        assert!(sessions.ready(&one.job_id, 1));
+        let token = sessions.issue_media(&p, &one.id, 1).unwrap();
+        let other = sessions.issue_media(&p, &two.id, 1).unwrap();
+        assert!(sessions.fail(&one.job_id, Failure::ProcessingFailed, 2));
+        assert_eq!(
+            sessions.authorize_media(&credentials, &one.id, &token.token, 2),
+            Err("processing_failed")
+        );
+        assert_eq!(
+            sessions.authorize_media(&credentials, &one.id, &other.token, 2),
+            Err("media_unauthorized")
+        );
+        assert!(sessions.renew(&p, &one.id, 2).is_err());
+        credentials.revoke(bootstrap, &p.key.id).unwrap();
+        assert_eq!(
+            sessions.authorize_media(&credentials, &one.id, &token.token, 2),
+            Err("media_unauthorized")
+        );
     }
 
     #[test]
