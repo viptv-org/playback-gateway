@@ -240,29 +240,24 @@ pub(super) fn qsv_hdr_filter(
     b50: bool,
 ) -> String {
     let (w, h) = fit(video, width, height);
-    if hdr_transfer == Some("smpte2084") {
-        if let Some(escaped) = lut_path.and_then(escape_filter_path) {
-            // B50 VPP conversion to BGRA stalls on 4K PQ.
-            let download = if b50 {
-                let pixel = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
-                    "p010le"
-                } else {
-                    "nv12"
-                };
-                format!("format={pixel}:scale_mode=low_power,hwdownload,format={pixel},scale=in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra")
-            } else {
-                "format=bgra:scale_mode=low_power,hwdownload,format=bgra".to_owned()
-            };
-            return format!(
-                "vpp_qsv=w={w}:h={h}:{download},lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
-            );
-        }
-    }
     let format = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
         "p010le"
     } else {
         "nv12"
     };
+    if hdr_transfer == Some("smpte2084") {
+        if let Some(escaped) = lut_path.and_then(escape_filter_path) {
+            if b50 {
+                // The LUT does both transfers, so suppress libplacebo's automatic second tone map.
+                return format!(
+                    "vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format},setparams=color_trc=bt709:color_primaries=bt709,sidedata=mode=delete,libplacebo=w={w}:h={h}:format=nv12:lut='{escaped}':lut_type=normalized:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709:peak_detect=0,setsar=1,hwupload=extra_hw_frames=64"
+                );
+            }
+            return format!(
+                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+            );
+        }
+    }
     format!(
         "vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format},zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64"
     )
@@ -558,11 +553,15 @@ mod tests {
         assert_eq!(pq_lut.matches("hwupload").count(), 1);
 
         let b50 = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut), true);
-        assert!(b50.starts_with("vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,scale="));
-        assert_eq!(
-            b50.split_once("lut3d=").unwrap().1,
-            pq_lut.split_once("lut3d=").unwrap().1
-        );
+        assert!(b50.starts_with(
+            "vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,"
+        ));
+        assert!(b50.contains("libplacebo="));
+        assert!(b50.contains(":lut_type=normalized:"));
+        assert!(b50.ends_with("hwupload=extra_hw_frames=64"));
+        assert!(!b50.contains("bgra"));
+        let without_lut = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), None, true);
+        assert!(without_lut.contains("tonemap=tonemap=mobius"));
 
         let hlg = qsv_hdr_filter(
             &video_10bit,

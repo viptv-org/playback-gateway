@@ -73,7 +73,7 @@ Build the media tools and runtime together on Ubuntu 26.04 for the full iHD
 driver and oneVPL GPU runtime. Keep this image separate from legacy Intel.
 
 ```sh
-docker build --build-arg MEDIA_BASE=ubuntu:26.04 \
+docker build --build-arg VULKAN=1 --build-arg MEDIA_BASE=ubuntu:26.04 \
   --build-arg 'MEDIA_PACKAGES=libx264-165 libxml2-16 intel-media-va-driver-non-free libmfx-gen1.2' \
   -t playback-gateway:b50 .
 bash scripts/check-intel-qsv.sh playback-gateway:b50
@@ -86,14 +86,22 @@ VP9 hardware decoding for progressive square-pixel 4:2:0 8/10-bit sources up
 to 4096 by 2304. Run generated samples through av1_qsv and vp9_qsv before
 enabling the profile. Interlacing and unsupported formats keep CPU filters
 and GPU encoding. PQ uses the existing Mobius LUT, HLG uses zscale and Mobius.
-These hybrid paths spend CPU time on color processing. Copy stays first.
+HLG uses CPU color processing. Copy stays first.
 A decoder failure retries with CPU decode and QSV encode. The final software
 path uses libx264 with runtime CPU dispatch. Omit both devices for a CPU-only
 installation. No host-specific CPU instruction set is required by the binary.
 
-On the B50, direct VPP conversion from 4K PQ to BGRA measured about 0.1x
-real time with the 26.1.2 driver. Scale to the target size on QSV first,
-download P010 for Main10, convert BT.2020 to RGB using the frame range on the CPU,
-apply the existing Mobius LUT and return the SDR frame to QSV for encoding.
-A 90-frame generated 4K30 PQ to 1080p run reached 2.14x on the 285HX.
-This short filter measurement is not a concurrent-stream capacity rating.
+On B50 the QSV scaler reduces the frame before transfer to Vulkan via host
+memory. Libplacebo applies the normalized Mobius LUT and returns NV12 to
+QSV. This avoids both the B50 BGRA conversion stall and chroma clipping
+on the return from BGRA. Without libplacebo or the LUT, PQ uses the same
+software tone mapper as HLG. If the Vulkan process fails during startup
+the existing QSV encode retry retains GPU encoding.
+
+For a color check, compare six decoded frames of 4K30 limited-range BT.2020
+PQ HEVC Main10 with the software reference in engine/src/hls.rs. Include
+a grayscale ramp and saturated colors. On a 1000-nit test chart, the
+previous path clipped chroma to 255. The Vulkan path produced over 32 dB
+on each chroma plane and 135 fps over 600 frames on the B50. These figures
+are synthetic single-stream measurements. Check Vulkan device selection
+in FFmpeg verbose output and exclude software devices from qualification.
