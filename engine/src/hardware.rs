@@ -86,6 +86,7 @@ pub(super) struct Vaapi {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Accel {
     pub(super) qsv: bool,
+    pub(super) b50: bool,
     pub(super) vaapi: Vaapi,
 }
 
@@ -110,14 +111,16 @@ pub(super) fn tone_map(vaapi: Vaapi, hdr: Option<&str>) -> Option<ToneMap> {
     })
 }
 
-/// Sources a GPU decoder takes as-is: 8-bit H.264 and 8/10-bit HEVC in a
-/// size every supported generation decodes, with square pixels.
-fn hardware_decodable(video: &ProbeStream, interlaced: bool) -> bool {
+fn hardware_decodable(video: &ProbeStream, interlaced: bool, b50: bool) -> bool {
     !interlaced
-        && matches!(
+        && (matches!(
             (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
             (Some("h264"), Some("yuv420p")) | (Some("hevc"), Some("yuv420p" | "yuv420p10le"))
-        )
+        ) || b50
+            && matches!(
+                (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
+                (Some("av1" | "vp9"), Some("yuv420p" | "yuv420p10le"))
+            ))
         && video.width.is_some_and(|w| w > 0 && w <= 4096)
         && video.height.is_some_and(|h| h > 0 && h <= 2304)
         && video
@@ -137,7 +140,7 @@ pub(super) fn plan(
     if copy {
         return Pipeline::Copy;
     }
-    let decodable = hardware_decodable(video, interlaced);
+    let decodable = hardware_decodable(video, interlaced, accel.qsv && accel.b50);
     if hdr.is_some() {
         // CPU tone mapping of 4K HDR runs below realtime on a 6-core host;
         // VPP is retained for VAAPI-only hosts. On a QSV host keep the existing
@@ -234,12 +237,24 @@ pub(super) fn qsv_hdr_filter(
     height: u32,
     hdr_transfer: Option<&str>,
     lut_path: Option<&std::path::Path>,
+    b50: bool,
 ) -> String {
     let (w, h) = fit(video, width, height);
     if hdr_transfer == Some("smpte2084") {
         if let Some(escaped) = lut_path.and_then(escape_filter_path) {
+            // B50 VPP conversion to BGRA stalls on 4K PQ.
+            let download = if b50 {
+                let pixel = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
+                    "p010le"
+                } else {
+                    "nv12"
+                };
+                format!("format={pixel}:scale_mode=low_power,hwdownload,format={pixel},scale=in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra")
+            } else {
+                "format=bgra:scale_mode=low_power,hwdownload,format=bgra".to_owned()
+            };
             return format!(
-                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+                "vpp_qsv=w={w}:h={h}:{download},lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
             );
         }
     }
@@ -491,6 +506,7 @@ mod tests {
     }
     const QSV: Accel = Accel {
         qsv: true,
+        b50: false,
         vaapi: Vaapi {
             encode: false,
             tonemap: false,
@@ -499,12 +515,41 @@ mod tests {
     };
 
     #[test]
+    fn b50_extended_decode_is_opt_in_and_keeps_fallbacks() {
+        let b50 = Accel { b50: true, ..QSV };
+        for codec in ["av1", "vp9"] {
+            for pixel in ["yuv420p", "yuv420p10le"] {
+                let video = stream(
+                    serde_json::json!({"codec_name":codec,"pix_fmt":pixel,"width":3840,"height":2160}),
+                );
+                for hdr in [None, Some("smpte2084"), Some("arib-std-b67")] {
+                    assert_eq!(plan(false, b50, &video, hdr, false), Pipeline::QsvDecode);
+                    assert_eq!(plan(true, b50, &video, hdr, false), Pipeline::Copy);
+                    assert_eq!(plan(false, QSV, &video, hdr, false), Pipeline::QsvEncode);
+                    assert_eq!(plan(false, b50, &video, hdr, true), Pipeline::QsvEncode);
+                    assert_eq!(
+                        plan(false, Accel::default(), &video, hdr, false),
+                        Pipeline::Software
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn qsv_hdr_uses_lut3d_for_pq_and_prescaled_zscale_for_hlg_or_fallback() {
         let video_10bit = stream(
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":1600}),
         );
         let lut = std::path::Path::new("/tmp/a:b'c\\d/pq-mobius-33.cube");
-        let pq_lut = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut));
+        let pq_lut = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("smpte2084"),
+            Some(lut),
+            false,
+        );
         assert_eq!(
             pq_lut,
             r"vpp_qsv=w=1920:h=800:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='/tmp/a\:b'\\\''c\\d/pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
@@ -512,7 +557,21 @@ mod tests {
         assert_eq!(pq_lut.matches("hwdownload").count(), 1);
         assert_eq!(pq_lut.matches("hwupload").count(), 1);
 
-        let hlg = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("arib-std-b67"), Some(lut));
+        let b50 = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut), true);
+        assert!(b50.starts_with("vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,scale="));
+        assert_eq!(
+            b50.split_once("lut3d=").unwrap().1,
+            pq_lut.split_once("lut3d=").unwrap().1
+        );
+
+        let hlg = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("arib-std-b67"),
+            Some(lut),
+            false,
+        );
         assert_eq!(
             hlg,
             "vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64"
@@ -522,7 +581,7 @@ mod tests {
             let video = stream(
                 serde_json::json!({"codec_name":"hevc","pix_fmt":pix_fmt,"width":3840,"height":2160}),
             );
-            let filter = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), None);
+            let filter = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), None, false);
             assert_eq!(
                 filter,
                 format!("vpp_qsv=w=1920:h=1080:format={download}:scale_mode=low_power,hwdownload,format={download},zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64")
@@ -605,6 +664,7 @@ mod tests {
     fn quick_sync_hosts_decode_hdr_in_hardware_and_preserve_tone_mapping() {
         let accel = Accel {
             qsv: true,
+            b50: false,
             vaapi: Vaapi {
                 encode: false,
                 tonemap: true,
@@ -651,6 +711,7 @@ mod tests {
         // A sole-VAAPI host (no Quick Sync) still plans HDR10 on the VPP.
         let vaapi_only = Accel {
             qsv: false,
+            b50: false,
             vaapi: Vaapi {
                 encode: true,
                 tonemap: true,
@@ -695,6 +756,7 @@ mod tests {
     fn vaapi_hosts_transcode_on_the_gpu_with_vulkan_tone_mapping() {
         let accel = Accel {
             qsv: false,
+            b50: false,
             vaapi: Vaapi {
                 encode: true,
                 tonemap: false,
@@ -775,6 +837,7 @@ mod tests {
                 false,
                 Accel {
                     qsv: false,
+                    b50: false,
                     vaapi: Vaapi {
                         encode: true,
                         tonemap: false,

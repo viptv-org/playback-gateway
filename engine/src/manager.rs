@@ -243,6 +243,7 @@ impl PlaybackManager {
         let qsv = self.qsv_available().await;
         let mut accel = hardware::Accel {
             qsv,
+            b50: std::env::var("QSV_PROFILE").as_deref() == Ok("b50"),
             // Every QSV plan and its retry ladder stay on QSV/CPU. Probing an
             // unused VAAPI tone mapper adds another media process to first
             // playback without affecting its selected pipeline.

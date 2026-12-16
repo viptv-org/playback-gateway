@@ -1157,10 +1157,11 @@ impl PlaybackManager {
                     if pipeline == hardware::Pipeline::QsvDecode {
                         cmd.args(["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]);
                         // FFmpeg 5.x needs the explicit QSV decoder to keep frames on GPU.
-                        let decoder = if probe.video()?.codec_name.as_deref() == Some("hevc") {
-                            "hevc_qsv"
-                        } else {
-                            "h264_qsv"
+                        let decoder = match probe.video()?.codec_name.as_deref() {
+                            Some("hevc") => "hevc_qsv",
+                            Some("av1") => "av1_qsv",
+                            Some("vp9") => "vp9_qsv",
+                            _ => "h264_qsv",
                         };
                         cmd.args(["-c:v", decoder]);
                     }
@@ -1261,6 +1262,7 @@ impl PlaybackManager {
                                     height,
                                     hdr_transfer,
                                     pq_lut.as_deref(),
+                                    accel.b50,
                                 )
                             } else {
                                 hardware::scale(probe.video()?, width, height)

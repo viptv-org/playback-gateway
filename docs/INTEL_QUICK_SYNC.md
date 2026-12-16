@@ -66,3 +66,34 @@ tagged, so a full-range input is not merely relabeled as limited-range output.
 The VPP capability probe uses the same metadata filter as runtime conversion.
 This correction does not add OpenCL support or qualify HLG/Dolby Vision paths.
 Direct/copy delivery remains unchanged and must not lose original HDR metadata.
+
+## Arc Pro B50 and Core Ultra 9 285HX
+
+Build the media tools and runtime together on Ubuntu 26.04 for the full iHD
+driver and oneVPL GPU runtime. Keep this image separate from legacy Intel.
+
+```sh
+docker build --build-arg MEDIA_BASE=ubuntu:26.04 \
+  --build-arg 'MEDIA_PACKAGES=libx264-165 libxml2-16 intel-media-va-driver-non-free libmfx-gen1.2' \
+  -t playback-gateway:b50 .
+bash scripts/check-intel-qsv.sh playback-gateway:b50
+bash scripts/check-intel-hdr.sh playback-gateway:b50
+```
+
+Pass `QSV_PROFILE=b50` alongside `QSV_DEVICE` and `VAAPI_DEVICE` on the B50
+render node only. The profile opts a working Quick Sync encoder into AV1 and
+VP9 hardware decoding for progressive square-pixel 4:2:0 8/10-bit sources up
+to 4096 by 2304. Run generated samples through av1_qsv and vp9_qsv before
+enabling the profile. Interlacing and unsupported formats keep CPU filters
+and GPU encoding. PQ uses the existing Mobius LUT, HLG uses zscale and Mobius.
+These hybrid paths spend CPU time on color processing. Copy stays first.
+A decoder failure retries with CPU decode and QSV encode. The final software
+path uses libx264 with runtime CPU dispatch. Omit both devices for a CPU-only
+installation. No host-specific CPU instruction set is required by the binary.
+
+On the B50, direct VPP conversion from 4K PQ to BGRA measured about 0.1x
+real time with the 26.1.2 driver. Scale to the target size on QSV first,
+download P010 for Main10, convert BT.2020 to RGB using the frame range on the CPU,
+apply the existing Mobius LUT and return the SDR frame to QSV for encoding.
+A 90-frame generated 4K30 PQ to 1080p run reached 2.14x on the 285HX.
+This short filter measurement is not a concurrent-stream capacity rating.
