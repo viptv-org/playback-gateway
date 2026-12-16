@@ -100,8 +100,8 @@ the existing QSV encode retry retains GPU encoding.
 
 For a color check, compare six decoded frames of 4K30 limited-range BT.2020
 PQ HEVC Main10 with the software reference in engine/src/hls.rs. Include
-a grayscale ramp and saturated colors. On a 1000-nit test chart, the
-previous path clipped chroma to 255. The Vulkan path produced over 32 dB
+a grayscale ramp and saturated colors. Check both chroma planes for clipping
+to 255. On a 1000-nit test chart, the Vulkan path produced over 32 dB
 on each chroma plane and 135 fps over 600 frames on the B50. These figures
 are synthetic single-stream measurements. Check Vulkan device selection
 in FFmpeg verbose output and exclude software devices from qualification.
