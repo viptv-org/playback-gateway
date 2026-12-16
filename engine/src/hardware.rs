@@ -86,6 +86,7 @@ pub(super) struct Vaapi {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Accel {
     pub(super) qsv: bool,
+    pub(super) b50: bool,
     pub(super) vaapi: Vaapi,
 }
 
@@ -110,14 +111,17 @@ pub(super) fn tone_map(vaapi: Vaapi, hdr: Option<&str>) -> Option<ToneMap> {
     })
 }
 
-/// Sources a GPU decoder takes as-is: 8-bit H.264 and 8/10-bit HEVC in a
-/// size every supported generation decodes, with square pixels.
-fn hardware_decodable(video: &ProbeStream, interlaced: bool) -> bool {
+/// Keep conservative geometry and chroma limits even on modern Intel devices.
+fn hardware_decodable(video: &ProbeStream, interlaced: bool, b50: bool) -> bool {
     !interlaced
-        && matches!(
+        && (matches!(
             (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
             (Some("h264"), Some("yuv420p")) | (Some("hevc"), Some("yuv420p" | "yuv420p10le"))
-        )
+        ) || b50
+            && matches!(
+                (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
+                (Some("av1" | "vp9"), Some("yuv420p" | "yuv420p10le"))
+            ))
         && video.width.is_some_and(|w| w > 0 && w <= 4096)
         && video.height.is_some_and(|h| h > 0 && h <= 2304)
         && video
@@ -137,7 +141,7 @@ pub(super) fn plan(
     if copy {
         return Pipeline::Copy;
     }
-    let decodable = hardware_decodable(video, interlaced);
+    let decodable = hardware_decodable(video, interlaced, accel.qsv && accel.b50);
     if hdr.is_some() {
         // CPU tone mapping of 4K HDR runs below realtime on a 6-core host;
         // VPP is retained for VAAPI-only hosts. On a QSV host keep the existing
@@ -491,12 +495,35 @@ mod tests {
     }
     const QSV: Accel = Accel {
         qsv: true,
+        b50: false,
         vaapi: Vaapi {
             encode: false,
             tonemap: false,
             placebo: false,
         },
     };
+
+    #[test]
+    fn b50_extended_decode_is_opt_in_and_keeps_fallbacks() {
+        let b50 = Accel { b50: true, ..QSV };
+        for codec in ["av1", "vp9"] {
+            for pixel in ["yuv420p", "yuv420p10le"] {
+                let video = stream(
+                    serde_json::json!({"codec_name":codec,"pix_fmt":pixel,"width":3840,"height":2160}),
+                );
+                for hdr in [None, Some("smpte2084"), Some("arib-std-b67")] {
+                    assert_eq!(plan(false, b50, &video, hdr, false), Pipeline::QsvDecode);
+                    assert_eq!(plan(true, b50, &video, hdr, false), Pipeline::Copy);
+                    assert_eq!(plan(false, QSV, &video, hdr, false), Pipeline::QsvEncode);
+                    assert_eq!(plan(false, b50, &video, hdr, true), Pipeline::QsvEncode);
+                    assert_eq!(
+                        plan(false, Accel::default(), &video, hdr, false),
+                        Pipeline::Software
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn qsv_hdr_uses_lut3d_for_pq_and_prescaled_zscale_for_hlg_or_fallback() {
@@ -605,6 +632,7 @@ mod tests {
     fn quick_sync_hosts_decode_hdr_in_hardware_and_preserve_tone_mapping() {
         let accel = Accel {
             qsv: true,
+            b50: false,
             vaapi: Vaapi {
                 encode: false,
                 tonemap: true,
@@ -651,6 +679,7 @@ mod tests {
         // A sole-VAAPI host (no Quick Sync) still plans HDR10 on the VPP.
         let vaapi_only = Accel {
             qsv: false,
+            b50: false,
             vaapi: Vaapi {
                 encode: true,
                 tonemap: true,
@@ -695,6 +724,7 @@ mod tests {
     fn vaapi_hosts_transcode_on_the_gpu_with_vulkan_tone_mapping() {
         let accel = Accel {
             qsv: false,
+            b50: false,
             vaapi: Vaapi {
                 encode: true,
                 tonemap: false,
@@ -775,6 +805,7 @@ mod tests {
                 false,
                 Accel {
                     qsv: false,
+                    b50: false,
                     vaapi: Vaapi {
                         encode: true,
                         tonemap: false,
