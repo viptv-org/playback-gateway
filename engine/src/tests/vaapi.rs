@@ -460,7 +460,7 @@ async fn real_hdr_session(transfer: &str) {
     if matches!(std::env::var("VAAPI_PROFILE").as_deref(), Ok("rx7900xt" | "rx7900xt-throughput")) {
         assert!(attempts.contains("-c:v h264_vulkan"), "{attempts}");
         if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt-throughput") {
-            assert!(attempts.contains("-threads 8"));
+            assert!(attempts.contains("-threads 12"));
             assert!(attempts.contains("-async_depth 6"));
             assert!(!attempts.contains("-hwaccel vulkan"));
         } else {

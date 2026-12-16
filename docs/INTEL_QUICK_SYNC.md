@@ -73,7 +73,7 @@ Build the media tools and runtime together on Ubuntu 26.04 for the full iHD
 driver and oneVPL GPU runtime. Keep this image separate from legacy Intel.
 
 ```sh
-docker build --build-arg VULKAN=1 --build-arg MEDIA_BASE=ubuntu:26.04 \
+docker build --build-arg INTEL_OPENCL=1 --build-arg VULKAN=1 --build-arg MEDIA_BASE=ubuntu:26.04 \
   --build-arg 'MEDIA_PACKAGES=libx264-165 libxml2-16 intel-media-va-driver-non-free libmfx-gen1.2' \
   -t playback-gateway:b50 .
 bash scripts/check-intel-qsv.sh playback-gateway:b50
@@ -90,20 +90,30 @@ A decoder failure retries with CPU decode and QSV encode. The final software
 path uses libx264 with runtime CPU dispatch. Omit both devices for a CPU-only
 installation. No host-specific CPU instruction set is required by the binary.
 
-On B50 the QSV scaler reduces the frame before transfer to Vulkan via host
-memory. Libplacebo applies the normalized Mobius LUT and returns NV12 to
-QSV. This avoids both the B50 BGRA conversion stall and chroma clipping
-on the return from BGRA. Without libplacebo or the matching LUT, QSV uses
-the zscale and Mobius software filters. If the Vulkan process fails during startup
-the existing QSV encode retry retains GPU encoding.
+The B50 startup probe decodes real HDR10 video, shares the resulting
+Quick Sync surfaces with OpenCL and encodes the result. On a successful
+probe, compatible 10-bit PQ and HLG input uses QSV scaling followed by
+the gateway's OpenCL kernel. It converts P010 to RGB, applies tetrahedral
+interpolation in the matching 33-point Mobius table and writes limited-range
+BT.709 NV12 directly to the encoder surface. The frames stay on the GPU.
+Inspect the playback trace for `QsvOpenCl` and `OpenCl`.
 
-For a color check, compare six decoded frames of 4K30 limited-range BT.2020
-PQ HEVC Main10 with the software reference in engine/src/hls.rs. Include
-a grayscale ramp and saturated colors. Check both chroma planes for clipping
-to 255. On a 1000-nit test chart, the Vulkan path produced over 32 dB
-on each chroma plane and 135 fps over 600 frames on the B50. These figures
-are synthetic single-stream measurements. Check Vulkan device selection
-in FFmpeg verbose output and exclude software devices from qualification.
+A missing extension or a failed startup attempt uses the QSV download path.
+When available, libplacebo applies the normalized LUT through Vulkan.
+Without the LUT or libplacebo, the fallback uses zscale and CPU Mobius.
+Subsequent retry stages keep GPU encoding before trying software.
+
+The build uses the signed FFmpeg 9.0.2 archive and the changes in
+`scripts/media`. The container includes both the archive and the patch
+sources under `/usr/share/doc/playback-gateway/`. The OpenCL build option
+is specific to the modern Intel image. The two LUTs are embedded in the
+media binary at build time. Rebuild it when either curve changes.
+
+For qualification, compare decoded frames with software Mobius. Include
+saturated color boundaries, a grayscale ramp, full and limited PQ and HLG.
+Inspect the output for BT.709 tags, no HDR side data, correct crop and
+independently decodable HLS segments. Do not infer working tone mapping
+from the presence of an FFmpeg filter or from its speed.
 
 ## Core i5-9500 and UHD 630
 
@@ -115,7 +125,10 @@ limited-range BT.709 NV12. Both paths encode with Quick Sync. Unset the
 profile to keep generic HLG processing. Generate the HLG cube with
 `python3 scripts/generate-hlg-lut.py` using FFmpeg with zscale and tonemap.
 
-On a generated 4K30 Main10 chart scaled to 1080p, 300 HLG frames took
-5.48 seconds with the UHD profile and 6.98 seconds with generic zscale.
-PQ reached 77 fps. Compare decoded colors as well as throughput. A device
-can accept the QSV tone-map flag while emitting unconverted PQ levels.
+The bundled FFmpeg adds an optional BGRA cache to the tetrahedral LUT
+filter. UHD 630 uses it after a successful filter probe. Each active
+conversion reserves up to 64 MiB for a per-filter table. Only encountered
+colors need interpolation. Alpha passes through unchanged. Older FFmpeg
+binaries retain uncached interpolation. To compare all 24-bit input
+colors with both tables, run `python3 scripts/check-lut-cache.py /path/to/ffmpeg`
+with the patched binary.

@@ -1162,7 +1162,7 @@ impl PlaybackManager {
                 if pipeline.vulkan() {
                     cmd.args(hardware::VULKAN_DEVICE);
                     if pipeline == hardware::Pipeline::VulkanUpload {
-                        cmd.args(["-threads", "8"]);
+                        cmd.args(["-threads", "12"]);
                     } else {
                         cmd.args(hardware::VULKAN_DECODE);
                     }
