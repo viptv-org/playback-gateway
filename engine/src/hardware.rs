@@ -27,6 +27,7 @@ pub(super) fn hdr_output_filter(filter: String) -> String {
 pub(super) enum Pipeline {
     Copy,
     QsvDecode,
+    QsvOpenCl,
     Vulkan,
     QsvEncode,
     /// VAAPI decode, scale (and HDR10 tone mapping) and H.264 encode: decoded
@@ -42,7 +43,7 @@ impl Pipeline {
         match self {
             Self::Copy => "copy",
             Self::Vulkan => "h264_vulkan",
-            Self::QsvDecode | Self::QsvEncode => "h264_qsv",
+            Self::QsvOpenCl | Self::QsvDecode | Self::QsvEncode => "h264_qsv",
             Self::VaapiDecode | Self::VaapiEncode => "h264_vaapi",
             Self::Software => "libx264",
         }
@@ -55,6 +56,7 @@ impl Pipeline {
     /// final rung. Without Quick Sync the historical ladder is kept.
     pub(super) fn fallback(self, qsv_available: bool) -> Option<Self> {
         match self {
+            Self::QsvOpenCl => Some(Self::QsvDecode),
             Self::Vulkan => Some(Self::VaapiEncode),
             Self::QsvDecode => Some(Self::QsvEncode),
             Self::VaapiDecode | Self::VaapiEncode if qsv_available => Some(Self::QsvDecode),
@@ -67,6 +69,7 @@ impl Pipeline {
         matches!(
             self,
             Self::Vulkan
+                | Self::QsvOpenCl
                 | Self::QsvDecode
                 | Self::QsvEncode
                 | Self::VaapiDecode
@@ -95,7 +98,9 @@ pub(super) enum Profile {
     #[default]
     Generic,
     B50,
+    B50OpenCl,
     Uhd630,
+    Uhd630Cache,
     Radeon,
 }
 
@@ -111,6 +116,7 @@ pub(super) struct Accel {
 pub(super) enum ToneMap {
     Vpp,
     Placebo,
+    OpenCl,
     Software,
 }
 
@@ -160,8 +166,16 @@ pub(super) fn plan(
     let decodable = hardware_decodable(
         video,
         interlaced,
-        radeon || (accel.qsv && accel.profile == Profile::B50),
+        radeon || (accel.qsv && matches!(accel.profile, Profile::B50 | Profile::B50OpenCl)),
     );
+    if accel.qsv
+        && accel.profile == Profile::B50OpenCl
+        && decodable
+        && hdr.is_some()
+        && video.pix_fmt.as_deref() == Some("yuv420p10le")
+    {
+        return Pipeline::QsvOpenCl;
+    }
     if radeon
         && accel.vaapi.placebo
         && decodable
@@ -206,6 +220,84 @@ pub(super) fn plan(
         };
     }
     Pipeline::Software
+}
+
+pub(super) fn opencl_input(device: &str) -> [&str; 12] {
+    [
+        "-init_hw_device",
+        device,
+        "-init_hw_device",
+        "qsv=viptv@va",
+        "-filter_hw_device",
+        "viptv",
+        "-hwaccel",
+        "qsv",
+        "-hwaccel_device",
+        "viptv",
+        "-hwaccel_output_format",
+        "qsv",
+    ]
+}
+
+pub(super) fn opencl_filter(w: u32, h: u32) -> String {
+    format!("vpp_qsv=w={w}:h={h}:format=p010le:scale_mode=low_power,hwmap=derive_device=opencl:mode=read,tonemap_opencl=viptv_lut=1:format=nv12:t=bt709:m=bt709:p=bt709:r=tv,hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=32,format=qsv")
+}
+
+pub(super) async fn opencl_usable(ffmpeg: &std::path::Path, device: &std::path::Path) -> bool {
+    if !valid_device(device) {
+        return false;
+    }
+    let init = format!("vaapi=va:{}", device.display());
+    let filter = hdr_output_filter(opencl_filter(128, 128));
+    let mut args = opencl_input(&init).to_vec();
+    args.extend([
+        "-abort_on",
+        "empty_output",
+        "-c:v",
+        "hevc_qsv",
+        "-f",
+        "hevc",
+        "-i",
+        "pipe:0",
+        "-vf",
+        &filter,
+        "-c:v",
+        "h264_qsv",
+        "-b:v",
+        "4000k",
+        "-bf",
+        "0",
+        "-f",
+        "null",
+        "-",
+    ]);
+    probe(ffmpeg, &args, Some(HDR10_PROBE)).await
+}
+
+pub(super) async fn bgra_cache_usable(ffmpeg: &std::path::Path) -> bool {
+    probe(
+        ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=16x16:duration=0.1",
+            "-vf",
+            "format=bgra,lut3d=bgra_cache=1",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ],
+        None,
+    )
+    .await
+}
+
+pub(super) fn opencl_scale(video: &ProbeStream, width: u32, height: u32) -> String {
+    let (w, h) = fit(video, width, height);
+    opencl_filter(w, h)
 }
 
 pub(super) fn device_args(cmd: &mut Command, device: &std::path::Path) {
@@ -319,17 +411,24 @@ pub(super) fn qsv_hdr_filter(
     {
         if let Some(escaped) = lut_path.and_then(escape_filter_path) {
             let scaled = format!("vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format}");
-            if profile == Profile::B50 {
+            if matches!(profile, Profile::B50 | Profile::B50OpenCl) {
                 return format!(
                     "{scaled},{},hwupload=extra_hw_frames=64",
                     placebo_lut(w, h, &escaped)
                 );
             }
-            if profile == Profile::Uhd630 && hdr_transfer == Some("arib-std-b67") {
+            if matches!(profile, Profile::Uhd630 | Profile::Uhd630Cache)
+                && hdr_transfer == Some("arib-std-b67")
+            {
                 return format!("{scaled},scale=in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64");
             }
+            let cache = if profile == Profile::Uhd630Cache {
+                ":bgra_cache=1"
+            } else {
+                ""
+            };
             return format!(
-                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
             );
         }
     }
@@ -637,6 +736,40 @@ mod tests {
             assert!(filter.contains(expected));
             assert!(!filter.contains("pq-mobius"));
             assert_eq!(filter.contains("hlg-mobius"), profile != Profile::Generic);
+        }
+    }
+
+    #[test]
+    fn native_paths_require_verified_profiles_and_retain_gpu_retries() {
+        let mut accel = Accel {
+            profile: Profile::B50OpenCl,
+            ..QSV
+        };
+        let video = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            let hdr = Some(transfer);
+            assert_eq!(plan(true, accel, &video, hdr, false), Pipeline::Copy);
+            assert_eq!(plan(false, accel, &video, hdr, true), Pipeline::QsvEncode);
+            let path = plan(false, accel, &video, hdr, false);
+            assert_eq!(path, Pipeline::QsvOpenCl);
+            assert_eq!(path.fallback(true), Some(Pipeline::QsvDecode));
+            let filter = opencl_filter(1920, 1080);
+            assert!(filter.contains("viptv_lut=1"));
+            assert!(!filter.contains("hwdownload"));
+            assert!(!filter.contains("hwupload"));
+        }
+        assert_eq!(plan(false, accel, &video, None, false), Pipeline::QsvDecode);
+        accel.profile = Profile::B50;
+        assert_eq!(
+            plan(false, accel, &video, Some("smpte2084"), false),
+            Pipeline::QsvDecode
+        );
+        let lut = Some(std::path::Path::new("/tmp/curve.cube"));
+        for (profile, cache) in [(Profile::Uhd630, false), (Profile::Uhd630Cache, true)] {
+            let vf = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), lut, profile);
+            assert_eq!(vf.contains("bgra_cache=1"), cache);
         }
     }
 

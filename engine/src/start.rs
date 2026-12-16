@@ -1132,9 +1132,9 @@ impl PlaybackManager {
             let tone_map = hardware::tone_map(accel.vaapi, hdr_transfer);
             let use_lut = match pipeline {
                 hardware::Pipeline::Vulkan => true,
-                hardware::Pipeline::QsvDecode => match accel.profile {
-                    hardware::Profile::B50 => placebo_available,
-                    hardware::Profile::Uhd630 => lut3d_available,
+                hardware::Pipeline::QsvOpenCl | hardware::Pipeline::QsvDecode => match accel.profile {
+                    hardware::Profile::B50 | hardware::Profile::B50OpenCl => placebo_available,
+                    hardware::Profile::Uhd630 | hardware::Profile::Uhd630Cache => lut3d_available,
                     _ => lut3d_available && hdr_transfer == Some("smpte2084"),
                 },
                 _ => false,
@@ -1168,12 +1168,16 @@ impl PlaybackManager {
                         pipeline == hardware::Pipeline::VaapiDecode,
                     );
                 } else if pipeline.accelerated() {
-                    hardware::device_args(
-                        &mut cmd,
-                        self.qsv_device.as_ref().expect("validated device"),
-                    );
-                    if pipeline == hardware::Pipeline::QsvDecode {
-                        cmd.args(["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]);
+                    let device = self.qsv_device.as_ref().expect("validated device");
+                    if pipeline == hardware::Pipeline::QsvOpenCl {
+                        cmd.args(hardware::opencl_input(&format!("vaapi=va:{}",device.display())));
+                    } else {
+                        hardware::device_args(&mut cmd,device);
+                        if pipeline == hardware::Pipeline::QsvDecode {
+                            cmd.args(["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]);
+                        }
+                    }
+                    if matches!(pipeline,hardware::Pipeline::QsvDecode | hardware::Pipeline::QsvOpenCl) {
                         // FFmpeg 5.x needs the explicit QSV decoder to keep frames on GPU.
                         let decoder = match probe.video()?.codec_name.as_deref() {
                             Some("hevc") => "hevc_qsv",
@@ -1274,6 +1278,9 @@ impl PlaybackManager {
                     let filter = match pipeline {
                         hardware::Pipeline::Vulkan => hardware::vulkan_filter(
                             probe.video()?, width, height, lut.as_deref(),
+                        ),
+                        hardware::Pipeline::QsvOpenCl => hardware::opencl_scale(
+                            probe.video()?, width, height,
                         ),
                         hardware::Pipeline::QsvDecode => {
                             if hdr {
@@ -1670,9 +1677,11 @@ impl PlaybackManager {
                 engine_ready_ms,
                 encoder = pipeline.encoder(),
                 pipeline = ?pipeline,
-                tone_map = ?if pipeline == hardware::Pipeline::Vulkan
+                tone_map = ?if pipeline == hardware::Pipeline::QsvOpenCl {
+                    Some(hardware::ToneMap::OpenCl)
+                } else if pipeline == hardware::Pipeline::Vulkan
                     || (pipeline == hardware::Pipeline::QsvDecode
-                        && accel.profile == hardware::Profile::B50 && lut.is_some()) {
+                        && matches!(accel.profile, hardware::Profile::B50 | hardware::Profile::B50OpenCl) && lut.is_some()) {
                     Some(hardware::ToneMap::Placebo)
                 } else if pipeline.vaapi() {
                     tone_map
