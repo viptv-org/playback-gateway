@@ -363,6 +363,14 @@ async fn vaapi_device_transcodes_sdr_on_the_gpu_with_cpu_fallback() {
 #[tokio::test]
 #[ignore = "requires real FFmpeg/ffprobe binaries"]
 async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
+    real_hdr_session("smpte2084").await;
+    if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt") {
+        real_hdr_session("arib-std-b67").await;
+    }
+}
+
+#[cfg(unix)]
+async fn real_hdr_session(transfer: &str) {
     let Some(device) = std::env::var_os("PLAYBACK_TEST_VAAPI_DEVICE").map(PathBuf::from) else {
         return;
     };
@@ -378,13 +386,18 @@ async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
     );
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("hdr10.mkv");
+    let source = format!("testsrc2=size=1280x720:rate=24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc:range=tv");
+    let mut params = format!("profile=main10:repeat-headers=1:colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc:keyint=24:log-level=error");
+    if transfer == "smpte2084" {
+        params.push_str(":hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400");
+    }
     let status = Command::new(&ffmpeg)
         .args([
             "-v", "error", "-f", "lavfi", "-i",
-            "testsrc2=size=1280x720:rate=24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+            &source,
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "4",
             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
-            "profile=main10:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400:keyint=24:log-level=error",
+            &params,
             "-c:a", "aac",
         ])
         .arg(&fixture)
@@ -437,14 +450,22 @@ async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
         .unwrap();
     assert_eq!(response.video_mode, "encode");
     let attempts = std::fs::read_to_string(wrapper.with_extension("sh.attempts")).unwrap();
-    // The filter inspection is not a playback attempt.
+    // Exclude device probes using the embedded bitstream.
     let attempts = attempts
         .lines()
-        .filter(|line| line.contains(" -i "))
+        .filter(|line| line.contains(" -i ") && !line.contains(" -i pipe:0"))
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(attempts.lines().count(), 1, "no fallback: {attempts}");
-    assert!(attempts.contains("-c:v h264_vaapi"));
+    if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt") {
+        assert!(attempts.contains("-c:v h264_vulkan"), "{attempts}");
+        assert!(attempts.contains("-hwaccel vulkan"));
+        assert!(attempts.contains("lut_type=normalized"));
+        assert!(attempts.contains(if transfer == "smpte2084" { "pq-mobius" } else { "hlg-mobius" }));
+        assert!(!attempts.contains("hwdownload"));
+    } else {
+        assert!(attempts.contains("-c:v h264_vaapi"));
+    }
     assert!(
         attempts.contains("tonemap_vaapi") || attempts.contains("libplacebo"),
         "{attempts}"
@@ -458,7 +479,7 @@ async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,pix_fmt,color_transfer,color_primaries,color_space",
+            "stream=codec_name,profile,level,pix_fmt,color_transfer,color_primaries,color_space",
             "-of",
             "json",
         ])
@@ -469,6 +490,13 @@ async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
     let probed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let stream = &probed["streams"][0];
     assert_eq!(stream["codec_name"], "h264");
+    assert_eq!(stream["profile"], "Main");
+    assert_eq!(stream["level"], 40);
+    assert!(Command::new(&ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&segment)
+        .args(["-f", "null", "-"])
+        .status().await.unwrap().success());
     assert_eq!(stream["pix_fmt"], "yuv420p");
     assert_eq!(stream["color_transfer"], "bt709");
     assert_eq!(stream["color_primaries"], "bt709");

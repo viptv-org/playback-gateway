@@ -174,3 +174,30 @@ See [API_V1.md](API_V1.md) for the independent API contract.
 Run `cargo test --workspace`. Real FFmpeg/hardware tests are opt-in and are not
 certified by mocked process tests. Generated media belongs in a dedicated volume.
 No source credentials, databases or screenshots belong in this repository.
+
+
+## HDR hardware profiles
+
+Use the [Intel profiles](docs/INTEL_QUICK_SYNC.md) for Arc Pro B50 or
+UHD 630. For a Radeon RX 7900 XT on Linux, set `VAAPI_DEVICE` to the
+mapped render node and `VAAPI_PROFILE=rx7900xt`. Use a single visible GPU
+with Mesa Vulkan Video, FFmpeg with libplacebo LUT support and the
+h264_vulkan encoder. The Ubuntu 26.04 Vulkan build in the Intel instructions
+includes Mesa drivers. The default image does not enable Vulkan.
+
+The Radeon profile requires working VAAPI encoding and libplacebo, then
+probes Vulkan HEVC decode and bounded H.264 encode. Progressive square-pixel
+HEVC and AV1 HDR through 4096 by 2304 can stay on Vulkan for decode,
+Mobius LUT processing and encoding. Startup failures retry through VAAPI
+then software. SDR retains VAAPI acceleration. Copy takes precedence. The
+per-session playback trace reports the selected encoder and tone mapper
+after retries. Manager status describes capability.
+
+Qualify PQ and HLG on the mapped Radeon with host FFmpeg including libx265.
+
+```sh
+VAAPI_PROFILE=rx7900xt PLAYBACK_TEST_VAAPI_DEVICE=/dev/dri/renderD128 \
+PLAYBACK_TEST_FFMPEG=/usr/bin/ffmpeg PLAYBACK_TEST_FFPROBE=/usr/bin/ffprobe \
+cargo test --locked -p playback-engine --features torrent --lib \
+  real_vaapi_hdr10_session -- --ignored --nocapture
+```

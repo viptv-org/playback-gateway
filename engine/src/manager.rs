@@ -19,6 +19,7 @@ pub struct PlaybackManager {
     pub(super) qsv_device: Option<PathBuf>,
     pub(super) qsv_ready: OnceCell<bool>,
     pub(super) vaapi_device: Option<PathBuf>,
+    pub(super) vulkan_ready: OnceCell<bool>,
     pub(super) vaapi_ready: OnceCell<hardware::Vaapi>,
     /// A VAAPI pipeline that failed on a real stream downgrades VAAPI for the
     /// process lifetime: later sessions plan straight onto the remaining GPU
@@ -127,6 +128,7 @@ impl PlaybackManager {
             qsv_ready: OnceCell::new(),
             vaapi_device,
             vaapi_ready: OnceCell::new(),
+            vulkan_ready: OnceCell::new(),
             vaapi_failed: AtomicBool::new(false),
             cleanup_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             upstreams: Arc::default(),
@@ -241,17 +243,33 @@ impl PlaybackManager {
 
     pub(super) async fn accel(&self) -> hardware::Accel {
         let qsv = self.qsv_available().await;
+        let vaapi = if qsv {
+            hardware::Vaapi::default()
+        } else {
+            self.vaapi_available().await
+        };
+        let profile = if qsv {
+            match std::env::var("QSV_PROFILE").as_deref() {
+                Ok("b50") => hardware::Profile::B50,
+                Ok("uhd630") => hardware::Profile::Uhd630,
+                _ => hardware::Profile::Generic,
+            }
+        } else if vaapi.encode
+            && vaapi.placebo
+            && std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt")
+            && *self
+                .vulkan_ready
+                .get_or_init(|| hardware::vulkan_usable(&self.config.ffmpeg))
+                .await
+        {
+            hardware::Profile::Radeon
+        } else {
+            hardware::Profile::Generic
+        };
         let mut accel = hardware::Accel {
             qsv,
-            b50: std::env::var("QSV_PROFILE").as_deref() == Ok("b50"),
-            // Every QSV plan and its retry ladder stay on QSV/CPU. Probing an
-            // unused VAAPI tone mapper adds another media process to first
-            // playback without affecting its selected pipeline.
-            vaapi: if qsv {
-                hardware::Vaapi::default()
-            } else {
-                self.vaapi_available().await
-            },
+            profile,
+            vaapi,
         };
         // A VAAPI pipeline that failed on a real stream is not retried for the
         // process lifetime: the startup probe's claim is overridden by the
@@ -280,10 +298,17 @@ impl PlaybackManager {
         }
     }
 
-    /// Where HDR10/HLG sources are tone mapped: the Intel VPP, Vulkan
-    /// (libplacebo), or the CPU.
+    /// Device capability only. The playback trace records the final mapper after retries.
     pub fn tone_mapping_status(&self) -> &'static str {
         if self.qsv_ready.get() == Some(&true) {
+            if std::env::var("QSV_PROFILE").as_deref() == Ok("b50")
+                && self
+                    .filters
+                    .get()
+                    .is_some_and(|filters| filters.contains("libplacebo"))
+            {
+                return "libplacebo";
+            }
             return "software";
         }
         if self.vaapi_path().is_none() {
