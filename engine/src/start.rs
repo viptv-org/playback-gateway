@@ -318,6 +318,7 @@ impl PlaybackManager {
                         capability,
                         dir: PathBuf::new(),
                         child: None,
+                        diagnostics: None,
                         touched: Instant::now(),
                         stable_target_duration: false,
                         target_duration: None,
@@ -674,6 +675,7 @@ impl PlaybackManager {
                                 capability,
                                 dir: PathBuf::new(),
                                 child: None,
+                                diagnostics: None,
                                 touched: Instant::now(),
                                 stable_target_duration: false,
                                 target_duration: None,
@@ -1069,6 +1071,7 @@ impl PlaybackManager {
                 capability: capability.clone(),
                 dir: dir.clone(),
                 child: None,
+                diagnostics: None,
                 touched: Instant::now(),
                 stable_target_duration: true,
                 target_duration: (copy_video && !live).then_some(HLS_COPIED_VOD_TARGET_DURATION),
@@ -1151,7 +1154,13 @@ impl PlaybackManager {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+                cmd.args([
+                    "-hide_banner",
+                    "-loglevel",
+                    if continuous_output { "error" } else { "warning" },
+                    "-nostdin",
+                    "-y",
+                ]);
                 let shared_captions = session
                     .ingest
                     .as_ref()
@@ -1547,10 +1556,12 @@ impl PlaybackManager {
                     "index.m3u8"
                 }));
                 let mut output_changes = output_changes::OutputChanges::new(&dir);
-                session.child = Some(
-                    cmd.spawn()
-                        .map_err(|_| "Playback engine unavailable".to_owned())?,
-                );
+                let mut child = cmd
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|_| "Playback engine unavailable".to_owned())?;
+                session.diagnostics = failure::StderrTail::attach(&mut child);
+                session.child = Some(child);
                 session.upstream = session
                     .ingest
                     .is_none()
@@ -1577,7 +1588,17 @@ impl PlaybackManager {
                             if let Some(child) = session.child.as_mut() {
                                 if let Ok(Some(status)) = child.try_wait() {
                                     if !status.success() {
-                                        tracing::warn!(exit_code = ?status.code(), "Playback engine startup failed");
+                                        let reason = match session.diagnostics.as_mut() {
+                                            Some(tail) => tail.reason().await,
+                                            None => failure::classify(b""),
+                                        };
+                                        tracing::warn!(
+                                            exit_code = ?status.code(),
+                                            exit_meaning = failure::exit_meaning(status.code()),
+                                            reason = reason.category,
+                                            detail = %reason.detail,
+                                            "Playback engine startup failed"
+                                        );
                                         return false;
                                     }
                                     return if shared_captions {
@@ -1645,6 +1666,7 @@ impl PlaybackManager {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                     }
+                    session.diagnostics.take();
                     session.upstream.take();
                     // A failed attempt may have emitted a partial playlist. Never reuse it.
                     tokio::fs::remove_dir_all(&dir)

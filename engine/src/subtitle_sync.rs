@@ -421,6 +421,7 @@ mod fixture_tests {
                 capability: "private".into(),
                 dir: dir.clone(),
                 child: None,
+                diagnostics: None,
                 touched: Instant::now(),
                 stable_target_duration: false,
                 target_duration: None,
