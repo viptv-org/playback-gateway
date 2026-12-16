@@ -35,15 +35,23 @@ pub(super) fn copied_segmentation(browser: bool, live: bool, fmp4_hls: bool) -> 
 }
 
 pub(super) fn vaapi_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
+    gpu_video_args(gop, force_key_frames, "h264_vaapi", "VBR")
+}
+
+pub(super) fn vulkan_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
+    gpu_video_args(gop, force_key_frames, "h264_vulkan", "vbr")
+}
+
+fn gpu_video_args(gop: &str, force_key_frames: &str, encoder: &str, rate: &str) -> Vec<String> {
     [
         "-c:v",
-        "h264_vaapi",
+        encoder,
         "-profile:v",
         "main",
         "-level:v",
         "4",
         "-rc_mode",
-        "VBR",
+        rate,
         "-b:v",
         "4000k",
         "-maxrate",
@@ -1122,11 +1130,17 @@ impl PlaybackManager {
                 pipeline = hardware::Pipeline::QsvEncode;
             }
             let tone_map = hardware::tone_map(accel.vaapi, hdr_transfer);
-            let pq_lut = if pipeline == hardware::Pipeline::QsvDecode
-                && hdr_transfer == Some("smpte2084")
-                && if accel.b50 { placebo_available } else { lut3d_available }
-            {
-                hardware::ensure_pq_mobius_lut(&root).await
+            let use_lut = match pipeline {
+                hardware::Pipeline::Vulkan => true,
+                hardware::Pipeline::QsvDecode => match accel.profile {
+                    hardware::Profile::B50 => placebo_available,
+                    hardware::Profile::Uhd630 => lut3d_available,
+                    _ => lut3d_available && hdr_transfer == Some("smpte2084"),
+                },
+                _ => false,
+            };
+            let lut = if let Some(transfer) = hdr_transfer.filter(|_| use_lut) {
+                hardware::ensure_mobius_lut(&root, transfer).await
             } else {
                 None
             };
@@ -1145,7 +1159,9 @@ impl PlaybackManager {
                 if shared_captions {
                     cmd.arg("-copyts");
                 }
-                if pipeline.vaapi() {
+                if pipeline == hardware::Pipeline::Vulkan {
+                    cmd.args(hardware::VULKAN_INPUT);
+                } else if pipeline.vaapi() {
                     hardware::vaapi_device_args(
                         &mut cmd,
                         self.vaapi_path().expect("validated device"),
@@ -1256,6 +1272,9 @@ impl PlaybackManager {
                 "expr:gte(t,if(eq(n_forced,0),0,{HLS_INITIAL_SEGMENT_SECONDS}+(n_forced-1)*{HLS_SEGMENT_SECONDS}))"
             );
                     let filter = match pipeline {
+                        hardware::Pipeline::Vulkan => hardware::vulkan_filter(
+                            probe.video()?, width, height, lut.as_deref(),
+                        ),
                         hardware::Pipeline::QsvDecode => {
                             if hdr {
                                 hardware::qsv_hdr_filter(
@@ -1263,8 +1282,8 @@ impl PlaybackManager {
                                     width,
                                     height,
                                     hdr_transfer,
-                                    pq_lut.as_deref(),
-                                    accel.b50,
+                                    lut.as_deref(),
+                                    accel.profile,
                                 )
                             } else {
                                 hardware::scale(probe.video()?, width, height)
@@ -1308,7 +1327,9 @@ impl PlaybackManager {
                             "tv",
                         ]);
                     }
-                    if pipeline.vaapi() {
+                    if pipeline == hardware::Pipeline::Vulkan {
+                        cmd.args(vulkan_video_args(&gop, &force_key_frames));
+                    } else if pipeline.vaapi() {
                         cmd.args(vaapi_video_args(&gop, &force_key_frames));
                     } else if pipeline.accelerated() {
                         cmd.args(qsv_video_args(&gop, &force_key_frames));
@@ -1649,10 +1670,14 @@ impl PlaybackManager {
                 engine_ready_ms,
                 encoder = pipeline.encoder(),
                 pipeline = ?pipeline,
-                tone_map = ?if pipeline.vaapi() {
+                tone_map = ?if pipeline == hardware::Pipeline::Vulkan
+                    || (pipeline == hardware::Pipeline::QsvDecode
+                        && accel.profile == hardware::Profile::B50 && lut.is_some()) {
+                    Some(hardware::ToneMap::Placebo)
+                } else if pipeline.vaapi() {
                     tone_map
                 } else {
-                    hdr.then_some(hardware::ToneMap::Software)
+                    (hdr && !copy_video).then_some(hardware::ToneMap::Software)
                 },
                 live,
                 video_mode = if copy_video { "copy" } else { "encode" },

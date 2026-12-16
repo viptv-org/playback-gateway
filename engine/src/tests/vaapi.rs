@@ -437,14 +437,21 @@ async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
         .unwrap();
     assert_eq!(response.video_mode, "encode");
     let attempts = std::fs::read_to_string(wrapper.with_extension("sh.attempts")).unwrap();
-    // The filter inspection is not a playback attempt.
+    // Exclude device probes using the embedded bitstream.
     let attempts = attempts
         .lines()
-        .filter(|line| line.contains(" -i "))
+        .filter(|line| line.contains(" -i ") && !line.contains(" -i pipe:0"))
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(attempts.lines().count(), 1, "no fallback: {attempts}");
-    assert!(attempts.contains("-c:v h264_vaapi"));
+    if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt") {
+        assert!(attempts.contains("-c:v h264_vulkan"), "{attempts}");
+        assert!(attempts.contains("-hwaccel vulkan"));
+        assert!(attempts.contains("lut_type=normalized"));
+        assert!(!attempts.contains("hwdownload"));
+    } else {
+        assert!(attempts.contains("-c:v h264_vaapi"));
+    }
     assert!(
         attempts.contains("tonemap_vaapi") || attempts.contains("libplacebo"),
         "{attempts}"

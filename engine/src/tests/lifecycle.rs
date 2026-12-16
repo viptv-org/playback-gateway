@@ -1114,6 +1114,7 @@ fn hardware_encoders_force_closed_gops_without_scene_change_idr_drift() {
     }
     for args in [
         crate::start::vaapi_video_args("60", "expr:gte(t,0)"),
+        crate::start::vulkan_video_args("60", "expr:gte(t,0)"),
         crate::start::qsv_video_args("60", "expr:gte(t,0)"),
     ] {
         assert_eq!(value_after(&args, "-sc_threshold"), Some("0"), "{args:?}");

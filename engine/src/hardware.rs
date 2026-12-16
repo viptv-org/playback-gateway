@@ -27,6 +27,7 @@ pub(super) fn hdr_output_filter(filter: String) -> String {
 pub(super) enum Pipeline {
     Copy,
     QsvDecode,
+    Vulkan,
     QsvEncode,
     /// VAAPI decode, scale (and HDR10 tone mapping) and H.264 encode: decoded
     /// frames never leave the GPU.
@@ -40,6 +41,7 @@ impl Pipeline {
     pub(super) fn encoder(self) -> &'static str {
         match self {
             Self::Copy => "copy",
+            Self::Vulkan => "h264_vulkan",
             Self::QsvDecode | Self::QsvEncode => "h264_qsv",
             Self::VaapiDecode | Self::VaapiEncode => "h264_vaapi",
             Self::Software => "libx264",
@@ -53,6 +55,7 @@ impl Pipeline {
     /// final rung. Without Quick Sync the historical ladder is kept.
     pub(super) fn fallback(self, qsv_available: bool) -> Option<Self> {
         match self {
+            Self::Vulkan => Some(Self::VaapiEncode),
             Self::QsvDecode => Some(Self::QsvEncode),
             Self::VaapiDecode | Self::VaapiEncode if qsv_available => Some(Self::QsvDecode),
             Self::VaapiDecode => Some(Self::VaapiEncode),
@@ -63,7 +66,11 @@ impl Pipeline {
     pub(super) fn accelerated(self) -> bool {
         matches!(
             self,
-            Self::QsvDecode | Self::QsvEncode | Self::VaapiDecode | Self::VaapiEncode
+            Self::Vulkan
+                | Self::QsvDecode
+                | Self::QsvEncode
+                | Self::VaapiDecode
+                | Self::VaapiEncode
         )
     }
     pub(super) fn vaapi(self) -> bool {
@@ -83,10 +90,19 @@ pub(super) struct Vaapi {
     pub(super) placebo: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Profile {
+    #[default]
+    Generic,
+    B50,
+    Uhd630,
+    Radeon,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Accel {
     pub(super) qsv: bool,
-    pub(super) b50: bool,
+    pub(super) profile: Profile,
     pub(super) vaapi: Vaapi,
 }
 
@@ -111,12 +127,12 @@ pub(super) fn tone_map(vaapi: Vaapi, hdr: Option<&str>) -> Option<ToneMap> {
     })
 }
 
-fn hardware_decodable(video: &ProbeStream, interlaced: bool, b50: bool) -> bool {
+fn hardware_decodable(video: &ProbeStream, interlaced: bool, extended: bool) -> bool {
     !interlaced
         && (matches!(
             (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
             (Some("h264"), Some("yuv420p")) | (Some("hevc"), Some("yuv420p" | "yuv420p10le"))
-        ) || b50
+        ) || extended
             && matches!(
                 (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
                 (Some("av1" | "vp9"), Some("yuv420p" | "yuv420p10le"))
@@ -140,16 +156,21 @@ pub(super) fn plan(
     if copy {
         return Pipeline::Copy;
     }
-    let decodable = hardware_decodable(video, interlaced, accel.qsv && accel.b50);
+    let radeon = accel.profile == Profile::Radeon && accel.vaapi.encode && !accel.qsv;
+    let decodable = hardware_decodable(
+        video,
+        interlaced,
+        radeon || (accel.qsv && accel.profile == Profile::B50),
+    );
+    if radeon
+        && accel.vaapi.placebo
+        && decodable
+        && hdr.is_some()
+        && matches!(video.codec_name.as_deref(), Some("hevc" | "av1"))
+    {
+        return Pipeline::Vulkan;
+    }
     if hdr.is_some() {
-        // CPU tone mapping of 4K HDR runs below realtime on a 6-core host;
-        // VPP is retained for VAAPI-only hosts. On a QSV host keep the existing
-        // CPU Mobius tone mapper: a real 4K PQ comparison measured only 27dB
-        // PSNR for VPP versus 48dB for QSV decode with the unchanged CPU filter.
-        // With QSV proven, decode compatible HDR on the GPU as well. Only
-        // download for the unchanged CPU tone mapper, then upload the smaller
-        // SDR frames for encoding. On a measured 4K grain-heavy HDR source this
-        // removed ~42% of CPU work versus software HEVC decode.
         match tone_map(accel.vaapi, hdr) {
             Some(ToneMap::Vpp) if decodable && !accel.qsv => return Pipeline::VaapiDecode,
             Some(ToneMap::Vpp) if !accel.qsv => return Pipeline::VaapiEncode,
@@ -193,20 +214,28 @@ pub(super) fn device_args(cmd: &mut Command, device: &std::path::Path) {
         .args(["-filter_hw_device", "viptv"]);
 }
 
-pub(super) async fn ensure_pq_mobius_lut(root: &std::path::Path) -> Option<PathBuf> {
+pub(super) async fn ensure_mobius_lut(root: &std::path::Path, transfer: &str) -> Option<PathBuf> {
+    let (name, data): (&str, &[u8]) = match transfer {
+        "smpte2084" => (PQ_MOBIUS_LUT_NAME, PQ_MOBIUS_LUT),
+        "arib-std-b67" => (
+            "hlg-mobius-33.cube",
+            include_bytes!("../assets/hlg-mobius-33.cube"),
+        ),
+        _ => return None,
+    };
     let dir = root.join(".luts");
     tokio::fs::create_dir_all(&dir).await.ok()?;
-    let path = dir.join(PQ_MOBIUS_LUT_NAME);
+    let path = dir.join(name);
     if tokio::fs::metadata(&path)
         .await
         .ok()
-        .is_some_and(|meta| meta.len() == PQ_MOBIUS_LUT.len() as u64)
-        && tokio::fs::read(&path).await.ok().as_deref() == Some(PQ_MOBIUS_LUT)
+        .is_some_and(|meta| meta.len() == data.len() as u64)
+        && tokio::fs::read(&path).await.ok().as_deref() == Some(data)
     {
         return Some(path);
     }
-    let tmp = dir.join(format!("{PQ_MOBIUS_LUT_NAME}.{}.tmp", Uuid::new_v4()));
-    if tokio::fs::write(&tmp, PQ_MOBIUS_LUT).await.is_err() {
+    let tmp = dir.join(format!("{name}.{}.tmp", Uuid::new_v4()));
+    if tokio::fs::write(&tmp, data).await.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
         return None;
     }
@@ -231,13 +260,53 @@ fn escape_filter_path(path: &std::path::Path) -> Option<String> {
     Some(escaped)
 }
 
+pub(super) const VULKAN_INPUT: &[&str] = &[
+    "-init_hw_device",
+    "vulkan=viptv:7900 XT",
+    "-filter_hw_device",
+    "viptv",
+    "-hwaccel",
+    "vulkan",
+    "-hwaccel_device",
+    "viptv",
+    "-hwaccel_output_format",
+    "vulkan",
+];
+
+pub(super) async fn vulkan_usable(ffmpeg: &std::path::Path) -> bool {
+    let mut args = VULKAN_INPUT.to_vec();
+    args.extend(["-f", "hevc", "-i", "pipe:0", "-vf",
+        "libplacebo=format=nv12:tonemapping=bt.2390:color_trc=bt709:color_primaries=bt709:colorspace=bt709",
+        "-c:v", "h264_vulkan", "-profile:v", "main", "-level:v", "4", "-rc_mode", "vbr",
+        "-b:v", "4000k", "-maxrate", "5000k", "-bufsize", "10000k", "-bf", "0", "-f", "null", "-"]);
+    probe(ffmpeg, &args, Some(HDR10_PROBE)).await
+}
+
+fn placebo_lut(w: u32, h: u32, escaped: &str) -> String {
+    // The LUT does both transfers, so suppress libplacebo's automatic second tone map.
+    format!("setparams=color_trc=bt709:color_primaries=bt709,sidedata=mode=delete,libplacebo=w={w}:h={h}:format=nv12:lut='{escaped}':lut_type=normalized:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709:peak_detect=0,setsar=1")
+}
+
+pub(super) fn vulkan_filter(
+    video: &ProbeStream,
+    width: u32,
+    height: u32,
+    lut: Option<&std::path::Path>,
+) -> String {
+    let (w, h) = fit(video, width, height);
+    match lut.and_then(escape_filter_path) {
+        Some(path) => placebo_lut(w,h,&path),
+        None => format!("libplacebo=w={w}:h={h}:format=nv12:tonemapping=bt.2390:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,setsar=1"),
+    }
+}
+
 pub(super) fn qsv_hdr_filter(
     video: &ProbeStream,
     width: u32,
     height: u32,
     hdr_transfer: Option<&str>,
     lut_path: Option<&std::path::Path>,
-    b50: bool,
+    profile: Profile,
 ) -> String {
     let (w, h) = fit(video, width, height);
     let format = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
@@ -245,13 +314,19 @@ pub(super) fn qsv_hdr_filter(
     } else {
         "nv12"
     };
-    if hdr_transfer == Some("smpte2084") {
+    if hdr_transfer == Some("smpte2084")
+        || (hdr_transfer == Some("arib-std-b67") && profile != Profile::Generic)
+    {
         if let Some(escaped) = lut_path.and_then(escape_filter_path) {
-            if b50 {
-                // The LUT does both transfers, so suppress libplacebo's automatic second tone map.
+            let scaled = format!("vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format}");
+            if profile == Profile::B50 {
                 return format!(
-                    "vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format},setparams=color_trc=bt709:color_primaries=bt709,sidedata=mode=delete,libplacebo=w={w}:h={h}:format=nv12:lut='{escaped}':lut_type=normalized:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709:peak_detect=0,setsar=1,hwupload=extra_hw_frames=64"
+                    "{scaled},{},hwupload=extra_hw_frames=64",
+                    placebo_lut(w, h, &escaped)
                 );
+            }
+            if profile == Profile::Uhd630 && hdr_transfer == Some("arib-std-b67") {
+                return format!("{scaled},scale=in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64");
             }
             return format!(
                 "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
@@ -501,7 +576,7 @@ mod tests {
     }
     const QSV: Accel = Accel {
         qsv: true,
-        b50: false,
+        profile: Profile::Generic,
         vaapi: Vaapi {
             encode: false,
             tonemap: false,
@@ -510,8 +585,67 @@ mod tests {
     };
 
     #[test]
+    fn radeon_hdr_keeps_video_on_device_and_retries_through_vaapi() {
+        let accel = Accel {
+            profile: Profile::Radeon,
+            vaapi: Vaapi {
+                encode: true,
+                placebo: true,
+                tonemap: false,
+            },
+            ..Default::default()
+        };
+        let video = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        for hdr in [Some("smpte2084"), Some("arib-std-b67")] {
+            assert_eq!(plan(true, accel, &video, hdr, false), Pipeline::Copy);
+            assert_eq!(plan(false, accel, &video, hdr, true), Pipeline::VaapiEncode);
+            let pipeline = plan(false, accel, &video, hdr, false);
+            assert_eq!(pipeline.encoder(), "h264_vulkan");
+            assert_eq!(pipeline.fallback(false), Some(Pipeline::VaapiEncode));
+        }
+        assert_eq!(
+            plan(false, accel, &video, None, false),
+            Pipeline::VaapiDecode
+        );
+    }
+
+    #[tokio::test]
+    async fn hlg_uses_its_own_curve_on_qualified_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let lut = ensure_mobius_lut(root.path(), "arib-std-b67")
+            .await
+            .unwrap();
+        assert_ne!(tokio::fs::read(&lut).await.unwrap(), PQ_MOBIUS_LUT);
+        let video = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        for (profile, expected) in [
+            (Profile::B50, "libplacebo="),
+            (Profile::Uhd630, "lut3d="),
+            (Profile::Generic, "zscale="),
+        ] {
+            let filter = qsv_hdr_filter(
+                &video,
+                1920,
+                1080,
+                Some("arib-std-b67"),
+                Some(&lut),
+                profile,
+            );
+            assert!(filter.contains(expected));
+            assert!(!filter.contains("pq-mobius"));
+            assert_eq!(filter.contains("hlg-mobius"), profile != Profile::Generic);
+        }
+    }
+
+    #[test]
     fn b50_extended_decode_is_opt_in_and_keeps_fallbacks() {
-        let b50 = Accel { b50: true, ..QSV };
+        let b50 = Accel {
+            profile: Profile::B50,
+            ..QSV
+        };
         for codec in ["av1", "vp9"] {
             for pixel in ["yuv420p", "yuv420p10le"] {
                 let video = stream(
@@ -543,7 +677,7 @@ mod tests {
             1080,
             Some("smpte2084"),
             Some(lut),
-            false,
+            Profile::Generic,
         );
         assert_eq!(
             pq_lut,
@@ -552,7 +686,14 @@ mod tests {
         assert_eq!(pq_lut.matches("hwdownload").count(), 1);
         assert_eq!(pq_lut.matches("hwupload").count(), 1);
 
-        let b50 = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut), true);
+        let b50 = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("smpte2084"),
+            Some(lut),
+            Profile::B50,
+        );
         assert!(b50.starts_with(
             "vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,"
         ));
@@ -560,7 +701,14 @@ mod tests {
         assert!(b50.contains(":lut_type=normalized:"));
         assert!(b50.ends_with("hwupload=extra_hw_frames=64"));
         assert!(!b50.contains("bgra"));
-        let without_lut = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), None, true);
+        let without_lut = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("smpte2084"),
+            None,
+            Profile::B50,
+        );
         assert!(without_lut.contains("tonemap=tonemap=mobius"));
 
         let hlg = qsv_hdr_filter(
@@ -569,7 +717,7 @@ mod tests {
             1080,
             Some("arib-std-b67"),
             Some(lut),
-            false,
+            Profile::Generic,
         );
         assert_eq!(
             hlg,
@@ -580,7 +728,14 @@ mod tests {
             let video = stream(
                 serde_json::json!({"codec_name":"hevc","pix_fmt":pix_fmt,"width":3840,"height":2160}),
             );
-            let filter = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), None, false);
+            let filter = qsv_hdr_filter(
+                &video,
+                1920,
+                1080,
+                Some("smpte2084"),
+                None,
+                Profile::Generic,
+            );
             assert_eq!(
                 filter,
                 format!("vpp_qsv=w=1920:h=1080:format={download}:scale_mode=low_power,hwdownload,format={download},zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64")
@@ -593,7 +748,7 @@ mod tests {
     #[tokio::test]
     async fn pq_mobius_lut_materializes_atomically_and_repairs_corruption() {
         let root = tempfile::tempdir().unwrap();
-        let path = ensure_pq_mobius_lut(root.path()).await.unwrap();
+        let path = ensure_mobius_lut(root.path(), "smpte2084").await.unwrap();
         assert_eq!(path, root.path().join(".luts").join("pq-mobius-33.cube"));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), PQ_MOBIUS_LUT);
         let digest: String = Sha256::digest(PQ_MOBIUS_LUT)
@@ -605,7 +760,7 @@ mod tests {
             "8473f182d50b792f5f9301de41e1872717f2ff69f9436faf16b3169959a60af5"
         );
         tokio::fs::write(&path, b"corrupted").await.unwrap();
-        let repaired = ensure_pq_mobius_lut(root.path()).await.unwrap();
+        let repaired = ensure_mobius_lut(root.path(), "smpte2084").await.unwrap();
         assert_eq!(repaired, path);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), PQ_MOBIUS_LUT);
     }
@@ -663,7 +818,7 @@ mod tests {
     fn quick_sync_hosts_decode_hdr_in_hardware_and_preserve_tone_mapping() {
         let accel = Accel {
             qsv: true,
-            b50: false,
+            profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: false,
                 tonemap: true,
@@ -710,7 +865,7 @@ mod tests {
         // A sole-VAAPI host (no Quick Sync) still plans HDR10 on the VPP.
         let vaapi_only = Accel {
             qsv: false,
-            b50: false,
+            profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
                 tonemap: true,
@@ -755,7 +910,7 @@ mod tests {
     fn vaapi_hosts_transcode_on_the_gpu_with_vulkan_tone_mapping() {
         let accel = Accel {
             qsv: false,
-            b50: false,
+            profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
                 tonemap: false,
@@ -836,7 +991,7 @@ mod tests {
                 false,
                 Accel {
                     qsv: false,
-                    b50: false,
+                    profile: Profile::Generic,
                     vaapi: Vaapi {
                         encode: true,
                         tonemap: false,
