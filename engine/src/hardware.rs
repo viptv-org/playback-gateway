@@ -249,7 +249,7 @@ pub(super) fn qsv_hdr_filter(
                 } else {
                     "nv12"
                 };
-                format!("format={pixel}:scale_mode=low_power,hwdownload,format={pixel},scale=in_color_matrix=bt2020:in_range=tv:out_range=pc,format=bgra")
+                format!("format={pixel}:scale_mode=low_power,hwdownload,format={pixel},scale=in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra")
             } else {
                 "format=bgra:scale_mode=low_power,hwdownload,format=bgra".to_owned()
             };
