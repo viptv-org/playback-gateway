@@ -35,6 +35,10 @@ mod header_tests;
 #[path = "workers_security_tests.rs"]
 mod security_tests;
 
+#[cfg(all(test, unix))]
+#[path = "workers_live_burst_tests.rs"]
+mod live_burst_tests;
+
 #[path = "workers_captions.rs"]
 mod captions;
 
