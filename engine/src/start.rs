@@ -1262,6 +1262,7 @@ impl PlaybackManager {
                                     height,
                                     hdr_transfer,
                                     pq_lut.as_deref(),
+                                    accel.b50,
                                 )
                             } else {
                                 hardware::scale(probe.video()?, width, height)

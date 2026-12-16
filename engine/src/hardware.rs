@@ -111,7 +111,6 @@ pub(super) fn tone_map(vaapi: Vaapi, hdr: Option<&str>) -> Option<ToneMap> {
     })
 }
 
-/// Keep conservative geometry and chroma limits even on modern Intel devices.
 fn hardware_decodable(video: &ProbeStream, interlaced: bool, b50: bool) -> bool {
     !interlaced
         && (matches!(
@@ -238,12 +237,25 @@ pub(super) fn qsv_hdr_filter(
     height: u32,
     hdr_transfer: Option<&str>,
     lut_path: Option<&std::path::Path>,
+    b50: bool,
 ) -> String {
     let (w, h) = fit(video, width, height);
     if hdr_transfer == Some("smpte2084") {
         if let Some(escaped) = lut_path.and_then(escape_filter_path) {
+            // B50 VPP conversion to BGRA stalled at 0.1x on 4K PQ. Download
+            // the scaled YUV frame and convert on the CPU before the same LUT.
+            let download = if b50 {
+                let pixel = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
+                    "p010le"
+                } else {
+                    "nv12"
+                };
+                format!("format={pixel}:scale_mode=low_power,hwdownload,format={pixel},scale=in_color_matrix=bt2020:in_range=tv:out_range=pc,format=bgra")
+            } else {
+                "format=bgra:scale_mode=low_power,hwdownload,format=bgra".to_owned()
+            };
             return format!(
-                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+                "vpp_qsv=w={w}:h={h}:{download},lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
             );
         }
     }
@@ -531,7 +543,14 @@ mod tests {
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":1600}),
         );
         let lut = std::path::Path::new("/tmp/a:b'c\\d/pq-mobius-33.cube");
-        let pq_lut = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut));
+        let pq_lut = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("smpte2084"),
+            Some(lut),
+            false,
+        );
         assert_eq!(
             pq_lut,
             r"vpp_qsv=w=1920:h=800:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='/tmp/a\:b'\\\''c\\d/pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
@@ -539,7 +558,21 @@ mod tests {
         assert_eq!(pq_lut.matches("hwdownload").count(), 1);
         assert_eq!(pq_lut.matches("hwupload").count(), 1);
 
-        let hlg = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("arib-std-b67"), Some(lut));
+        let b50 = qsv_hdr_filter(&video_10bit, 1920, 1080, Some("smpte2084"), Some(lut), true);
+        assert!(b50.starts_with("vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,scale="));
+        assert_eq!(
+            b50.split_once("lut3d=").unwrap().1,
+            pq_lut.split_once("lut3d=").unwrap().1
+        );
+
+        let hlg = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("arib-std-b67"),
+            Some(lut),
+            false,
+        );
         assert_eq!(
             hlg,
             "vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64"
@@ -549,7 +582,7 @@ mod tests {
             let video = stream(
                 serde_json::json!({"codec_name":"hevc","pix_fmt":pix_fmt,"width":3840,"height":2160}),
             );
-            let filter = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), None);
+            let filter = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), None, false);
             assert_eq!(
                 filter,
                 format!("vpp_qsv=w=1920:h=1080:format={download}:scale_mode=low_power,hwdownload,format={download},zscale=transfer=linear:npl=100:primaries=bt709:dither=none,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited:dither=ordered,format=nv12,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64")

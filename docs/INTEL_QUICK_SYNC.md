@@ -90,3 +90,10 @@ These hybrid paths spend CPU time on color processing. Copy stays first.
 A decoder failure retries with CPU decode and QSV encode. The final software
 path uses libx264 with runtime CPU dispatch. Omit both devices for a CPU-only
 installation. No host-specific CPU instruction set is required by the binary.
+
+On the B50, direct VPP conversion from 4K PQ to BGRA measured about 0.1x
+real time with the 26.1.2 driver. Scale to the target size on QSV first,
+download P010 for Main10, convert limited-range BT.2020 to RGB on the CPU,
+apply the existing Mobius LUT and return the SDR frame to QSV for encoding.
+A 90-frame generated 4K30 PQ to 1080p run reached 2.14x on the 285HX.
+This short filter measurement is not a concurrent-stream capacity rating.
