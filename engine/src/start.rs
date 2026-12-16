@@ -771,9 +771,11 @@ impl PlaybackManager {
         // A GPU tone mapper replaces only the HDR step; deinterlacing stays on the CPU.
         let mut deinterlace = None;
         let mut lut3d_available = false;
+        let mut placebo_available = false;
         if !receiver_copy && (deinterlace_needed || hdr) {
             let filters = self.available_filters().await?;
             lut3d_available = filters.contains("lut3d");
+            placebo_available = filters.contains("libplacebo");
             if deinterlace_needed {
                 let filter = if filters.contains("bwdif") {
                     "bwdif"
@@ -1122,7 +1124,7 @@ impl PlaybackManager {
             let tone_map = hardware::tone_map(accel.vaapi, hdr_transfer);
             let pq_lut = if pipeline == hardware::Pipeline::QsvDecode
                 && hdr_transfer == Some("smpte2084")
-                && lut3d_available
+                && if accel.b50 { placebo_available } else { lut3d_available }
             {
                 hardware::ensure_pq_mobius_lut(&root).await
             } else {

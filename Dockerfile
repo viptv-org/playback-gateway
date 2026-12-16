@@ -13,7 +13,9 @@ RUN CARGO_BUILD_JOBS=1 cargo build --release --locked -p playback-gateway
 
 FROM ${MEDIA_BASE} AS media-build
 ARG FFMPEG_VERSION=9.0.2
+ARG VULKAN=0
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    $(if [ "$VULKAN" = 1 ]; then echo libvulkan-dev libplacebo-dev; fi) \
     build-essential pkg-config nasm curl ca-certificates gnupg xz-utils \
     libgnutls28-dev libx264-dev libzimg-dev libva-dev libdrm-dev libvpl-dev libxml2-dev libdav1d-dev \
     && apt-get clean
@@ -25,13 +27,16 @@ RUN curl --fail --silent --show-error --location https://ffmpeg.org/ffmpeg-devel
     && gpg --batch --status-fd=1 --verify ffmpeg.tar.xz.asc ffmpeg.tar.xz | grep 'VALIDSIG FCF986EA15E6E293A5644F10B4322F04D67658D8 ' \
     && tar -xf ffmpeg.tar.xz --strip-components=1 \
     && ./configure --prefix=/opt/ffmpeg --disable-debug --disable-doc --disable-ffplay \
+       $(if [ "$VULKAN" = 1 ]; then echo --enable-vulkan --enable-libplacebo; fi) \
        --disable-autodetect --enable-gpl --enable-gnutls --enable-libx264 --enable-libzimg \
        --enable-vaapi --enable-libdrm --enable-libvpl --enable-libxml2 --enable-libdav1d \
     && make -j4 && make install
 
 FROM ${MEDIA_BASE}
+ARG VULKAN=0
 ARG MEDIA_PACKAGES="libx264-164 libxml2 intel-media-va-driver"
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    $(if [ "$VULKAN" = 1 ]; then echo libplacebo360 libvulkan1 mesa-vulkan-drivers; fi) \
     ca-certificates curl libgnutls30t64 libzimg2 libva2 libva-drm2 libdrm2 libvpl2 libdav1d7 \
     mesa-va-drivers ${MEDIA_PACKAGES} \
     && apt-get clean \
