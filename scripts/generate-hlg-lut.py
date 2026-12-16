@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Generate the gateway's 33-point HLG to SDR Mobius color transform."""
 import array
 import subprocess
 

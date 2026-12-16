@@ -298,8 +298,7 @@ impl PlaybackManager {
         }
     }
 
-    /// Where HDR10/HLG sources are tone mapped: the Intel VPP, Vulkan
-    /// (libplacebo), or the CPU.
+    /// Device capability only. The playback trace records the final mapper after retries.
     pub fn tone_mapping_status(&self) -> &'static str {
         if self.qsv_ready.get() == Some(&true) {
             if std::env::var("QSV_PROFILE").as_deref() == Ok("b50")

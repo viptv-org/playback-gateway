@@ -85,8 +85,7 @@ render node only. The profile opts a working Quick Sync encoder into AV1 and
 VP9 hardware decoding for progressive square-pixel 4:2:0 8/10-bit sources up
 to 4096 by 2304. Run generated samples through av1_qsv and vp9_qsv before
 enabling the profile. Interlacing and unsupported formats keep CPU filters
-and GPU encoding. PQ uses the existing Mobius LUT, HLG uses zscale and Mobius.
-HLG uses CPU color processing. Copy stays first.
+and GPU encoding. PQ and HLG each use their own Mobius LUT. Copy stays first.
 A decoder failure retries with CPU decode and QSV encode. The final software
 path uses libx264 with runtime CPU dispatch. Omit both devices for a CPU-only
 installation. No host-specific CPU instruction set is required by the binary.
@@ -94,8 +93,8 @@ installation. No host-specific CPU instruction set is required by the binary.
 On B50 the QSV scaler reduces the frame before transfer to Vulkan via host
 memory. Libplacebo applies the normalized Mobius LUT and returns NV12 to
 QSV. This avoids both the B50 BGRA conversion stall and chroma clipping
-on the return from BGRA. Without libplacebo or the LUT, PQ uses the same
-software tone mapper as HLG. If the Vulkan process fails during startup
+on the return from BGRA. Without libplacebo or the matching LUT, QSV uses
+the zscale and Mobius software filters. If the Vulkan process fails during startup
 the existing QSV encode retry retains GPU encoding.
 
 For a color check, compare six decoded frames of 4K30 limited-range BT.2020
@@ -105,3 +104,18 @@ to 255. On a 1000-nit test chart, the Vulkan path produced over 32 dB
 on each chroma plane and 135 fps over 600 frames on the B50. These figures
 are synthetic single-stream measurements. Check Vulkan device selection
 in FFmpeg verbose output and exclude software devices from qualification.
+
+## Core i5-9500 and UHD 630
+
+Use the legacy Intel image, map the render device and set
+`QSV_PROFILE=uhd630`. PQ retains Quick Sync scaling to BGRA and CPU
+tetrahedral interpolation. For HLG, Quick Sync scales to the destination
+size and the CPU converts the downloaded frame through the HLG LUT to
+limited-range BT.709 NV12. Both paths encode with Quick Sync. Unset the
+profile to keep generic HLG processing. Generate the HLG cube with
+`python3 scripts/generate-hlg-lut.py` using FFmpeg with zscale and tonemap.
+
+On a generated 4K30 Main10 chart scaled to 1080p, 300 HLG frames took
+5.48 seconds with the UHD profile and 6.98 seconds with generic zscale.
+PQ reached 77 fps. Compare decoded colors as well as throughput. A device
+can accept the QSV tone-map flag while emitting unconverted PQ levels.
