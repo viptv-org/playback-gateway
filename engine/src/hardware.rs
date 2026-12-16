@@ -29,6 +29,7 @@ pub(super) enum Pipeline {
     QsvDecode,
     QsvOpenCl,
     Vulkan,
+    VulkanUpload,
     QsvEncode,
     /// VAAPI decode, scale (and HDR10 tone mapping) and H.264 encode: decoded
     /// frames never leave the GPU.
@@ -42,7 +43,7 @@ impl Pipeline {
     pub(super) fn encoder(self) -> &'static str {
         match self {
             Self::Copy => "copy",
-            Self::Vulkan => "h264_vulkan",
+            Self::Vulkan | Self::VulkanUpload => "h264_vulkan",
             Self::QsvOpenCl | Self::QsvDecode | Self::QsvEncode => "h264_qsv",
             Self::VaapiDecode | Self::VaapiEncode => "h264_vaapi",
             Self::Software => "libx264",
@@ -57,6 +58,7 @@ impl Pipeline {
     pub(super) fn fallback(self, qsv_available: bool) -> Option<Self> {
         match self {
             Self::QsvOpenCl => Some(Self::QsvDecode),
+            Self::VulkanUpload => Some(Self::Vulkan),
             Self::Vulkan => Some(Self::VaapiEncode),
             Self::QsvDecode => Some(Self::QsvEncode),
             Self::VaapiDecode | Self::VaapiEncode if qsv_available => Some(Self::QsvDecode),
@@ -69,12 +71,16 @@ impl Pipeline {
         matches!(
             self,
             Self::Vulkan
+                | Self::VulkanUpload
                 | Self::QsvOpenCl
                 | Self::QsvDecode
                 | Self::QsvEncode
                 | Self::VaapiDecode
                 | Self::VaapiEncode
         )
+    }
+    pub(super) fn vulkan(self) -> bool {
+        matches!(self, Self::Vulkan | Self::VulkanUpload)
     }
     pub(super) fn vaapi(self) -> bool {
         matches!(self, Self::VaapiDecode | Self::VaapiEncode)
@@ -102,6 +108,7 @@ pub(super) enum Profile {
     Uhd630,
     Uhd630Cache,
     Radeon,
+    RadeonThroughput,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,7 +169,9 @@ pub(super) fn plan(
     if copy {
         return Pipeline::Copy;
     }
-    let radeon = accel.profile == Profile::Radeon && accel.vaapi.encode && !accel.qsv;
+    let radeon = matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput)
+        && accel.vaapi.encode
+        && !accel.qsv;
     let decodable = hardware_decodable(
         video,
         interlaced,
@@ -182,6 +191,10 @@ pub(super) fn plan(
         && hdr.is_some()
         && matches!(video.codec_name.as_deref(), Some("hevc" | "av1"))
     {
+        if accel.profile == Profile::RadeonThroughput && video.codec_name.as_deref() == Some("hevc")
+        {
+            return Pipeline::VulkanUpload;
+        }
         return Pipeline::Vulkan;
     }
     if hdr.is_some() {
@@ -352,11 +365,13 @@ fn escape_filter_path(path: &std::path::Path) -> Option<String> {
     Some(escaped)
 }
 
-pub(super) const VULKAN_INPUT: &[&str] = &[
+pub(super) const VULKAN_DEVICE: &[&str] = &[
     "-init_hw_device",
     "vulkan=viptv:7900 XT",
     "-filter_hw_device",
     "viptv",
+];
+pub(super) const VULKAN_DECODE: &[&str] = &[
     "-hwaccel",
     "vulkan",
     "-hwaccel_device",
@@ -366,7 +381,8 @@ pub(super) const VULKAN_INPUT: &[&str] = &[
 ];
 
 pub(super) async fn vulkan_usable(ffmpeg: &std::path::Path) -> bool {
-    let mut args = VULKAN_INPUT.to_vec();
+    let mut args = VULKAN_DEVICE.to_vec();
+    args.extend_from_slice(VULKAN_DECODE);
     args.extend(["-f", "hevc", "-i", "pipe:0", "-vf",
         "libplacebo=format=nv12:tonemapping=bt.2390:color_trc=bt709:color_primaries=bt709:colorspace=bt709",
         "-c:v", "h264_vulkan", "-profile:v", "main", "-level:v", "4", "-rc_mode", "vbr",
@@ -417,16 +433,16 @@ pub(super) fn qsv_hdr_filter(
                     placebo_lut(w, h, &escaped)
                 );
             }
-            if matches!(profile, Profile::Uhd630 | Profile::Uhd630Cache)
-                && hdr_transfer == Some("arib-std-b67")
-            {
-                return format!("{scaled},scale=in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral,sidedata=mode=delete,setsar=1,scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64");
-            }
             let cache = if profile == Profile::Uhd630Cache {
                 ":bgra_cache=1"
             } else {
                 ""
             };
+            if matches!(profile, Profile::Uhd630 | Profile::Uhd630Cache)
+                && hdr_transfer == Some("arib-std-b67")
+            {
+                return format!("{scaled},scale=flags=fast_bilinear:in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,scale=flags=fast_bilinear:in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64");
+            }
             return format!(
                 "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
             );
@@ -702,6 +718,13 @@ mod tests {
             assert_eq!(plan(false, accel, &video, hdr, true), Pipeline::VaapiEncode);
             let pipeline = plan(false, accel, &video, hdr, false);
             assert_eq!(pipeline.encoder(), "h264_vulkan");
+            let fast = Accel {
+                profile: Profile::RadeonThroughput,
+                ..accel
+            };
+            let upload = plan(false, fast, &video, hdr, false);
+            assert_eq!(upload, Pipeline::VulkanUpload);
+            assert_eq!(upload.fallback(false), Some(Pipeline::Vulkan));
             assert_eq!(pipeline.fallback(false), Some(Pipeline::VaapiEncode));
         }
         assert_eq!(
@@ -770,6 +793,8 @@ mod tests {
         for (profile, cache) in [(Profile::Uhd630, false), (Profile::Uhd630Cache, true)] {
             let vf = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), lut, profile);
             assert_eq!(vf.contains("bgra_cache=1"), cache);
+            let hlg = qsv_hdr_filter(&video, 1920, 1080, Some("arib-std-b67"), lut, profile);
+            assert_eq!(hlg.contains("bgra_cache=1"), cache);
         }
     }
 

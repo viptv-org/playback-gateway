@@ -364,7 +364,7 @@ async fn vaapi_device_transcodes_sdr_on_the_gpu_with_cpu_fallback() {
 #[ignore = "requires real FFmpeg/ffprobe binaries"]
 async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
     real_hdr_session("smpte2084").await;
-    if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt") {
+    if matches!(std::env::var("VAAPI_PROFILE").as_deref(), Ok("rx7900xt" | "rx7900xt-throughput")) {
         real_hdr_session("arib-std-b67").await;
     }
 }
@@ -457,9 +457,15 @@ async fn real_hdr_session(transfer: &str) {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(attempts.lines().count(), 1, "no fallback: {attempts}");
-    if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt") {
+    if matches!(std::env::var("VAAPI_PROFILE").as_deref(), Ok("rx7900xt" | "rx7900xt-throughput")) {
         assert!(attempts.contains("-c:v h264_vulkan"), "{attempts}");
-        assert!(attempts.contains("-hwaccel vulkan"));
+        if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt-throughput") {
+            assert!(attempts.contains("-threads 8"));
+            assert!(attempts.contains("-async_depth 6"));
+            assert!(!attempts.contains("-hwaccel vulkan"));
+        } else {
+            assert!(attempts.contains("-hwaccel vulkan"));
+        }
         assert!(attempts.contains("lut_type=normalized"));
         assert!(attempts.contains(if transfer == "smpte2084" { "pq-mobius" } else { "hlg-mobius" }));
         assert!(!attempts.contains("hwdownload"));

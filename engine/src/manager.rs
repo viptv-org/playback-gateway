@@ -250,6 +250,7 @@ impl PlaybackManager {
         } else {
             self.vaapi_available().await
         };
+        let radeon = std::env::var("VAAPI_PROFILE");
         let profile = if qsv {
             *self
                 .qsv_profile
@@ -273,13 +274,17 @@ impl PlaybackManager {
                 .await
         } else if vaapi.encode
             && vaapi.placebo
-            && std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt")
+            && matches!(radeon.as_deref(), Ok("rx7900xt" | "rx7900xt-throughput"))
             && *self
                 .vulkan_ready
                 .get_or_init(|| hardware::vulkan_usable(&self.config.ffmpeg))
                 .await
         {
-            hardware::Profile::Radeon
+            if radeon.as_deref() == Ok("rx7900xt-throughput") {
+                hardware::Profile::RadeonThroughput
+            } else {
+                hardware::Profile::Radeon
+            }
         } else {
             hardware::Profile::Generic
         };

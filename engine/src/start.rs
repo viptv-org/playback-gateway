@@ -1131,7 +1131,7 @@ impl PlaybackManager {
             }
             let tone_map = hardware::tone_map(accel.vaapi, hdr_transfer);
             let use_lut = match pipeline {
-                hardware::Pipeline::Vulkan => true,
+                hardware::Pipeline::Vulkan | hardware::Pipeline::VulkanUpload => true,
                 hardware::Pipeline::QsvOpenCl | hardware::Pipeline::QsvDecode => match accel.profile {
                     hardware::Profile::B50 | hardware::Profile::B50OpenCl => placebo_available,
                     hardware::Profile::Uhd630 | hardware::Profile::Uhd630Cache => lut3d_available,
@@ -1159,8 +1159,13 @@ impl PlaybackManager {
                 if shared_captions {
                     cmd.arg("-copyts");
                 }
-                if pipeline == hardware::Pipeline::Vulkan {
-                    cmd.args(hardware::VULKAN_INPUT);
+                if pipeline.vulkan() {
+                    cmd.args(hardware::VULKAN_DEVICE);
+                    if pipeline == hardware::Pipeline::VulkanUpload {
+                        cmd.args(["-threads", "8"]);
+                    } else {
+                        cmd.args(hardware::VULKAN_DECODE);
+                    }
                 } else if pipeline.vaapi() {
                     hardware::vaapi_device_args(
                         &mut cmd,
@@ -1170,14 +1175,14 @@ impl PlaybackManager {
                 } else if pipeline.accelerated() {
                     let device = self.qsv_device.as_ref().expect("validated device");
                     if pipeline == hardware::Pipeline::QsvOpenCl {
-                        cmd.args(hardware::opencl_input(&format!("vaapi=va:{}",device.display())));
+                        cmd.args(hardware::opencl_input(&format!("vaapi=va:{}", device.display())));
                     } else {
-                        hardware::device_args(&mut cmd,device);
+                        hardware::device_args(&mut cmd, device);
                         if pipeline == hardware::Pipeline::QsvDecode {
                             cmd.args(["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]);
                         }
                     }
-                    if matches!(pipeline,hardware::Pipeline::QsvDecode | hardware::Pipeline::QsvOpenCl) {
+                    if matches!(pipeline, hardware::Pipeline::QsvDecode | hardware::Pipeline::QsvOpenCl) {
                         // FFmpeg 5.x needs the explicit QSV decoder to keep frames on GPU.
                         let decoder = match probe.video()?.codec_name.as_deref() {
                             Some("hevc") => "hevc_qsv",
@@ -1276,7 +1281,7 @@ impl PlaybackManager {
                 "expr:gte(t,if(eq(n_forced,0),0,{HLS_INITIAL_SEGMENT_SECONDS}+(n_forced-1)*{HLS_SEGMENT_SECONDS}))"
             );
                     let filter = match pipeline {
-                        hardware::Pipeline::Vulkan => hardware::vulkan_filter(
+                        hardware::Pipeline::Vulkan | hardware::Pipeline::VulkanUpload => hardware::vulkan_filter(
                             probe.video()?, width, height, lut.as_deref(),
                         ),
                         hardware::Pipeline::QsvOpenCl => hardware::opencl_scale(
@@ -1318,7 +1323,9 @@ impl PlaybackManager {
                     } else {
                         filter
                     };
-                    if hdr || deinterlace_needed {
+                    if pipeline == hardware::Pipeline::VulkanUpload {
+                        cmd.args(["-filter_threads", "1", "-async_depth", "6"]);
+                    } else if hdr || deinterlace_needed {
                         cmd.args(["-filter_threads", &cpu_filter_threads().to_string()]);
                     }
                     cmd.arg("-vf").arg(filter);
@@ -1334,7 +1341,7 @@ impl PlaybackManager {
                             "tv",
                         ]);
                     }
-                    if pipeline == hardware::Pipeline::Vulkan {
+                    if pipeline.vulkan() {
                         cmd.args(vulkan_video_args(&gop, &force_key_frames));
                     } else if pipeline.vaapi() {
                         cmd.args(vaapi_video_args(&gop, &force_key_frames));
@@ -1679,7 +1686,7 @@ impl PlaybackManager {
                 pipeline = ?pipeline,
                 tone_map = ?if pipeline == hardware::Pipeline::QsvOpenCl {
                     Some(hardware::ToneMap::OpenCl)
-                } else if pipeline == hardware::Pipeline::Vulkan
+                } else if pipeline.vulkan()
                     || (pipeline == hardware::Pipeline::QsvDecode
                         && matches!(accel.profile, hardware::Profile::B50 | hardware::Profile::B50OpenCl) && lut.is_some()) {
                     Some(hardware::ToneMap::Placebo)
