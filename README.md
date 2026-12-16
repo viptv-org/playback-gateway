@@ -193,7 +193,15 @@ then software. SDR retains VAAPI acceleration. Copy takes precedence. The
 per-session playback trace reports the selected encoder and tone mapper
 after retries. Manager status describes capability.
 
+Use `VAAPI_PROFILE=rx7900xt-throughput` on hosts with sufficient CPU and
+upload bandwidth. For compatible HEVC HDR, this profile uses twelve CPU
+decoder threads and Vulkan for the Mobius transform, scaling and encoding.
+It avoids contention between hardware decode and encode. It retries on
+the all-Vulkan path if the assisted path fails to start. AV1 retains
+hardware decoding. Keep `rx7900xt` for CPU-constrained or shared hosts.
+
 Qualify PQ and HLG on the mapped Radeon with host FFmpeg including libx265.
+Run the following test separately with both profile values.
 
 ```sh
 VAAPI_PROFILE=rx7900xt PLAYBACK_TEST_VAAPI_DEVICE=/dev/dri/renderD128 \

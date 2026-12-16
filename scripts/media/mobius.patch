@@ -1,0 +1,63 @@
+--- a/libavfilter/vf_tonemap_opencl.c
++++ b/libavfilter/vf_tonemap_opencl.c
+@@ -31,0 +32 @@
++#include "mobius_tables.h"
+@@ -70,0 +72,2 @@
++    int                   viptv_lut;
++    cl_mem                lut;
+@@ -258 +261,12 @@
+-    ctx->kernel = clCreateKernel(ctx->ocf.program, "tonemap", &cle);
++    if (ctx->viptv_lut) {
++        const cl_image_format fmt = {CL_RGBA, CL_UNORM_INT16};
++        const cl_image_desc desc = {
++            .image_type = CL_MEM_OBJECT_IMAGE3D,
++            .image_width = 33, .image_height = 33, .image_depth = 33,
++        };
++        const void *data = ctx->trc_in == AVCOL_TRC_SMPTE2084 ? pq_lut : hlg_lut;
++        ctx->lut = clCreateImage(ctx->ocf.hwctx->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
++                                 &fmt, &desc, (void *)data, &cle);
++        CL_FAIL_ON_ERROR(AVERROR(EIO), "Cannot upload Mobius LUT: %d.\n", cle);
++    }
++    ctx->kernel = clCreateKernel(ctx->ocf.program, ctx->viptv_lut ? "viptv_mobius" : "tonemap", &cle);
+@@ -260,0 +275,5 @@
++    if (ctx->viptv_lut) {
++        ctx->initialised = 1;
++        return 0;
++    }
++
+@@ -271,0 +291,2 @@
++    if (ctx->viptv_lut)
++        return err;
+@@ -317,2 +338,6 @@
+-    CL_SET_KERNEL_ARG(kernel, 4, cl_mem, &ctx->util_mem);
+-    CL_SET_KERNEL_ARG(kernel, 5, cl_float, &peak);
++    if (ctx->viptv_lut) {
++        CL_SET_KERNEL_ARG(kernel, 4, cl_mem, &ctx->lut);
++    } else {
++        CL_SET_KERNEL_ARG(kernel, 4, cl_mem, &ctx->util_mem);
++        CL_SET_KERNEL_ARG(kernel, 5, cl_float, &peak);
++    }
+@@ -378,0 +404,5 @@
++    if (ctx->viptv_lut && ctx->initialised &&
++        (ctx->trc_in != input->color_trc || ctx->range_in != input->color_range)) {
++        err = AVERROR(EINVAL);
++        goto fail;
++    }
+@@ -388,0 +419,9 @@
++    if (ctx->viptv_lut &&
++        (ctx->ocf.output_format != AV_PIX_FMT_NV12 ||
++         ctx->colorspace_in != AVCOL_SPC_BT2020_NCL || ctx->primaries_in != AVCOL_PRI_BT2020 ||
++         ctx->colorspace_out != AVCOL_SPC_BT709 || ctx->primaries_out != AVCOL_PRI_BT709 ||
++         ctx->trc_out != AVCOL_TRC_BT709 || ctx->range_out != AVCOL_RANGE_MPEG)) {
++        err = AVERROR(EINVAL);
++        goto fail;
++    }
++
+@@ -429 +468 @@
+-    {
++    if (!ctx->viptv_lut) {
+@@ -464,0 +504,2 @@
++    if (ctx->lut)
++        clReleaseMemObject(ctx->lut);
+@@ -486,0 +528 @@
++    { "viptv_lut", "Apply the VIPTV BT.2020 Mobius LUT", OFFSET(viptv_lut), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS },

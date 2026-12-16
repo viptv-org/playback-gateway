@@ -1,0 +1,61 @@
+--- a/libavfilter/lut3d.h
++++ b/libavfilter/lut3d.h
+@@ -78,0 +79,2 @@
++    int bgra_cache;
++    _Atomic uint32_t *bgra;
+--- a/libavfilter/vf_lut3d.c
++++ b/libavfilter/vf_lut3d.c
+@@ -27,0 +28,2 @@
++#include <stdatomic.h>
++#include "libavutil/intreadwrite.h"
+@@ -1116,0 +1119,33 @@
++static int cached_bgra(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
++{
++    const LUT3DContext *lut = ctx->priv;
++    const ThreadData *td = arg;
++    const int begin = ff_slice_pos(td->in->height, jobnr, nb_jobs);
++    const int end = ff_slice_pos(td->in->height, jobnr + 1, nb_jobs);
++    const float max = lut->lutsize - 1;
++    for (int y = begin; y < end; y++) {
++        const uint8_t *src = td->in->data[0] + y * td->in->linesize[0];
++        uint8_t *dst = td->out->data[0] + y * td->out->linesize[0];
++        for (int x = 0; x < td->in->width; ++x) {
++            uint32_t pixel = AV_RL32(src + 4*x);
++            uint32_t key = pixel & 0xffffff;
++            uint32_t value = atomic_load_explicit(&lut->bgra[key], memory_order_relaxed);
++            if (!value) {
++                const float f = 1.0f / 255;
++                struct rgbvec scaled = {
++                    (key >> 16) * f * max,
++                    ((key >> 8) & 255) * f * max,
++                    (key & 255) * f * max,
++                };
++                struct rgbvec c = interp_tetrahedral(lut, &scaled);
++                value = 0x1000000u | (av_clip_uint8(c.r*255.0f) << 16)
++                                    | (av_clip_uint8(c.g*255.0f) << 8)
++                                    | av_clip_uint8(c.b*255.0f);
++                atomic_store_explicit(&lut->bgra[key], value, memory_order_relaxed);
++            }
++            AV_WL32(dst + 4*x, (pixel & 0xff000000u) | (value & 0xffffffu));
++        }
++    }
++    return 0;
++}
++
+@@ -1157,0 +1193,9 @@
++    if (lut3d->bgra_cache && inlink->format == AV_PIX_FMT_BGRA &&
++        lut3d->interpolation == INTERPOLATE_TETRAHEDRAL &&
++        !lut3d->prelut.size && lut3d->scale.r == 1.0f &&
++        lut3d->scale.g == 1.0f && lut3d->scale.b == 1.0f) {
++        if (!lut3d->bgra)
++            lut3d->bgra = av_calloc(1u << 24, sizeof(*lut3d->bgra));
++        if (lut3d->bgra)
++            lut3d->interp = cached_bgra;
++    }
+@@ -1219 +1263 @@
+-#define COMMON_OPTIONS_OFFSET CONFIG_LUT3D_FILTER
++#define COMMON_OPTIONS_OFFSET (2 * CONFIG_LUT3D_FILTER)
+@@ -1222,0 +1267 @@
++    { "bgra_cache", "Cache 8-bit BGRA tetrahedral results", OFFSET(bgra_cache), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, FLAGS },
+@@ -1292,0 +1338 @@
++    av_freep(&lut3d->bgra);
