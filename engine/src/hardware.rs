@@ -242,8 +242,7 @@ pub(super) fn qsv_hdr_filter(
     let (w, h) = fit(video, width, height);
     if hdr_transfer == Some("smpte2084") {
         if let Some(escaped) = lut_path.and_then(escape_filter_path) {
-            // B50 VPP conversion to BGRA stalled at 0.1x on 4K PQ. Download
-            // the scaled YUV frame and convert on the CPU before the same LUT.
+            // B50 VPP conversion to BGRA stalls on 4K PQ.
             let download = if b50 {
                 let pixel = if video.pix_fmt.as_deref() == Some("yuv420p10le") {
                     "p010le"
