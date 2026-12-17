@@ -4157,7 +4157,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
         let lines: Vec<_> = inputs.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].starts_with("http"));
-        assert!(lines[0].ends_with(".ts"));
+        assert_eq!(lines[0], "pipe:0");
         assert_eq!(
             std::fs::read_to_string(root.path().join("encoder.count")).unwrap(),
             "xxx"
