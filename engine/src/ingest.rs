@@ -345,20 +345,23 @@ fn ingest_startup_unrecoverable(stderr: &[u8]) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-async fn latest_ts_segment(dir: &std::path::Path) -> Option<PathBuf> {
-    let playlist = tokio::fs::read_to_string(dir.join("index.m3u8")).await.ok()?;
-    for line in playlist
-        .lines()
-        .rev()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-    {
-        if media_type(line) == Some("video/mp2t") {
-            let path = dir.join(line);
-            if tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
-            {
-                return Some(path);
+// FFmpeg can unlink a published segment before the probe process starts.
+async fn latest_ts_segment(dir: &std::path::Path) -> Option<std::fs::File> {
+    for _ in 0..2 {
+        let playlist = tokio::fs::read_to_string(dir.join("index.m3u8")).await.ok()?;
+        for line in playlist
+            .lines()
+            .rev()
+            .filter(|line| line.starts_with("segment-") && media_type(line) == Some("video/mp2t"))
+        {
+            if let Ok(file) = tokio::fs::File::open(dir.join(line)).await {
+                if file
+                    .metadata()
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
+                    return Some(file.into_std().await);
+                }
             }
         }
     }
@@ -703,7 +706,7 @@ impl PlaybackManager {
 
     async fn inspect_local_segment(
         &self,
-        segment: &std::path::Path,
+        segment: std::fs::File,
         dir: &std::path::Path,
         permits: Arc<InputPermits>,
         replay_max_bytes: u64,
@@ -716,14 +719,14 @@ impl PlaybackManager {
         contain_media_process(&mut inspect);
         inspect
             .kill_on_drop(true)
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(segment))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .args([
                 "-v",
                 "error",
                 "-protocol_whitelist",
-                "file",
+                "pipe",
                 "-threads",
                 "1",
                 "-skip_frame",
@@ -736,8 +739,8 @@ impl PlaybackManager {
                 "-of",
                 "json",
                 "-i",
-            ])
-            .arg(segment);
+                "pipe:0",
+            ]);
         let child = inspect
             .spawn()
             .map_err(|_| "Replay inspection unavailable")?;
@@ -1204,7 +1207,7 @@ impl PlaybackManager {
             .permits
             .clone();
         let mut replay = match self
-            .inspect_local_segment(&segment, &dir, permits, replay_max_bytes)
+            .inspect_local_segment(segment, &dir, permits, replay_max_bytes)
             .await
         {
             Ok(replay) => replay,
@@ -1927,6 +1930,20 @@ Output #0, hls, to '/replay/index.m3u8':
         assert!(sub_info.has_subtitle);
     }
 
+    #[tokio::test]
+    async fn replay_probe_keeps_segment_readable_after_playlist_rotation() {
+        use std::io::Read;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("segment-000000000.ts");
+        std::fs::write(&path, b"media").unwrap();
+        std::fs::write(root.path().join("index.m3u8"), "#EXTM3U\nsegment-000000000.ts\n").unwrap();
+        let mut input = latest_ts_segment(root.path()).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"media");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn live_start_reuses_ingest_facts_with_one_upstream_connection_and_no_separate_probe() {
@@ -2042,7 +2059,7 @@ exec sleep 30
         let lines: Vec<_> = inputs.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].starts_with("http"));
-        assert!(lines[0].ends_with(".ts"));
+        assert_eq!(lines[0], "pipe:0");
 
         assert!(manager.stop(&first_resp.id).await);
         assert_eq!(manager.source_upstream_connections(source), 1);
@@ -2148,7 +2165,7 @@ for arg do
 done
 printf '%s\n' "$input" >> "$0.inputs"
 case "$input" in
-    *.ts)
+    pipe:0)
         printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360},{"index":1,"codec_type":"data","codec_name":"bin_data"}]}'
         ;;
     *)
@@ -2195,7 +2212,7 @@ esac
         let inputs = std::fs::read_to_string(root.path().join("probe.inputs")).unwrap();
         let lines: Vec<_> = inputs.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with(".ts"));
+        assert_eq!(lines[0], "pipe:0");
         assert_eq!(lines[1], source);
         drop(prepared);
         manager.shutdown().await;
