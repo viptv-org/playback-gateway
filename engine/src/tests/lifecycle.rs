@@ -1123,7 +1123,8 @@ fn hardware_encoders_force_closed_gops_without_scene_change_idr_drift() {
     for args in [
         crate::start::vaapi_video_args("60", "expr:gte(t,0)"),
         crate::start::vulkan_video_args("60", "expr:gte(t,0)"),
-        crate::start::qsv_video_args("60", "expr:gte(t,0)"),
+        crate::start::qsv_video_args("60", "expr:gte(t,0)", "veryfast"),
+        crate::start::qsv_video_args("60", "expr:gte(t,0)", "medium"),
     ] {
         assert_eq!(value_after(&args, "-sc_threshold"), Some("0"), "{args:?}");
         assert_eq!(
@@ -1131,8 +1132,9 @@ fn hardware_encoders_force_closed_gops_without_scene_change_idr_drift() {
             Some("expr:gte(t,0)")
         );
     }
-    let qsv = crate::start::qsv_video_args("60", "x");
+    let qsv = crate::start::qsv_video_args("60", "x", "medium");
     assert_eq!(value_after(&qsv, "-forced_idr"), Some("1"));
+    assert_eq!(value_after(&qsv, "-preset"), Some("medium"));
     let vaapi = crate::start::vaapi_video_args("60", "x");
     assert_eq!(
         value_after(&vaapi, "-forced_idr"),

@@ -2,6 +2,23 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 extern float3 rgb2yuv(float, float, float);
 
+constant uchar bayer8[64] = {
+     0, 32,  8, 40,  2, 34, 10, 42,
+    48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44,  4, 36, 14, 46,  6, 38,
+    60, 28, 52, 20, 62, 30, 54, 22,
+     3, 35, 11, 43,  1, 33,  9, 41,
+    51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47,  7, 39, 13, 45,  5, 37,
+    63, 31, 55, 23, 61, 29, 53, 21,
+};
+
+static float dither8(int2 pos)
+{
+    int idx = ((pos.y & 7) << 3) | (pos.x & 7);
+    return ((float)bayer8[idx] * (1.0f / 64.0f) - (31.5f / 64.0f)) * (1.0f / 255.0f);
+}
+
 static float3 sample_mobius(read_only image3d_t lut, float y, float2 uv)
 {
     const sampler_t lookup = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
@@ -49,9 +66,10 @@ kernel void viptv_mobius(write_only image2d_t out_y, read_only image2d_t in_y,
     float3 b = sample_mobius(lut, y.y, uv);
     float3 c = sample_mobius(lut, y.z, uv);
     float3 d = sample_mobius(lut, y.w, uv);
-    write_imagef(out_y, p, (float4)(a.x));
-    write_imagef(out_y, p + (int2)(1,0), (float4)(b.x));
-    write_imagef(out_y, p + (int2)(0,1), (float4)(c.x));
-    write_imagef(out_y, p + (int2)(1,1), (float4)(d.x));
-    write_imagef(out_uv, q, (float4)((a.yz+b.yz+c.yz+d.yz)*0.25f, 0.0f, 1.0f));
+    write_imagef(out_y, p, (float4)(clamp(a.x + dither8(p), 0.0f, 1.0f)));
+    write_imagef(out_y, p + (int2)(1,0), (float4)(clamp(b.x + dither8(p + (int2)(1,0)), 0.0f, 1.0f)));
+    write_imagef(out_y, p + (int2)(0,1), (float4)(clamp(c.x + dither8(p + (int2)(0,1)), 0.0f, 1.0f)));
+    write_imagef(out_y, p + (int2)(1,1), (float4)(clamp(d.x + dither8(p + (int2)(1,1)), 0.0f, 1.0f)));
+    float2 chroma = clamp((a.yz + b.yz + c.yz + d.yz) * 0.25f + dither8(q), 0.0f, 1.0f);
+    write_imagef(out_uv, q, (float4)(chroma, 0.0f, 1.0f));
 }

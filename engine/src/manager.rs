@@ -33,8 +33,7 @@ pub struct PlaybackManager {
     pub(super) initialized: OnceCell<()>,
     pub(super) filters: OnceCell<HashSet<String>>,
     pub(super) qsv_device: Option<PathBuf>,
-    pub(super) qsv_ready: OnceCell<bool>,
-    qsv_profile: OnceCell<hardware::Profile>,
+    pub(super) qsv_ready: OnceCell<hardware::Qsv>,
     pub(super) vaapi_device: Option<PathBuf>,
     pub(super) vulkan_ready: OnceCell<bool>,
     pub(super) vaapi_ready: OnceCell<hardware::Vaapi>,
@@ -143,7 +142,6 @@ impl PlaybackManager {
             filters: OnceCell::new(),
             qsv_device,
             qsv_ready: OnceCell::new(),
-            qsv_profile: OnceCell::new(),
             vaapi_device,
             vaapi_ready: OnceCell::new(),
             vulkan_ready: OnceCell::new(),
@@ -220,15 +218,23 @@ impl PlaybackManager {
             .map(|_| ())
     }
 
-    pub(super) async fn qsv_available(&self) -> bool {
+    pub(super) async fn qsv_available(&self) -> hardware::Qsv {
         *self
             .qsv_ready
             .get_or_init(|| async {
                 let Some(device) = &self.qsv_device else {
-                    return false;
+                    return hardware::Qsv::default();
                 };
-                let ready = hardware::usable(&self.config.ffmpeg, device).await;
-                tracing::info!(ready, "Intel Quick Sync startup check");
+                let ready = hardware::qsv(&self.config.ffmpeg, device).await;
+                tracing::info!(
+                    ready = ready.encode,
+                    decoders = %ready.decode.summary(),
+                    opencl = ready.opencl,
+                    placebo = ready.placebo,
+                    bgra_cache = ready.bgra_cache,
+                    deinterlace = ready.deinterlace,
+                    "Intel Quick Sync startup check"
+                );
                 ready
             })
             .await
@@ -261,33 +267,20 @@ impl PlaybackManager {
 
     pub(super) async fn accel(&self) -> hardware::Accel {
         let qsv = self.qsv_available().await;
-        let vaapi = if qsv {
+        let vaapi = if qsv.encode {
             hardware::Vaapi::default()
         } else {
             self.vaapi_available().await
         };
         let radeon = std::env::var("VAAPI_PROFILE");
-        let profile = if qsv {
-            *self
-                .qsv_profile
-                .get_or_init(|| async {
-                    match std::env::var("QSV_PROFILE").as_deref() {
-                        Ok("b50") => {
-                            let device = self.qsv_device.as_ref().expect("validated QSV device");
-                            if hardware::opencl_usable(&self.config.ffmpeg, device).await {
-                                hardware::Profile::B50OpenCl
-                            } else {
-                                hardware::Profile::B50
-                            }
-                        }
-                        Ok("uhd630") if hardware::bgra_cache_usable(&self.config.ffmpeg).await => {
-                            hardware::Profile::Uhd630Cache
-                        }
-                        Ok("uhd630") => hardware::Profile::Uhd630,
-                        _ => hardware::Profile::Generic,
-                    }
-                })
-                .await
+        let profile = if qsv.encode {
+            match std::env::var("QSV_PROFILE").as_deref() {
+                Ok("b50") if qsv.opencl => hardware::Profile::B50OpenCl,
+                Ok("b50") => hardware::Profile::B50,
+                Ok("uhd630") if qsv.bgra_cache => hardware::Profile::Uhd630Cache,
+                Ok("uhd630") => hardware::Profile::Uhd630,
+                _ => hardware::Profile::Generic,
+            }
         } else if vaapi.encode
             && vaapi.placebo
             && matches!(radeon.as_deref(), Ok("rx7900xt" | "rx7900xt-throughput"))
@@ -312,7 +305,7 @@ impl PlaybackManager {
         // A VAAPI pipeline that failed on a real stream is not retried for the
         // process lifetime: the startup probe's claim is overridden by the
         // observed failure, so later sessions plan straight onto Quick Sync.
-        if self.vaapi_failed.load(Ordering::Acquire) && accel.qsv {
+        if self.vaapi_failed.load(Ordering::Acquire) && accel.qsv.encode {
             accel.vaapi = hardware::Vaapi::default();
         }
         accel
@@ -328,7 +321,7 @@ impl PlaybackManager {
             return "software";
         }
         match (self.qsv_ready.get(), self.vaapi_ready.get()) {
-            (Some(true), _) => "qsv",
+            (Some(qsv), _) if qsv.encode => "qsv",
             (_, Some(vaapi)) if vaapi.encode => "vaapi",
             (None, _) if self.qsv_device.is_some() => "checking",
             (_, None) if self.vaapi_device.is_some() => "checking",
@@ -338,17 +331,27 @@ impl PlaybackManager {
 
     /// Device capability only. The playback trace records the final mapper after retries.
     pub fn tone_mapping_status(&self) -> &'static str {
-        if self.qsv_ready.get() == Some(&true) {
-            if self.qsv_profile.get() == Some(&hardware::Profile::B50OpenCl) {
+        if let Some(qsv) = self.qsv_ready.get().filter(|qsv| qsv.encode) {
+            let legacy = matches!(std::env::var("QSV_PROFILE").as_deref(), Ok("uhd630"));
+            if !legacy && qsv.opencl {
                 return "opencl";
             }
-            if self.qsv_profile.get() == Some(&hardware::Profile::B50)
+            if !legacy
+                && qsv.placebo
                 && self
                     .filters
                     .get()
                     .is_some_and(|filters| filters.contains("libplacebo"))
             {
                 return "libplacebo";
+            }
+            if qsv.bgra_cache
+                && self
+                    .filters
+                    .get()
+                    .is_some_and(|filters| filters.contains("lut3d"))
+            {
+                return "lut3d_cached";
             }
             return "software";
         }

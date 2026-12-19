@@ -10,6 +10,12 @@ use super::*;
 /// proves a tone-mapping path. Generated with:
 /// `ffmpeg -f lavfi -i "testsrc2=size=128x128:rate=24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv" -frames:v 2 -c:v libx265 -preset ultrafast -x265-params "profile=main10:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400:keyint=24:info=0:qp=40" -f hevc hdr10-probe.hevc`
 const HDR10_PROBE: &[u8] = include_bytes!("../assets/hdr10-probe.hevc");
+const PROBE_H264: &[u8] = include_bytes!("../assets/probe-h264.h264");
+const PROBE_HEVC8: &[u8] = include_bytes!("../assets/probe-hevc8.hevc");
+const PROBE_VP9_8: &[u8] = include_bytes!("../assets/probe-vp9-8.ivf");
+const PROBE_VP9_10: &[u8] = include_bytes!("../assets/probe-vp9-10.ivf");
+const PROBE_AV1_8: &[u8] = include_bytes!("../assets/probe-av1-8.ivf");
+const PROBE_AV1_10: &[u8] = include_bytes!("../assets/probe-av1-10.ivf");
 const PQ_MOBIUS_LUT: &[u8] = include_bytes!("../assets/pq-mobius-33.cube");
 const PQ_MOBIUS_LUT_NAME: &str = "pq-mobius-33.cube";
 
@@ -87,6 +93,103 @@ impl Pipeline {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DecodeCaps {
+    pub(super) h264: bool,
+    pub(super) hevc_8: bool,
+    pub(super) hevc_10: bool,
+    pub(super) vp9_8: bool,
+    pub(super) vp9_10: bool,
+    pub(super) av1_8: bool,
+    pub(super) av1_10: bool,
+}
+
+impl DecodeCaps {
+    pub(super) const fn baseline() -> Self {
+        Self {
+            h264: true,
+            hevc_8: true,
+            hevc_10: true,
+            vp9_8: false,
+            vp9_10: false,
+            av1_8: false,
+            av1_10: false,
+        }
+    }
+
+    pub(super) const fn extended() -> Self {
+        Self {
+            h264: true,
+            hevc_8: true,
+            hevc_10: true,
+            vp9_8: true,
+            vp9_10: true,
+            av1_8: true,
+            av1_10: true,
+        }
+    }
+
+    pub(super) fn supports(self, codec: Option<&str>, pix_fmt: Option<&str>) -> bool {
+        match (codec, pix_fmt) {
+            (Some("h264"), Some("yuv420p")) => self.h264,
+            (Some("hevc"), Some("yuv420p")) => self.hevc_8,
+            (Some("hevc"), Some("yuv420p10le")) => self.hevc_10,
+            (Some("vp9"), Some("yuv420p")) => self.vp9_8,
+            (Some("vp9"), Some("yuv420p10le")) => self.vp9_10,
+            (Some("av1"), Some("yuv420p")) => self.av1_8,
+            (Some("av1"), Some("yuv420p10le")) => self.av1_10,
+            _ => false,
+        }
+    }
+
+    pub(super) fn summary(self) -> String {
+        let mut names = Vec::new();
+        for (supported, label) in [
+            (self.h264, "h264"),
+            (self.hevc_8, "hevc8"),
+            (self.hevc_10, "hevc10"),
+            (self.vp9_8, "vp9-8"),
+            (self.vp9_10, "vp9-10"),
+            (self.av1_8, "av1-8"),
+            (self.av1_10, "av1-10"),
+        ] {
+            if supported {
+                names.push(label);
+            }
+        }
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(",")
+        }
+    }
+}
+
+/// What the Quick Sync device proved at startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Qsv {
+    pub(super) encode: bool,
+    pub(super) decode: DecodeCaps,
+    pub(super) opencl: bool,
+    pub(super) placebo: bool,
+    pub(super) bgra_cache: bool,
+    pub(super) deinterlace: bool,
+}
+
+impl Qsv {
+    #[cfg(test)]
+    pub(super) const fn baseline() -> Self {
+        Self {
+            encode: true,
+            decode: DecodeCaps::baseline(),
+            opencl: false,
+            placebo: false,
+            bgra_cache: false,
+            deinterlace: false,
+        }
+    }
+}
+
 /// What the VAAPI device proved at startup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Vaapi {
@@ -111,11 +214,24 @@ pub(super) enum Profile {
     RadeonThroughput,
 }
 
+impl Profile {
+    pub(super) fn legacy_uhd630(self) -> bool {
+        matches!(self, Self::Uhd630 | Self::Uhd630Cache)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Accel {
-    pub(super) qsv: bool,
+    pub(super) qsv: Qsv,
     pub(super) profile: Profile,
     pub(super) vaapi: Vaapi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Deinterlace {
+    None,
+    Explicit,
+    Automatic,
 }
 
 /// How HDR pictures become SDR on a VAAPI pipeline.
@@ -140,16 +256,19 @@ pub(super) fn tone_map(vaapi: Vaapi, hdr: Option<&str>) -> Option<ToneMap> {
     })
 }
 
-fn hardware_decodable(video: &ProbeStream, interlaced: bool, extended: bool) -> bool {
-    !interlaced
-        && (matches!(
-            (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
-            (Some("h264"), Some("yuv420p")) | (Some("hevc"), Some("yuv420p" | "yuv420p10le"))
-        ) || extended
-            && matches!(
-                (video.codec_name.as_deref(), video.pix_fmt.as_deref()),
-                (Some("av1" | "vp9"), Some("yuv420p" | "yuv420p10le"))
-            ))
+fn hardware_decodable(
+    video: &ProbeStream,
+    deinterlace: Deinterlace,
+    decode: DecodeCaps,
+    hw_deinterlace: bool,
+) -> bool {
+    let deinterlace_ok = match deinterlace {
+        Deinterlace::None => true,
+        Deinterlace::Explicit => hw_deinterlace,
+        Deinterlace::Automatic => false,
+    };
+    deinterlace_ok
+        && decode.supports(video.codec_name.as_deref(), video.pix_fmt.as_deref())
         && video.width.is_some_and(|w| w > 0 && w <= 4096)
         && video.height.is_some_and(|h| h > 0 && h <= 2304)
         && video
@@ -164,30 +283,50 @@ pub(super) fn plan(
     accel: Accel,
     video: &ProbeStream,
     hdr: Option<&str>,
-    interlaced: bool,
+    deinterlace: Deinterlace,
 ) -> Pipeline {
     if copy {
         return Pipeline::Copy;
     }
     let radeon = matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput)
         && accel.vaapi.encode
-        && !accel.qsv;
-    let decodable = hardware_decodable(
-        video,
-        interlaced,
-        radeon || (accel.qsv && matches!(accel.profile, Profile::B50 | Profile::B50OpenCl)),
-    );
-    if accel.qsv
-        && accel.profile == Profile::B50OpenCl
-        && decodable
+        && !accel.qsv.encode;
+    let qsv_decode = if accel.qsv.encode {
+        if matches!(accel.profile, Profile::B50 | Profile::B50OpenCl) {
+            DecodeCaps::extended()
+        } else {
+            accel.qsv.decode
+        }
+    } else {
+        DecodeCaps::default()
+    };
+    let vaapi_decode = if radeon {
+        DecodeCaps::extended()
+    } else {
+        DecodeCaps::baseline()
+    };
+    let qsv_decodable = accel.qsv.encode
+        && hardware_decodable(
+            video,
+            deinterlace,
+            qsv_decode,
+            hdr.is_none() && accel.qsv.deinterlace && !accel.profile.legacy_uhd630(),
+        );
+    let qsv_opencl = accel.qsv.encode
+        && !accel.profile.legacy_uhd630()
+        && (accel.qsv.opencl || accel.profile == Profile::B50OpenCl);
+    if qsv_opencl
+        && qsv_decodable
         && hdr.is_some()
         && video.pix_fmt.as_deref() == Some("yuv420p10le")
     {
         return Pipeline::QsvOpenCl;
     }
+    let vaapi_decodable =
+        hardware_decodable(video, deinterlace, vaapi_decode, false);
     if radeon
         && accel.vaapi.placebo
-        && decodable
+        && vaapi_decodable
         && hdr.is_some()
         && matches!(video.codec_name.as_deref(), Some("hevc" | "av1"))
     {
@@ -199,15 +338,17 @@ pub(super) fn plan(
     }
     if hdr.is_some() {
         match tone_map(accel.vaapi, hdr) {
-            Some(ToneMap::Vpp) if decodable && !accel.qsv => return Pipeline::VaapiDecode,
-            Some(ToneMap::Vpp) if !accel.qsv => return Pipeline::VaapiEncode,
-            Some(ToneMap::Placebo) if !accel.qsv && accel.vaapi.encode => {
+            Some(ToneMap::Vpp) if vaapi_decodable && !accel.qsv.encode => {
+                return Pipeline::VaapiDecode
+            }
+            Some(ToneMap::Vpp) if !accel.qsv.encode => return Pipeline::VaapiEncode,
+            Some(ToneMap::Placebo) if !accel.qsv.encode && accel.vaapi.encode => {
                 return Pipeline::VaapiEncode
             }
             _ => {}
         }
-        return if accel.qsv {
-            if decodable {
+        return if accel.qsv.encode {
+            if qsv_decodable {
                 Pipeline::QsvDecode
             } else {
                 Pipeline::QsvEncode
@@ -218,15 +359,15 @@ pub(super) fn plan(
             Pipeline::Software
         };
     }
-    if accel.qsv {
-        return if decodable {
+    if accel.qsv.encode {
+        return if qsv_decodable {
             Pipeline::QsvDecode
         } else {
             Pipeline::QsvEncode
         };
     }
     if accel.vaapi.encode {
-        return if decodable {
+        return if vaapi_decodable {
             Pipeline::VaapiDecode
         } else {
             Pipeline::VaapiEncode
@@ -276,8 +417,18 @@ pub(super) async fn opencl_usable(ffmpeg: &std::path::Path, device: &std::path::
         &filter,
         "-c:v",
         "h264_qsv",
+        "-profile:v",
+        "main",
+        "-level:v",
+        "4.0",
         "-b:v",
         "4000k",
+        "-maxrate",
+        "5000k",
+        "-bufsize",
+        "10000k",
+        "-look_ahead",
+        "0",
         "-bf",
         "0",
         "-f",
@@ -285,6 +436,173 @@ pub(super) async fn opencl_usable(ffmpeg: &std::path::Path, device: &std::path::
         "-",
     ]);
     probe(ffmpeg, &args, Some(HDR10_PROBE)).await
+}
+
+async fn qsv_placebo_usable(ffmpeg: &std::path::Path, device: &std::path::Path) -> bool {
+    if !valid_device(device) {
+        return false;
+    }
+    let init = format!("qsv=viptv,child_device={}", device.display());
+    let filter = hdr_output_filter(
+        "vpp_qsv=w=128:h=128:format=p010le:scale_mode=low_power,hwdownload,format=p010le,libplacebo=w=128:h=128:format=nv12:tonemapping=bt.2390:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709:peak_detect=0,setsar=1,hwupload=extra_hw_frames=32"
+            .into(),
+    );
+    probe(
+        ffmpeg,
+        &[
+            "-init_hw_device",
+            &init,
+            "-filter_hw_device",
+            "viptv",
+            "-hwaccel",
+            "qsv",
+            "-hwaccel_output_format",
+            "qsv",
+            "-abort_on",
+            "empty_output",
+            "-c:v",
+            "hevc_qsv",
+            "-f",
+            "hevc",
+            "-i",
+            "pipe:0",
+            "-vf",
+            &filter,
+            "-c:v",
+            "h264_qsv",
+            "-profile:v",
+            "main",
+            "-level:v",
+            "4.0",
+            "-b:v",
+            "4000k",
+            "-maxrate",
+            "5000k",
+            "-bufsize",
+            "10000k",
+            "-look_ahead",
+            "0",
+            "-bf",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ],
+        Some(HDR10_PROBE),
+    )
+    .await
+}
+
+async fn qsv_deinterlace_usable(ffmpeg: &std::path::Path, device: &std::path::Path) -> bool {
+    if !valid_device(device) {
+        return false;
+    }
+    let init = format!("qsv=viptv,child_device={}", device.display());
+    probe(
+        ffmpeg,
+        &[
+            "-init_hw_device",
+            &init,
+            "-filter_hw_device",
+            "viptv",
+            "-hwaccel",
+            "qsv",
+            "-hwaccel_output_format",
+            "qsv",
+            "-abort_on",
+            "empty_output",
+            "-c:v",
+            "h264_qsv",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "vpp_qsv=deinterlace=2:w=64:h=64:format=nv12",
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-profile:v",
+            "main",
+            "-level:v",
+            "4.0",
+            "-b:v",
+            "4000k",
+            "-maxrate",
+            "5000k",
+            "-bufsize",
+            "10000k",
+            "-look_ahead",
+            "0",
+            "-bf",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ],
+        Some(PROBE_H264),
+    )
+    .await
+}
+
+async fn qsv_decode_probe(
+    ffmpeg: &std::path::Path,
+    device: &std::path::Path,
+    decoder: &str,
+    demuxer: &str,
+    sample: &'static [u8],
+) -> bool {
+    let init = format!("qsv=viptv,child_device={}", device.display());
+    probe(
+        ffmpeg,
+        &[
+            "-init_hw_device",
+            &init,
+            "-filter_hw_device",
+            "viptv",
+            "-hwaccel",
+            "qsv",
+            "-hwaccel_output_format",
+            "qsv",
+            "-abort_on",
+            "empty_output",
+            "-c:v",
+            decoder,
+            "-f",
+            demuxer,
+            "-i",
+            "pipe:0",
+            "-vf",
+            "vpp_qsv=w=64:h=64:format=nv12",
+            "-f",
+            "null",
+            "-",
+        ],
+        Some(sample),
+    )
+    .await
+}
+
+async fn qsv_decode_caps(ffmpeg: &std::path::Path, device: &std::path::Path) -> DecodeCaps {
+    let (h264, hevc_8, hevc_10, vp9_8, vp9_10, av1_8, av1_10) = tokio::join!(
+        qsv_decode_probe(ffmpeg, device, "h264_qsv", "h264", PROBE_H264),
+        qsv_decode_probe(ffmpeg, device, "hevc_qsv", "hevc", PROBE_HEVC8),
+        qsv_decode_probe(ffmpeg, device, "hevc_qsv", "hevc", HDR10_PROBE),
+        qsv_decode_probe(ffmpeg, device, "vp9_qsv", "ivf", PROBE_VP9_8),
+        qsv_decode_probe(ffmpeg, device, "vp9_qsv", "ivf", PROBE_VP9_10),
+        qsv_decode_probe(ffmpeg, device, "av1_qsv", "ivf", PROBE_AV1_8),
+        qsv_decode_probe(ffmpeg, device, "av1_qsv", "ivf", PROBE_AV1_10),
+    );
+    DecodeCaps {
+        h264,
+        hevc_8,
+        hevc_10,
+        vp9_8,
+        vp9_10,
+        av1_8,
+        av1_10,
+    }
 }
 
 pub(super) async fn bgra_cache_usable(ffmpeg: &std::path::Path) -> bool {
@@ -414,6 +732,7 @@ pub(super) fn qsv_hdr_filter(
     height: u32,
     hdr_transfer: Option<&str>,
     lut_path: Option<&std::path::Path>,
+    qsv: Qsv,
     profile: Profile,
 ) -> String {
     let (w, h) = fit(video, width, height);
@@ -422,29 +741,31 @@ pub(super) fn qsv_hdr_filter(
     } else {
         "nv12"
     };
-    if hdr_transfer == Some("smpte2084")
-        || (hdr_transfer == Some("arib-std-b67") && profile != Profile::Generic)
-    {
+    let use_placebo =
+        !profile.legacy_uhd630() && (qsv.placebo || matches!(profile, Profile::B50 | Profile::B50OpenCl));
+    let use_cache = profile == Profile::Uhd630Cache || qsv.bgra_cache;
+    let lut_allowed = hdr_transfer == Some("smpte2084")
+        || (hdr_transfer == Some("arib-std-b67")
+            && (use_placebo || profile.legacy_uhd630() || qsv.bgra_cache));
+    if lut_allowed {
         if let Some(escaped) = lut_path.and_then(escape_filter_path) {
-            let scaled = format!("vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format}");
-            if matches!(profile, Profile::B50 | Profile::B50OpenCl) {
+            let scaled = format!(
+                "vpp_qsv=w={w}:h={h}:format={format}:scale_mode=low_power,hwdownload,format={format}"
+            );
+            if use_placebo {
                 return format!(
                     "{scaled},{},hwupload=extra_hw_frames=64",
                     placebo_lut(w, h, &escaped)
                 );
             }
-            let cache = if profile == Profile::Uhd630Cache {
-                ":bgra_cache=1"
-            } else {
-                ""
-            };
-            if matches!(profile, Profile::Uhd630 | Profile::Uhd630Cache)
-                && hdr_transfer == Some("arib-std-b67")
-            {
-                return format!("{scaled},scale=flags=fast_bilinear:in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,scale=flags=fast_bilinear:in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64");
+            let cache = if use_cache { ":bgra_cache=1" } else { "" };
+            if profile.legacy_uhd630() && hdr_transfer == Some("smpte2084") {
+                return format!(
+                    "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+                );
             }
             return format!(
-                "vpp_qsv=w={w}:h={h}:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
+                "{scaled},scale=flags=fast_bilinear:in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral{cache},sidedata=mode=delete,setsar=1,scale=flags=fast_bilinear:in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64"
             );
         }
     }
@@ -482,11 +803,19 @@ fn fit(video: &ProbeStream, width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-pub(super) fn scale(video: &ProbeStream, width: u32, height: u32) -> String {
+pub(super) fn scale(
+    video: &ProbeStream,
+    width: u32,
+    height: u32,
+    deinterlace: bool,
+    hq: bool,
+) -> String {
     let (w, h) = fit(video, width, height);
+    let deint = if deinterlace { "deinterlace=2:" } else { "" };
+    let mode = if hq { ":scale_mode=hq" } else { "" };
     // scale_qsv exposes padded green rows for cropped heights (e.g. 804) on
     // the deployed Intel/FFmpeg 5.x stack. VPP preserves the visible crop.
-    format!("vpp_qsv=w={w}:h={h}:format=nv12")
+    format!("vpp_qsv={deint}w={w}:h={h}:format=nv12{mode}")
 }
 
 /// The -vf chain for a VAAPI pipeline. `deinterlace` is the CPU deinterlacer
@@ -590,6 +919,24 @@ pub(super) async fn usable(ffmpeg: &std::path::Path, device: &std::path::Path) -
             "format=nv12,hwupload=extra_hw_frames=32",
             "-c:v",
             "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-profile:v",
+            "main",
+            "-level:v",
+            "4.0",
+            "-b:v",
+            "4000k",
+            "-maxrate",
+            "5000k",
+            "-bufsize",
+            "10000k",
+            "-look_ahead",
+            "0",
+            "-async_depth",
+            "4",
+            "-bf",
+            "0",
             "-frames:v",
             "2",
             "-f",
@@ -599,6 +946,27 @@ pub(super) async fn usable(ffmpeg: &std::path::Path, device: &std::path::Path) -
         None,
     )
     .await
+}
+
+pub(super) async fn qsv(ffmpeg: &std::path::Path, device: &std::path::Path) -> Qsv {
+    if !usable(ffmpeg, device).await {
+        return Qsv::default();
+    }
+    let (decode, opencl, placebo, bgra_cache, deinterlace) = tokio::join!(
+        qsv_decode_caps(ffmpeg, device),
+        opencl_usable(ffmpeg, device),
+        qsv_placebo_usable(ffmpeg, device),
+        bgra_cache_usable(ffmpeg),
+        qsv_deinterlace_usable(ffmpeg, device),
+    );
+    Qsv {
+        encode: true,
+        decode,
+        opencl,
+        placebo,
+        bgra_cache,
+        deinterlace,
+    }
 }
 
 /// Probe exactly the filter chains `vaapi_filter` builds, on a real HDR10
@@ -690,7 +1058,7 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
     const QSV: Accel = Accel {
-        qsv: true,
+        qsv: Qsv::baseline(),
         profile: Profile::Generic,
         vaapi: Vaapi {
             encode: false,
@@ -714,21 +1082,24 @@ mod tests {
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
         );
         for hdr in [Some("smpte2084"), Some("arib-std-b67")] {
-            assert_eq!(plan(true, accel, &video, hdr, false), Pipeline::Copy);
-            assert_eq!(plan(false, accel, &video, hdr, true), Pipeline::VaapiEncode);
-            let pipeline = plan(false, accel, &video, hdr, false);
+            assert_eq!(plan(true, accel, &video, hdr, Deinterlace::None), Pipeline::Copy);
+            assert_eq!(
+                plan(false, accel, &video, hdr, Deinterlace::Explicit),
+                Pipeline::VaapiEncode
+            );
+            let pipeline = plan(false, accel, &video, hdr, Deinterlace::None);
             assert_eq!(pipeline.encoder(), "h264_vulkan");
             let fast = Accel {
                 profile: Profile::RadeonThroughput,
                 ..accel
             };
-            let upload = plan(false, fast, &video, hdr, false);
+            let upload = plan(false, fast, &video, hdr, Deinterlace::None);
             assert_eq!(upload, Pipeline::VulkanUpload);
             assert_eq!(upload.fallback(false), Some(Pipeline::Vulkan));
             assert_eq!(pipeline.fallback(false), Some(Pipeline::VaapiEncode));
         }
         assert_eq!(
-            plan(false, accel, &video, None, false),
+            plan(false, accel, &video, None, Deinterlace::None),
             Pipeline::VaapiDecode
         );
     }
@@ -754,6 +1125,7 @@ mod tests {
                 1080,
                 Some("arib-std-b67"),
                 Some(&lut),
+                Qsv::baseline(),
                 profile,
             );
             assert!(filter.contains(expected));
@@ -773,9 +1145,12 @@ mod tests {
         );
         for transfer in ["smpte2084", "arib-std-b67"] {
             let hdr = Some(transfer);
-            assert_eq!(plan(true, accel, &video, hdr, false), Pipeline::Copy);
-            assert_eq!(plan(false, accel, &video, hdr, true), Pipeline::QsvEncode);
-            let path = plan(false, accel, &video, hdr, false);
+            assert_eq!(plan(true, accel, &video, hdr, Deinterlace::None), Pipeline::Copy);
+            assert_eq!(
+                plan(false, accel, &video, hdr, Deinterlace::Explicit),
+                Pipeline::QsvEncode
+            );
+            let path = plan(false, accel, &video, hdr, Deinterlace::None);
             assert_eq!(path, Pipeline::QsvOpenCl);
             assert_eq!(path.fallback(true), Some(Pipeline::QsvDecode));
             let filter = opencl_filter(1920, 1080);
@@ -783,19 +1158,192 @@ mod tests {
             assert!(!filter.contains("hwdownload"));
             assert!(!filter.contains("hwupload"));
         }
-        assert_eq!(plan(false, accel, &video, None, false), Pipeline::QsvDecode);
+        assert_eq!(
+            plan(false, accel, &video, None, Deinterlace::None),
+            Pipeline::QsvDecode
+        );
         accel.profile = Profile::B50;
         assert_eq!(
-            plan(false, accel, &video, Some("smpte2084"), false),
+            plan(false, accel, &video, Some("smpte2084"), Deinterlace::None),
             Pipeline::QsvDecode
         );
         let lut = Some(std::path::Path::new("/tmp/curve.cube"));
         for (profile, cache) in [(Profile::Uhd630, false), (Profile::Uhd630Cache, true)] {
-            let vf = qsv_hdr_filter(&video, 1920, 1080, Some("smpte2084"), lut, profile);
+            let vf = qsv_hdr_filter(
+                &video,
+                1920,
+                1080,
+                Some("smpte2084"),
+                lut,
+                Qsv::baseline(),
+                profile,
+            );
             assert_eq!(vf.contains("bgra_cache=1"), cache);
-            let hlg = qsv_hdr_filter(&video, 1920, 1080, Some("arib-std-b67"), lut, profile);
+            let hlg = qsv_hdr_filter(
+                &video,
+                1920,
+                1080,
+                Some("arib-std-b67"),
+                lut,
+                Qsv::baseline(),
+                profile,
+            );
             assert_eq!(hlg.contains("bgra_cache=1"), cache);
         }
+    }
+
+    #[test]
+    fn gen12_uhd770_auto_configures_from_probed_capabilities_without_profile() {
+        let uhd770 = Accel {
+            qsv: Qsv {
+                encode: true,
+                decode: DecodeCaps::extended(),
+                opencl: true,
+                placebo: true,
+                bgra_cache: true,
+                deinterlace: true,
+            },
+            profile: Profile::Generic,
+            vaapi: Vaapi::default(),
+        };
+        for codec in ["hevc", "av1", "vp9"] {
+            let hdr10 = stream(
+                serde_json::json!({"codec_name":codec,"pix_fmt":"yuv420p10le","width":3840,"height":1606}),
+            );
+            for hdr in [Some("smpte2084"), Some("arib-std-b67")] {
+                assert_eq!(
+                    plan(false, uhd770, &hdr10, hdr, Deinterlace::None),
+                    Pipeline::QsvOpenCl
+                );
+            }
+            assert_eq!(
+                plan(false, uhd770, &hdr10, None, Deinterlace::None),
+                Pipeline::QsvDecode
+            );
+        }
+        let interlaced_h264 = stream(
+            serde_json::json!({"codec_name":"h264","pix_fmt":"yuv420p","width":1920,"height":1080}),
+        );
+        assert_eq!(
+            plan(false, uhd770, &interlaced_h264, None, Deinterlace::Explicit),
+            Pipeline::QsvDecode
+        );
+        assert_eq!(
+            plan(false, uhd770, &interlaced_h264, None, Deinterlace::Automatic),
+            Pipeline::QsvEncode
+        );
+        assert_eq!(
+            scale(&interlaced_h264, 1920, 1080, true, true),
+            "vpp_qsv=deinterlace=2:w=1920:h=1080:format=nv12:scale_mode=hq"
+        );
+        let lut = std::path::Path::new("/tmp/pq-mobius-33.cube");
+        let fallback_hdr = qsv_hdr_filter(
+            &stream(serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":1600})),
+            1920,
+            1080,
+            Some("smpte2084"),
+            Some(lut),
+            uhd770.qsv,
+            Profile::Generic,
+        );
+        assert!(fallback_hdr.contains("libplacebo="));
+        assert!(!fallback_hdr.contains("vpp_qsv=format=nv12"));
+    }
+
+    #[test]
+    fn per_codec_decode_probes_protect_skylake_and_unlock_uhd630_vp9() {
+        let skylake = Accel {
+            qsv: Qsv {
+                encode: true,
+                decode: DecodeCaps {
+                    h264: true,
+                    hevc_8: true,
+                    hevc_10: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            profile: Profile::Generic,
+            vaapi: Vaapi::default(),
+        };
+        let hevc8 = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p","width":1920,"height":1080}),
+        );
+        let hevc10 = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        assert_eq!(
+            plan(false, skylake, &hevc8, None, Deinterlace::None),
+            Pipeline::QsvDecode
+        );
+        assert_eq!(
+            plan(false, skylake, &hevc10, None, Deinterlace::None),
+            Pipeline::QsvEncode
+        );
+        let uhd630 = Accel {
+            qsv: Qsv {
+                encode: true,
+                decode: DecodeCaps {
+                    h264: true,
+                    hevc_8: true,
+                    hevc_10: true,
+                    vp9_8: true,
+                    vp9_10: true,
+                    av1_8: false,
+                    av1_10: false,
+                },
+                bgra_cache: true,
+                ..Default::default()
+            },
+            profile: Profile::Uhd630Cache,
+            vaapi: Vaapi::default(),
+        };
+        let vp9 = stream(
+            serde_json::json!({"codec_name":"vp9","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        let av1 = stream(
+            serde_json::json!({"codec_name":"av1","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        assert_eq!(
+            plan(false, uhd630, &vp9, None, Deinterlace::None),
+            Pipeline::QsvDecode
+        );
+        assert_eq!(
+            plan(false, uhd630, &av1, None, Deinterlace::None),
+            Pipeline::QsvEncode
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qsv_startup_probe_requires_bounded_vbr_and_discovers_capabilities() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let reject_vbr = root.path().join("no-huc-ffmpeg");
+        std::fs::write(
+            &reject_vbr,
+            "#!/bin/sh\ncase \"$*\" in *\"-maxrate 5000k\"*) exit 1 ;; esac\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&reject_vbr, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let missing_huc = qsv(&reject_vbr, std::path::Path::new("/dev/dri/renderD128")).await;
+        assert!(!missing_huc.encode, "CQP-only host must fail bounded VBR startup probe");
+
+        let gen12_mock = root.path().join("gen12-ffmpeg");
+        std::fs::write(
+            &gen12_mock,
+            "#!/bin/sh\ncase \"$*\" in *\"-c:v vp9_qsv\"*) exit 1 ;; esac\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gen12_mock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let probed = qsv(&gen12_mock, std::path::Path::new("/dev/dri/renderD128")).await;
+        assert!(probed.encode);
+        assert!(probed.opencl);
+        assert!(probed.placebo);
+        assert!(probed.bgra_cache);
+        assert!(probed.deinterlace);
+        assert!(probed.decode.h264 && probed.decode.hevc_10 && probed.decode.av1_10);
+        assert!(!probed.decode.vp9_8 && !probed.decode.vp9_10);
     }
 
     #[test]
@@ -810,12 +1358,24 @@ mod tests {
                     serde_json::json!({"codec_name":codec,"pix_fmt":pixel,"width":3840,"height":2160}),
                 );
                 for hdr in [None, Some("smpte2084"), Some("arib-std-b67")] {
-                    assert_eq!(plan(false, b50, &video, hdr, false), Pipeline::QsvDecode);
-                    assert_eq!(plan(true, b50, &video, hdr, false), Pipeline::Copy);
-                    assert_eq!(plan(false, QSV, &video, hdr, false), Pipeline::QsvEncode);
-                    assert_eq!(plan(false, b50, &video, hdr, true), Pipeline::QsvEncode);
                     assert_eq!(
-                        plan(false, Accel::default(), &video, hdr, false),
+                        plan(false, b50, &video, hdr, Deinterlace::None),
+                        Pipeline::QsvDecode
+                    );
+                    assert_eq!(
+                        plan(true, b50, &video, hdr, Deinterlace::None),
+                        Pipeline::Copy
+                    );
+                    assert_eq!(
+                        plan(false, QSV, &video, hdr, Deinterlace::None),
+                        Pipeline::QsvEncode
+                    );
+                    assert_eq!(
+                        plan(false, b50, &video, hdr, Deinterlace::Explicit),
+                        Pipeline::QsvEncode
+                    );
+                    assert_eq!(
+                        plan(false, Accel::default(), &video, hdr, Deinterlace::None),
                         Pipeline::Software
                     );
                 }
@@ -829,20 +1389,32 @@ mod tests {
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":1600}),
         );
         let lut = std::path::Path::new("/tmp/a:b'c\\d/pq-mobius-33.cube");
-        let pq_lut = qsv_hdr_filter(
+        let uhd630_pq = qsv_hdr_filter(
             &video_10bit,
             1920,
             1080,
             Some("smpte2084"),
             Some(lut),
-            Profile::Generic,
+            Qsv::baseline(),
+            Profile::Uhd630,
         );
         assert_eq!(
-            pq_lut,
+            uhd630_pq,
             r"vpp_qsv=w=1920:h=800:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='/tmp/a\:b'\\\''c\\d/pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv"
         );
-        assert_eq!(pq_lut.matches("hwdownload").count(), 1);
-        assert_eq!(pq_lut.matches("hwupload").count(), 1);
+        let generic_pq = qsv_hdr_filter(
+            &video_10bit,
+            1920,
+            1080,
+            Some("smpte2084"),
+            Some(lut),
+            Qsv::baseline(),
+            Profile::Generic,
+        );
+        assert!(generic_pq.contains("scale=flags=fast_bilinear:in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64"));
+        assert!(!generic_pq.contains("vpp_qsv=format=nv12"));
+        assert_eq!(generic_pq.matches("hwdownload").count(), 1);
+        assert_eq!(generic_pq.matches("hwupload").count(), 1);
 
         let b50 = qsv_hdr_filter(
             &video_10bit,
@@ -850,6 +1422,7 @@ mod tests {
             1080,
             Some("smpte2084"),
             Some(lut),
+            Qsv::baseline(),
             Profile::B50,
         );
         assert!(b50.starts_with(
@@ -865,6 +1438,7 @@ mod tests {
             1080,
             Some("smpte2084"),
             None,
+            Qsv::baseline(),
             Profile::B50,
         );
         assert!(without_lut.contains("tonemap=tonemap=mobius"));
@@ -875,6 +1449,7 @@ mod tests {
             1080,
             Some("arib-std-b67"),
             Some(lut),
+            Qsv::baseline(),
             Profile::Generic,
         );
         assert_eq!(
@@ -892,6 +1467,7 @@ mod tests {
                 1080,
                 Some("smpte2084"),
                 None,
+                Qsv::baseline(),
                 Profile::Generic,
             );
             assert_eq!(
@@ -927,20 +1503,30 @@ mod tests {
         let video = stream(
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160,"sample_aspect_ratio":"1:1"}),
         );
-        assert_eq!(plan(true, QSV, &video, None, false), Pipeline::Copy);
+        assert_eq!(plan(true, QSV, &video, None, Deinterlace::None), Pipeline::Copy);
         assert_eq!(
-            plan(false, Accel::default(), &video, None, false),
+            plan(false, Accel::default(), &video, None, Deinterlace::None),
             Pipeline::Software
         );
-        assert_eq!(plan(false, QSV, &video, None, false), Pipeline::QsvDecode);
         assert_eq!(
-            plan(false, QSV, &video, Some("smpte2084"), false),
+            plan(false, QSV, &video, None, Deinterlace::None),
             Pipeline::QsvDecode
         );
-        assert_eq!(plan(false, QSV, &video, None, true), Pipeline::QsvEncode);
         assert_eq!(
-            scale(&video, 1920, 1080),
+            plan(false, QSV, &video, Some("smpte2084"), Deinterlace::None),
+            Pipeline::QsvDecode
+        );
+        assert_eq!(
+            plan(false, QSV, &video, None, Deinterlace::Explicit),
+            Pipeline::QsvEncode
+        );
+        assert_eq!(
+            scale(&video, 1920, 1080, false, false),
             "vpp_qsv=w=1920:h=1080:format=nv12"
+        );
+        assert_eq!(
+            scale(&video, 1920, 1080, false, true),
+            "vpp_qsv=w=1920:h=1080:format=nv12:scale_mode=hq"
         );
         assert_eq!(
             Pipeline::QsvDecode
@@ -975,7 +1561,7 @@ mod tests {
     #[test]
     fn quick_sync_hosts_decode_hdr_in_hardware_and_preserve_tone_mapping() {
         let accel = Accel {
-            qsv: true,
+            qsv: Qsv::baseline(),
             profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: false,
@@ -989,23 +1575,26 @@ mod tests {
         let av1 = stream(
             serde_json::json!({"codec_name":"av1","pix_fmt":"yuv420p10le","width":3840,"height":1600}),
         );
-        assert_eq!(plan(false, accel, &hevc, None, false), Pipeline::QsvDecode);
         assert_eq!(
-            plan(false, accel, &hevc, Some("smpte2084"), false),
+            plan(false, accel, &hevc, None, Deinterlace::None),
+            Pipeline::QsvDecode
+        );
+        assert_eq!(
+            plan(false, accel, &hevc, Some("smpte2084"), Deinterlace::None),
             Pipeline::QsvDecode,
             "HDR never plans on VAAPI while Quick Sync is proven"
         );
         // Undecodable on the GPU (AV1 on Gen 9.5) or interlaced: CPU decode.
         assert_eq!(
-            plan(false, accel, &av1, Some("smpte2084"), false),
+            plan(false, accel, &av1, Some("smpte2084"), Deinterlace::None),
             Pipeline::QsvEncode
         );
         assert_eq!(
-            plan(false, accel, &hevc, Some("smpte2084"), true),
+            plan(false, accel, &hevc, Some("smpte2084"), Deinterlace::Explicit),
             Pipeline::QsvEncode
         );
         assert_eq!(
-            plan(false, accel, &hevc, Some("arib-std-b67"), false),
+            plan(false, accel, &hevc, Some("arib-std-b67"), Deinterlace::None),
             Pipeline::QsvDecode
         );
         assert_eq!(
@@ -1022,7 +1611,7 @@ mod tests {
         );
         // A sole-VAAPI host (no Quick Sync) still plans HDR10 on the VPP.
         let vaapi_only = Accel {
-            qsv: false,
+            qsv: Qsv::default(),
             profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
@@ -1031,7 +1620,7 @@ mod tests {
             },
         };
         assert_eq!(
-            plan(false, vaapi_only, &hevc, Some("smpte2084"), false),
+            plan(false, vaapi_only, &hevc, Some("smpte2084"), Deinterlace::None),
             Pipeline::VaapiDecode
         );
         let filter = vaapi_filter(
@@ -1067,7 +1656,7 @@ mod tests {
     #[test]
     fn vaapi_hosts_transcode_on_the_gpu_with_vulkan_tone_mapping() {
         let accel = Accel {
-            qsv: false,
+            qsv: Qsv::default(),
             profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
@@ -1085,19 +1674,19 @@ mod tests {
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
         );
         assert_eq!(
-            plan(false, accel, &h264, None, false),
+            plan(false, accel, &h264, None, Deinterlace::None),
             Pipeline::VaapiDecode
         );
         assert_eq!(
-            plan(false, accel, &anamorphic, None, false),
+            plan(false, accel, &anamorphic, None, Deinterlace::None),
             Pipeline::VaapiEncode
         );
         assert_eq!(
-            plan(false, accel, &hevc, Some("smpte2084"), false),
+            plan(false, accel, &hevc, Some("smpte2084"), Deinterlace::None),
             Pipeline::VaapiEncode
         );
         assert_eq!(
-            plan(false, accel, &hevc, Some("arib-std-b67"), false),
+            plan(false, accel, &hevc, Some("arib-std-b67"), Deinterlace::None),
             Pipeline::VaapiEncode,
             "libplacebo also converts HLG"
         );
@@ -1148,7 +1737,7 @@ mod tests {
             plan(
                 false,
                 Accel {
-                    qsv: false,
+                    qsv: Qsv::default(),
                     profile: Profile::Generic,
                     vaapi: Vaapi {
                         encode: true,
@@ -1158,7 +1747,7 @@ mod tests {
                 },
                 &hevc,
                 Some("smpte2084"),
-                false
+                Deinterlace::None
             ),
             Pipeline::VaapiEncode
         );
@@ -1183,7 +1772,17 @@ mod tests {
     /// The embedded sample really is HDR10 with the metadata tonemap_vaapi needs.
     #[test]
     fn embedded_probe_is_an_hevc_hdr10_bitstream() {
-        assert!(HDR10_PROBE.len() < 4096);
+        for sample in [
+            HDR10_PROBE,
+            PROBE_H264,
+            PROBE_HEVC8,
+            PROBE_VP9_8,
+            PROBE_VP9_10,
+            PROBE_AV1_8,
+            PROBE_AV1_10,
+        ] {
+            assert!(!sample.is_empty() && sample.len() < 4096);
+        }
         assert!(HDR10_PROBE.starts_with(&[0, 0, 0, 1]));
         // HEVC SEI prefix NAL (type 39) carrying mastering display (137) and
         // content light level (144) payloads.
