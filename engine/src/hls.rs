@@ -554,6 +554,15 @@ fn hdr_filter_with_size(size: &str) -> String {
         "zscale=transfer=linear:npl=100,format=gbrpf32le,zscale={size}:filter=bilinear:primaries=bt709,tonemap=tonemap=mobius:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited,format=yuv420p,sidedata=mode=delete,setsar=1"
     )
 }
+pub(super) fn scale_size_for(video: &ProbeStream, width: u32, height: u32) -> String {
+    if anamorphic_sar(video).is_some() {
+        anamorphic_size(width, height)
+    } else {
+        format!(
+            "w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        )
+    }
+}
 pub(super) fn scale_filter(width: u32, height: u32) -> String {
     format!(
         "scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,setsar=1"

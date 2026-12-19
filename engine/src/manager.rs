@@ -34,6 +34,7 @@ pub struct PlaybackManager {
     pub(super) filters: OnceCell<HashSet<String>>,
     pub(super) qsv_device: Option<PathBuf>,
     pub(super) qsv_ready: OnceCell<hardware::Qsv>,
+    pub(super) bgra_cache_ready: OnceCell<bool>,
     pub(super) vaapi_device: Option<PathBuf>,
     pub(super) vaapi_ready: OnceCell<hardware::Vaapi>,
     /// A VAAPI pipeline that failed on a real stream downgrades VAAPI for the
@@ -141,6 +142,7 @@ impl PlaybackManager {
             filters: OnceCell::new(),
             qsv_device,
             qsv_ready: OnceCell::new(),
+            bgra_cache_ready: OnceCell::new(),
             vaapi_device,
             vaapi_ready: OnceCell::new(),
             vaapi_failed: AtomicBool::new(false),
@@ -214,6 +216,16 @@ impl PlaybackManager {
             .get_or_try_init(|| cleanup_orphans(&self.config.root))
             .await
             .map(|_| ())
+    }
+
+    pub(super) async fn bgra_cache_available(&self) -> bool {
+        if let Some(qsv) = self.qsv_ready.get().filter(|qsv| qsv.encode) {
+            return qsv.bgra_cache;
+        }
+        *self
+            .bgra_cache_ready
+            .get_or_init(|| hardware::bgra_cache_usable(&self.config.ffmpeg))
+            .await
     }
 
     pub(super) async fn qsv_available(&self) -> hardware::Qsv {

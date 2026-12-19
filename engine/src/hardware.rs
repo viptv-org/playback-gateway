@@ -791,6 +791,23 @@ pub(super) fn vulkan_filter(
     }
 }
 
+pub(super) fn software_hdr_lut_filter(
+    video: &ProbeStream,
+    width: u32,
+    height: u32,
+    deinterlace: Option<&str>,
+    lut_path: &std::path::Path,
+) -> Option<String> {
+    let escaped = escape_filter_path(lut_path)?;
+    let size = hls::scale_size_for(video, width, height);
+    let before = deinterlace
+        .map(|filter| format!("{filter},"))
+        .unwrap_or_default();
+    Some(format!(
+        "{before}scale={size}:flags=fast_bilinear:in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='{escaped}':interp=tetrahedral:bgra_cache=1,sidedata=mode=delete,setsar=1,scale=flags=fast_bilinear:in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    ))
+}
+
 pub(super) fn qsv_hdr_filter(
     video: &ProbeStream,
     width: u32,
@@ -2051,6 +2068,33 @@ mod tests {
             Pipeline::VaapiEncode
         );
         assert_eq!(tone_map(accel.vaapi, None), None);
+    }
+
+    #[test]
+    fn software_hdr_lut_filter_handles_square_anamorphic_and_deinterlace() {
+        let lut = std::path::Path::new("/tmp/pq-mobius-33.cube");
+        let square = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160,"sample_aspect_ratio":"1:1"}),
+        );
+        let filter = software_hdr_lut_filter(&square, 1920, 1080, None, lut).unwrap();
+        assert!(filter.starts_with("scale=w='min(iw,1920)':h='min(ih,1080)'"));
+        assert!(filter.contains("lut3d=file='/tmp/pq-mobius-33.cube':interp=tetrahedral:bgra_cache=1"));
+        assert!(filter.contains("sidedata=mode=delete,setsar=1"));
+        assert!(filter.ends_with("format=yuv420p,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"));
+
+        let anamorphic = stream(
+            serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":1440,"height":1080,"sample_aspect_ratio":"4:3"}),
+        );
+        let deint = software_hdr_lut_filter(
+            &anamorphic,
+            1920,
+            1080,
+            Some("bwdif=mode=send_frame:parity=auto:deint=all,setfield=prog"),
+            lut,
+        )
+        .unwrap();
+        assert!(deint.starts_with("bwdif=mode=send_frame:parity=auto:deint=all,setfield=prog,scale=w='trunc(min(iw*sar,"));
+        assert!(deint.contains(":bgra_cache=1"));
     }
 
     #[test]

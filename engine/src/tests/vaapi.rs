@@ -72,6 +72,93 @@ async fn software_hdr_conversion_retains_encoder_color_metadata() {
     manager.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn software_hdr_uses_cached_mobius_lut_when_available_for_pq_and_hlg() {
+    const HLG_HEVC: &str = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","profile":"Main 10","width":3840,"height":1600,"pix_fmt":"yuv420p10le","sample_aspect_ratio":"1:1","field_order":"progressive","color_transfer":"arib-std-b67","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"matroska,webm","duration":"10"}}"#;
+
+    for (probe_json, expected_lut) in [(HDR10_HEVC, "pq-mobius-33.cube"), (HLG_HEVC, "hlg-mobius-33.cube")] {
+        let root = tempfile::tempdir().unwrap();
+        let (ffprobe, ffmpeg) = scripted(root.path(), probe_json, "never-matches");
+        let manager = PlaybackManager::new(Config {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe,
+            root: root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        });
+        manager.bgra_cache_ready.set(true).unwrap();
+        manager
+            .filters
+            .set(["zscale", "tonemap", "sidedata", "lut3d"].map(String::from).into())
+            .unwrap();
+        let result = manager
+            .start_with_permit(
+                "http://fixture.invalid/video".into(),
+                HashMap::new(),
+                0.0,
+                Some(Capabilities {
+                    max_width: 1920,
+                    max_height: 1080,
+                    ..Default::default()
+                }),
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
+        assert!(attempts.contains("-c:v libx264"), "{attempts}");
+        assert!(attempts.contains(expected_lut), "{attempts}");
+        assert!(attempts.contains(":interp=tetrahedral:bgra_cache=1"), "{attempts}");
+        assert!(
+            attempts.contains("setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"),
+            "{attempts}"
+        );
+        assert!(attempts.contains("sidedata=mode=delete"), "{attempts}");
+        assert!(!attempts.contains("tonemap=tonemap=mobius"), "{attempts}");
+        assert!(manager.stop(&result.id).await);
+        manager.shutdown().await;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (ffprobe, ffmpeg) = scripted(root.path(), HDR10_HEVC, "never-matches");
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe,
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    manager.bgra_cache_ready.set(false).unwrap();
+    manager
+        .filters
+        .set(["zscale", "tonemap", "sidedata", "lut3d"].map(String::from).into())
+        .unwrap();
+    let result = manager
+        .start_with_permit(
+            "http://fixture.invalid/video".into(),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                ..Default::default()
+            }),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
+    assert!(attempts.contains("tonemap=tonemap=mobius"), "{attempts}");
+    assert!(!attempts.contains("lut3d="), "{attempts}");
+    assert!(manager.stop(&result.id).await);
+    manager.shutdown().await;
+}
+
 /// A Quick Sync host whose VPP tone maps: HDR plans directly on the qualified
 /// Quick Sync pipeline with CPU tone mapping inside it — VAAPI is never
 /// attempted while Quick Sync is proven, so a VAAPI device whose startup probe
