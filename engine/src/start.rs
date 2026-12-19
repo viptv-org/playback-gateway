@@ -74,12 +74,12 @@ fn gpu_video_args(gop: &str, force_key_frames: &str, encoder: &str, rate: &str) 
     .collect()
 }
 
-pub(super) fn qsv_video_args(gop: &str, force_key_frames: &str) -> Vec<String> {
+pub(super) fn qsv_video_args(gop: &str, force_key_frames: &str, preset: &str) -> Vec<String> {
     [
         "-c:v",
         "h264_qsv",
         "-preset",
-        "veryfast",
+        preset,
         "-profile:v",
         "main",
         "-level:v",
@@ -1115,12 +1115,19 @@ impl PlaybackManager {
             } else {
                 self.accel().await
             };
+            let deinterlace_mode = if interlaced {
+                hardware::Deinterlace::Explicit
+            } else if automatic_deinterlace {
+                hardware::Deinterlace::Automatic
+            } else {
+                hardware::Deinterlace::None
+            };
             let mut pipeline = hardware::plan(
                 copy_video,
                 accel,
                 probe.video()?,
                 hdr_transfer,
-                deinterlace_needed,
+                deinterlace_mode,
             );
             // The deployed QSV H.264 decoder can attach post-seek PTS to
             // earlier pictures (measured ~0.8 s against software decoding),
@@ -1133,13 +1140,20 @@ impl PlaybackManager {
                 pipeline = hardware::Pipeline::QsvEncode;
             }
             let tone_map = hardware::tone_map(accel.vaapi, hdr_transfer);
+            let qsv_placebo = !accel.profile.legacy_uhd630()
+                && (accel.qsv.placebo
+                    || matches!(accel.profile, hardware::Profile::B50 | hardware::Profile::B50OpenCl));
             let use_lut = match pipeline {
                 hardware::Pipeline::Vulkan | hardware::Pipeline::VulkanUpload => true,
-                hardware::Pipeline::QsvOpenCl | hardware::Pipeline::QsvDecode => match accel.profile {
-                    hardware::Profile::B50 | hardware::Profile::B50OpenCl => placebo_available,
-                    hardware::Profile::Uhd630 | hardware::Profile::Uhd630Cache => lut3d_available,
-                    _ => lut3d_available && hdr_transfer == Some("smpte2084"),
-                },
+                hardware::Pipeline::QsvOpenCl | hardware::Pipeline::QsvDecode => {
+                    if qsv_placebo {
+                        placebo_available
+                    } else if accel.profile.legacy_uhd630() || accel.qsv.bgra_cache {
+                        lut3d_available
+                    } else {
+                        lut3d_available && hdr_transfer == Some("smpte2084")
+                    }
+                }
                 _ => false,
             };
             let lut = if let Some(transfer) = hdr_transfer.filter(|_| use_lut) {
@@ -1304,10 +1318,17 @@ impl PlaybackManager {
                                     height,
                                     hdr_transfer,
                                     lut.as_deref(),
+                                    accel.qsv,
                                     accel.profile,
                                 )
                             } else {
-                                hardware::scale(probe.video()?, width, height)
+                                hardware::scale(
+                                    probe.video()?,
+                                    width,
+                                    height,
+                                    interlaced,
+                                    !accel.profile.legacy_uhd630(),
+                                )
                             }
                         }
                         hardware::Pipeline::QsvEncode => format!(
@@ -1355,7 +1376,12 @@ impl PlaybackManager {
                     } else if pipeline.vaapi() {
                         cmd.args(vaapi_video_args(&gop, &force_key_frames));
                     } else if pipeline.accelerated() {
-                        cmd.args(qsv_video_args(&gop, &force_key_frames));
+                        let preset = if accel.profile.legacy_uhd630() {
+                            "veryfast"
+                        } else {
+                            "medium"
+                        };
+                        cmd.args(qsv_video_args(&gop, &force_key_frames, preset));
                     } else {
                         // No `-tune zerolatency`: ultrafast already disables B-frames,
                         // lookahead and mbtree, so the tune mainly swapped frame threads
@@ -1675,7 +1701,7 @@ impl PlaybackManager {
                     // same failing pipeline first.
                     self.note_vaapi_failure();
                 }
-                if let Some(next) = pipeline.fallback(accel.qsv) {
+                if let Some(next) = pipeline.fallback(accel.qsv.encode) {
                     if let Some(mut child) = session.child.take() {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
@@ -1709,8 +1735,8 @@ impl PlaybackManager {
                 tone_map = ?if pipeline == hardware::Pipeline::QsvOpenCl {
                     Some(hardware::ToneMap::OpenCl)
                 } else if pipeline.vulkan()
-                    || (pipeline == hardware::Pipeline::QsvDecode
-                        && matches!(accel.profile, hardware::Profile::B50 | hardware::Profile::B50OpenCl) && lut.is_some()) {
+                    || (pipeline == hardware::Pipeline::QsvDecode && qsv_placebo && lut.is_some())
+                {
                     Some(hardware::ToneMap::Placebo)
                 } else if pipeline.vaapi() {
                     tone_map

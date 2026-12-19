@@ -181,7 +181,7 @@ printf '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment-000000000.ts\n#EXT
         },
         Some("/dev/dri/renderD128".into()),
     );
-    manager.qsv_ready.set(true).unwrap();
+    manager.qsv_ready.set(hardware::Qsv::baseline()).unwrap();
     manager.vaapi_ready.set(hardware::Vaapi::default()).unwrap();
     let provider = Arc::new(Semaphore::new(1));
     let result = manager

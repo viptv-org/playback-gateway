@@ -92,7 +92,7 @@ async fn failing_gpu_tone_mapping_keeps_a_qualified_qsv_encoder() {
         },
         Some("/dev/dri/renderD128".into()),
     );
-    manager.qsv_ready.set(true).unwrap();
+    manager.qsv_ready.set(hardware::Qsv::baseline()).unwrap();
     manager
         .vaapi_ready
         .set(hardware::Vaapi {
@@ -167,7 +167,7 @@ async fn qsv_pq_uses_lut3d_when_available_and_hlg_uses_prescaled_zscale() {
         },
         Some("/dev/dri/renderD128".into()),
     );
-    manager.qsv_ready.set(true).unwrap();
+    manager.qsv_ready.set(hardware::Qsv::baseline()).unwrap();
     manager
         .filters
         .set(["zscale", "tonemap", "sidedata", "lut3d"].map(String::from).into())
@@ -189,8 +189,8 @@ async fn qsv_pq_uses_lut3d_when_available_and_hlg_uses_prescaled_zscale() {
         .await
         .unwrap();
     let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
-    assert!(attempts.contains("vpp_qsv=w=1920:h=800:format=bgra:scale_mode=low_power,hwdownload,format=bgra,lut3d=file='"));
-    assert!(attempts.contains("pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,hwupload=extra_hw_frames=64,vpp_qsv=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,sidedata=mode=delete"));
+    assert!(attempts.contains("vpp_qsv=w=1920:h=800:format=p010le:scale_mode=low_power,hwdownload,format=p010le,scale=flags=fast_bilinear:in_color_matrix=bt2020:in_range=auto:out_range=pc,format=bgra,lut3d=file='"));
+    assert!(attempts.contains("pq-mobius-33.cube':interp=tetrahedral,sidedata=mode=delete,setsar=1,scale=flags=fast_bilinear:in_range=pc:out_range=tv:out_color_matrix=bt709,format=nv12,hwupload=extra_hw_frames=64,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,sidedata=mode=delete"));
     assert!(attempts.contains("-async_depth 4"));
     assert!(attempts.contains("-filter_threads "));
     assert!(media_root.join(".luts").join("pq-mobius-33.cube").is_file());
@@ -209,7 +209,7 @@ async fn qsv_pq_uses_lut3d_when_available_and_hlg_uses_prescaled_zscale() {
         },
         Some("/dev/dri/renderD128".into()),
     );
-    manager.qsv_ready.set(true).unwrap();
+    manager.qsv_ready.set(hardware::Qsv::baseline()).unwrap();
     manager
         .filters
         .set(["zscale", "tonemap", "sidedata", "lut3d"].map(String::from).into())
@@ -252,7 +252,7 @@ async fn failed_hdr_hardware_decode_retries_cpu_decode_with_the_same_qsv_encoder
         },
         Some("/dev/dri/renderD128".into()),
     );
-    manager.qsv_ready.set(true).unwrap();
+    manager.qsv_ready.set(hardware::Qsv::baseline()).unwrap();
     manager
         .filters
         .set(["zscale", "tonemap", "sidedata"].map(String::from).into())
@@ -288,6 +288,115 @@ async fn failed_hdr_hardware_decode_retries_cpu_decode_with_the_same_qsv_encoder
     }
     assert_eq!(result.video_mode, "encode");
     assert_eq!(result.audio_mode, "copy");
+    assert!(manager.stop(&result.id).await);
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gen12_auto_qsv_runs_opencl_av1_hdr_and_gpu_deinterlace_without_profile() {
+    const AV1_HDR10: &str = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"av1","profile":"Main","width":3840,"height":1606,"pix_fmt":"yuv420p10le","sample_aspect_ratio":"1:1","field_order":"progressive","color_transfer":"smpte2084","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"matroska,webm","duration":"10"}}"#;
+    const INTERLACED_1080I: &str = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","width":1920,"height":1080,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","field_order":"tt","avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"mpegts","duration":"10"}}"#;
+
+    let gen12_qsv = hardware::Qsv {
+        encode: true,
+        decode: hardware::DecodeCaps::extended(),
+        opencl: true,
+        placebo: true,
+        bgra_cache: true,
+        deinterlace: true,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (ffprobe, ffmpeg) = scripted(root.path(), AV1_HDR10, "tonemap_opencl");
+    let manager = PlaybackManager::new_with_qsv(
+        Config {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe,
+            root: root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        },
+        Some("/dev/dri/renderD128".into()),
+    );
+    manager.qsv_ready.set(gen12_qsv).unwrap();
+    manager
+        .filters
+        .set(
+            ["zscale", "tonemap", "sidedata", "lut3d", "libplacebo"]
+                .map(String::from)
+                .into(),
+        )
+        .unwrap();
+    assert_eq!(manager.acceleration_status(), "qsv");
+    assert_eq!(manager.tone_mapping_status(), "opencl");
+    let result = manager
+        .start_with_permit(
+            "http://fixture.invalid/av1-hdr".into(),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                ..Default::default()
+            }),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
+    let attempts: Vec<_> = attempts.lines().collect();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert!(attempts[0].contains("-c:v av1_qsv"));
+    assert!(attempts[0].contains("tonemap_opencl=viptv_lut=1"));
+    assert!(attempts[0].contains("-preset medium"));
+    assert!(attempts[1].contains("-c:v av1_qsv"));
+    assert!(attempts[1].contains("libplacebo="));
+    assert!(attempts[1].contains("pq-mobius-33.cube"));
+    assert!(!attempts[1].contains("vpp_qsv=format=nv12"));
+    assert!(manager.stop(&result.id).await);
+    manager.shutdown().await;
+
+    let root = tempfile::tempdir().unwrap();
+    let (ffprobe, ffmpeg) = scripted(root.path(), INTERLACED_1080I, "never-matches");
+    let manager = PlaybackManager::new_with_qsv(
+        Config {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe,
+            root: root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        },
+        Some("/dev/dri/renderD128".into()),
+    );
+    manager.qsv_ready.set(gen12_qsv).unwrap();
+    manager
+        .filters
+        .set(["bwdif", "zscale", "tonemap", "sidedata"].map(String::from).into())
+        .unwrap();
+    let result = manager
+        .start_with_permit(
+            "http://fixture.invalid/live-1080i".into(),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                ..Default::default()
+            }),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let attempts = std::fs::read_to_string(ffmpeg.with_extension("attempts")).unwrap();
+    assert!(attempts.contains("-c:v h264_qsv"));
+    assert!(attempts.contains("vpp_qsv=deinterlace=2:w=1920:h=1080:format=nv12:scale_mode=hq"));
+    assert!(attempts.contains("-preset medium"));
+    assert!(!attempts.contains("bwdif"));
     assert!(manager.stop(&result.id).await);
     manager.shutdown().await;
 }
