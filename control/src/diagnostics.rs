@@ -9,6 +9,31 @@ pub(crate) fn tag(value: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+/// A bounded diagnostic reason without URLs, query strings or credentials.
+pub(crate) fn safe_reason(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let clean = if word.contains("://")
+            || word.contains('=')
+            || word.contains("/media/")
+            || word.starts_with('/')
+        {
+            "<redacted>"
+        } else if word.len() > 96 {
+            &word[..96]
+        } else {
+            word
+        };
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(clean);
+        if out.len() >= 240 {
+            break;
+        }
+    }
+    out
+}
 fn operation(path: &str) -> &'static str {
     if path == "/v1/sessions" {
         "create"
@@ -114,6 +139,16 @@ mod tests {
             assert!(!logs.contains(secret));
         }
     }
+    #[test]
+    fn safe_reason_keeps_diagnosis_without_urls_or_tokens() {
+        let reason = safe_reason("Upstream https://media.example/private.mkv?token=secret returned HTTP 403");
+        assert!(reason.contains("Upstream"));
+        assert!(reason.contains("returned HTTP 403"));
+        assert!(!reason.contains("https://"));
+        assert!(!reason.contains("secret"));
+        assert!(!reason.contains("private.mkv"));
+    }
+
     #[test]
     fn media_token_and_source_are_not_diagnostic_fields() {
         assert_eq!(

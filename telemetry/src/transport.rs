@@ -27,6 +27,7 @@ pub(crate) struct ExportStats {
 pub(crate) struct Transport {
     client: reqwest::blocking::Client,
     endpoint: String,
+    auth_header: &'static str,
     key: http::HeaderValue,
     budget: Arc<Budget>,
     pub stats: Arc<ExportStats>,
@@ -54,6 +55,7 @@ impl Transport {
         Ok(Self {
             client,
             endpoint: settings.endpoint.clone(),
+            auth_header: settings.auth_header,
             key,
             budget: Arc::new(budget),
             stats,
@@ -115,7 +117,7 @@ impl HttpClient for Transport {
         let result = self
             .client
             .post(uri)
-            .header("api-key", self.key.clone())
+            .header(self.auth_header, self.key.clone())
             .header(http::header::CONTENT_TYPE, "application/x-protobuf")
             .body(request.into_body())
             .send();

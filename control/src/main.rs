@@ -131,13 +131,27 @@ fn optional_torrent_port(value: Option<&str>) -> Result<Option<u16>, &'static st
         })
         .transpose()
 }
-fn main() {
+fn install_tracing(log_layer: Option<service_telemetry::logs::LogLayer>) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
     // Engine warnings contain closed categories, not source URLs or headers.
     // Exclude dependency transport events and arbitrary environment filters.
-    tracing_subscriber::fmt()
-        .with_env_filter("off,playback_engine=info,playback_gateway=info,service_telemetry=warn")
-        .with_ansi(false)
-        .init();
+    let filter = tracing_subscriber::EnvFilter::new(
+        "off,playback_engine=info,playback_gateway=info,service_telemetry=warn",
+    );
+    let fmt = tracing_subscriber::fmt::layer().with_ansi(false);
+    match log_layer {
+        Some(logs) => tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt)
+            .with(logs)
+            .init(),
+        None => tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt)
+            .init(),
+    }
+}
+fn main() {
     let result = Settings::read().and_then(|settings| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -237,18 +251,19 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
         )
         .map_err(|_| "credential permissions unavailable")?;
     }
-    let telemetry = match service_telemetry::Telemetry::initialize(
+    let initialized = service_telemetry::Telemetry::initialize(
         service_telemetry::Service::Gateway,
         settings.data.join("observability-budget.json"),
     )
-    .await
-    {
-        Ok(telemetry) => telemetry,
-        Err(reason) => {
-            tracing::warn!(?reason, "Optional observability disabled");
-            service_telemetry::Telemetry::default()
-        }
+    .await;
+    let (telemetry, observability_warning) = match initialized {
+        Ok(telemetry) => (telemetry, None),
+        Err(reason) => (service_telemetry::Telemetry::default(), Some(reason)),
     };
+    install_tracing(telemetry.log_layer());
+    if let Some(reason) = observability_warning {
+        tracing::warn!(?reason, "Optional observability disabled");
+    }
     tracing::info!(
         observability_enabled = telemetry.enabled(),
         "Optional observability configured"

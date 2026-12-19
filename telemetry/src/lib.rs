@@ -1,6 +1,7 @@
 //! Opt-in, bounded service telemetry. Application data is never an export field.
 mod budget;
 mod config;
+pub mod logs;
 pub mod middleware;
 mod operation;
 mod trace_export;
@@ -278,6 +279,11 @@ impl Telemetry {
     }
     pub fn enabled(&self) -> bool {
         self.inner.is_some()
+    }
+    pub fn log_layer(&self) -> Option<logs::LogLayer> {
+        self.inner
+            .as_ref()
+            .map(|inner| logs::LogLayer { logger: inner.logger.clone() })
     }
     pub fn background_context(&self) -> RequestContext {
         RequestContext {

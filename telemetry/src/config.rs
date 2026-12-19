@@ -3,6 +3,7 @@ use zeroize::Zeroizing;
 
 pub(crate) struct Settings {
     pub endpoint: String,
+    pub auth_header: &'static str,
     pub key: Zeroizing<String>,
     pub budget: PathBuf,
     pub daily_bytes: u64,
@@ -16,6 +17,7 @@ pub enum ConfigError {
     MissingLicenseKey,
     InvalidLicenseKey,
     InvalidRegion,
+    InvalidEndpoint,
     InvalidBudget,
     InvalidSampleRate,
     InvalidInterval,
@@ -33,17 +35,41 @@ impl Settings {
             Some("true") | Some("1") => {}
             _ => return Err(ConfigError::InvalidEnableFlag),
         }
-        let key =
-            Zeroizing::new(get("NEW_RELIC_LICENSE_KEY").ok_or(ConfigError::MissingLicenseKey)?);
-        if key.len() < 16 || key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(ConfigError::InvalidLicenseKey);
-        }
-        let endpoint = match get("NEW_RELIC_REGION").as_deref().unwrap_or("US") {
-            "US" => "https://otlp.nr-data.net:4318",
-            "EU" => "https://otlp.eu01.nr-data.net:4318",
-            _ => return Err(ConfigError::InvalidRegion),
-        }
-        .to_owned();
+        let (endpoint, auth_header, key) = if let Some(endpoint) = get("OBSERVABILITY_OTLP_ENDPOINT")
+            .filter(|value| !value.is_empty())
+        {
+            let endpoint = endpoint.trim_end_matches('/').to_owned();
+            if endpoint.len() > 512
+                || !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+                || endpoint.contains([' ', '\t', '\r', '\n', '?', '#', '@'])
+            {
+                return Err(ConfigError::InvalidEndpoint);
+            }
+            let authorization = Zeroizing::new(
+                get("OBSERVABILITY_OTLP_AUTHORIZATION")
+                    .ok_or(ConfigError::MissingLicenseKey)?,
+            );
+            if authorization.len() < 8
+                || authorization.len() > 1024
+                || !authorization.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            {
+                return Err(ConfigError::InvalidLicenseKey);
+            }
+            (endpoint, "authorization", authorization)
+        } else {
+            let key =
+                Zeroizing::new(get("NEW_RELIC_LICENSE_KEY").ok_or(ConfigError::MissingLicenseKey)?);
+            if key.len() < 16 || key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(ConfigError::InvalidLicenseKey);
+            }
+            let endpoint = match get("NEW_RELIC_REGION").as_deref().unwrap_or("US") {
+                "US" => "https://otlp.nr-data.net:4318",
+                "EU" => "https://otlp.eu01.nr-data.net:4318",
+                _ => return Err(ConfigError::InvalidRegion),
+            }
+            .to_owned();
+            (endpoint, "api-key", key)
+        };
         let budget = get("OBSERVABILITY_BUDGET_PATH")
             .map(PathBuf::from)
             .unwrap_or(default_budget);
@@ -73,6 +99,7 @@ impl Settings {
         }
         Ok(Some(Self {
             endpoint,
+            auth_header,
             key,
             budget,
             daily_bytes,
@@ -126,5 +153,18 @@ mod tests {
             Settings::read(|_| Some("private-input".into()), "/tmp/budget".into()).err(),
             Some(ConfigError::InvalidEnableFlag)
         );
+    }
+    #[test]
+    fn accepts_a_self_hosted_otlp_endpoint_with_explicit_authorization() {
+        let get = |name: &str| match name {
+            "OBSERVABILITY_ENABLED" => Some("true".into()),
+            "OBSERVABILITY_OTLP_ENDPOINT" => Some("http://openobserve:5080/api/default/".into()),
+            "OBSERVABILITY_OTLP_AUTHORIZATION" => Some("Basic dGVzdDp0ZXN0".into()),
+            _ => None,
+        };
+        let settings = Settings::read(get, "/tmp/budget".into()).unwrap().unwrap();
+        assert_eq!(settings.endpoint, "http://openobserve:5080/api/default");
+        assert_eq!(settings.auth_header, "authorization");
+        assert!(settings.key.starts_with("Basic "));
     }
 }

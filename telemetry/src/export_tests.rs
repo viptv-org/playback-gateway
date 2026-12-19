@@ -59,6 +59,7 @@ async fn telemetry(endpoint: String, path: PathBuf, rate: f64, daily_bytes: u64)
             Service::Api,
             config::Settings {
                 endpoint,
+                auth_header: "api-key",
                 key: zeroize::Zeroizing::new("fixture-ingest-key-not-real".into()),
                 budget: path,
                 daily_bytes,

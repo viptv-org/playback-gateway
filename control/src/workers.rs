@@ -556,7 +556,10 @@ impl Workers {
         )
         .await
         .map_err(|_| "startup_timeout")?
-        .map_err(|_| "source_preparation_failed")?;
+        .map_err(|error| {
+            tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
+            "source_preparation_failed"
+        })?;
         let plan = prepared.plan.as_ref().ok_or("unsupported_output")?;
         // Live progressive is the same-container remux subset only. On-demand
         // progressive keeps its pre-existing original-file transport.

@@ -1,15 +1,20 @@
 # Optional service telemetry
 
-OpenTelemetry traces, metrics and structured failure events, sent via OTLP
-HTTP/protobuf to New Relic. Disabled by default; no exporter threads, budget
-file or network activity exist until explicitly enabled. Initialization failure
-disables monitoring without preventing service startup.
+OpenTelemetry traces, metrics and structured logs sent via OTLP HTTP/protobuf.
+The default destination is New Relic; a self-hosted OTLP endpoint (for example
+OpenObserve at `http://openobserve:5080/api/default`) can be selected with
+`OBSERVABILITY_OTLP_ENDPOINT` and `OBSERVABILITY_OTLP_AUTHORIZATION`. Disabled
+by default; no exporter threads, budget file or network activity exist until
+explicitly enabled. Initialization failure disables monitoring without
+preventing service startup.
 
 Configuration:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OBSERVABILITY_ENABLED` | `false` | Explicit opt-in |
+| `OBSERVABILITY_OTLP_ENDPOINT` | unset | Self-hosted OTLP/HTTP base URL; overrides New Relic |
+| `OBSERVABILITY_OTLP_AUTHORIZATION` | unset | Explicit `Authorization` header for that endpoint |
 | `NEW_RELIC_LICENSE_KEY` | unset | Ingest-only license key, never a user key |
 | `NEW_RELIC_REGION` | `US` | `US` or `EU`; destination is fixed |
 | `OBSERVABILITY_BUDGET_PATH` | service data directory | Absolute persistent ledger path |
@@ -35,9 +40,11 @@ processes or GPU utilization. Cancellation is
 recorded when an operation or streaming body is dropped. Media frames and
 trailers pass through without buffering. Shutdown has a bounded flush window.
 
-Only closed operation names, methods, failure categories, numeric statuses,
-durations, media modes and byte counts are exported. No source URLs, titles,
-IDs, credentials, request/response bodies, arbitrary log messages, baggage,
+Operation spans/metrics export closed operation names, methods, failure
+categories, numeric statuses, durations, media modes and byte counts. The
+logging bridge exports selected tracing events with target, level, closed
+fields and redacted URL-like values to the same bounded OTLP pipeline. No
+source URLs, titles, IDs, credentials, request/response bodies, baggage,
 tracestate or raw exception strings are forwarded. Local diagnostic logging
 remains separate. `OTEL_*` resource/header/endpoint settings cannot expand the
 export schema or redirect credentials.
