@@ -1143,19 +1143,22 @@ impl PlaybackManager {
             let qsv_placebo = !accel.profile.legacy_uhd630()
                 && (accel.qsv.placebo
                     || matches!(accel.profile, hardware::Profile::B50 | hardware::Profile::B50OpenCl));
-            let use_lut = match pipeline {
-                hardware::Pipeline::Vulkan | hardware::Pipeline::VulkanUpload => true,
-                hardware::Pipeline::QsvOpenCl | hardware::Pipeline::QsvDecode => {
-                    if qsv_placebo {
-                        placebo_available
-                    } else if accel.profile.legacy_uhd630() || accel.qsv.bgra_cache {
-                        lut3d_available
-                    } else {
-                        lut3d_available && hdr_transfer == Some("smpte2084")
+            let software_lut_enabled =
+                hdr && lut3d_available && self.bgra_cache_available().await;
+            let use_lut = software_lut_enabled
+                || match pipeline {
+                    hardware::Pipeline::Vulkan | hardware::Pipeline::VulkanUpload => true,
+                    hardware::Pipeline::QsvOpenCl | hardware::Pipeline::QsvDecode => {
+                        if qsv_placebo {
+                            placebo_available
+                        } else if accel.profile.legacy_uhd630() || accel.qsv.bgra_cache {
+                            lut3d_available
+                        } else {
+                            lut3d_available && hdr_transfer == Some("smpte2084")
+                        }
                     }
-                }
-                _ => false,
-            };
+                    _ => false,
+                };
             let lut = if let Some(transfer) = hdr_transfer.filter(|_| use_lut) {
                 hardware::ensure_mobius_lut(&root, transfer).await
             } else {
@@ -1348,7 +1351,23 @@ impl PlaybackManager {
                                 &transforms.join(","),
                             )
                         }
-                        _ => transforms.join(","),
+                        _ => {
+                            if software_lut_enabled {
+                                lut.as_deref()
+                                    .and_then(|path| {
+                                        hardware::software_hdr_lut_filter(
+                                            probe.video().ok()?,
+                                            width,
+                                            height,
+                                            deinterlace.as_deref(),
+                                            path,
+                                        )
+                                    })
+                                    .unwrap_or_else(|| transforms.join(","))
+                            } else {
+                                transforms.join(",")
+                            }
+                        }
                     };
                     let filter = if hdr && pipeline.accelerated() {
                         hardware::hdr_output_filter(filter)
