@@ -195,11 +195,18 @@ impl Qsv {
 pub(super) struct Vaapi {
     /// H.264 encoding for every transcode (only on an explicit VAAPI device).
     pub(super) encode: bool,
+    pub(super) decode: DecodeCaps,
     /// HDR10 tone mapping on the VPP (Intel iHD; Mesa drivers lack it).
     pub(super) tonemap: bool,
     /// HDR tone mapping on Vulkan through libplacebo, for drivers without VPP
     /// tone mapping such as AMD radeonsi.
     pub(super) placebo: bool,
+    /// DRM-derived Vulkan Video HDR HEVC decode + libplacebo + h264_vulkan VBR.
+    pub(super) vulkan_hevc: bool,
+    /// DRM-derived Vulkan Video HDR AV1 decode + libplacebo + h264_vulkan VBR.
+    pub(super) vulkan_av1: bool,
+    /// Hardware motion-adaptive deinterlacing via deinterlace_vaapi.
+    pub(super) deinterlace: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,6 +219,7 @@ pub(super) enum Profile {
     Uhd630Cache,
     Radeon,
     RadeonThroughput,
+    VaapiOnly,
 }
 
 impl Profile {
@@ -288,9 +296,12 @@ pub(super) fn plan(
     if copy {
         return Pipeline::Copy;
     }
-    let radeon = matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput)
-        && accel.vaapi.encode
-        && !accel.qsv.encode;
+    let vulkan_enabled = accel.vaapi.encode
+        && !accel.qsv.encode
+        && accel.profile != Profile::VaapiOnly
+        && (accel.vaapi.vulkan_hevc
+            || accel.vaapi.vulkan_av1
+            || matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput));
     let qsv_decode = if accel.qsv.encode {
         if matches!(accel.profile, Profile::B50 | Profile::B50OpenCl) {
             DecodeCaps::extended()
@@ -300,10 +311,12 @@ pub(super) fn plan(
     } else {
         DecodeCaps::default()
     };
-    let vaapi_decode = if radeon {
+    let vaapi_decode = if matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput)
+        && accel.vaapi.decode == DecodeCaps::default()
+    {
         DecodeCaps::extended()
     } else {
-        DecodeCaps::baseline()
+        accel.vaapi.decode
     };
     let qsv_decodable = accel.qsv.encode
         && hardware_decodable(
@@ -322,13 +335,29 @@ pub(super) fn plan(
     {
         return Pipeline::QsvOpenCl;
     }
-    let vaapi_decodable =
-        hardware_decodable(video, deinterlace, vaapi_decode, false);
-    if radeon
-        && accel.vaapi.placebo
-        && vaapi_decodable
+    let vaapi_decodable = hardware_decodable(
+        video,
+        deinterlace,
+        vaapi_decode,
+        hdr.is_none() && accel.vaapi.deinterlace,
+    );
+    let vulkan_hdr_codec = match video.codec_name.as_deref() {
+        Some("hevc") => {
+            accel.vaapi.vulkan_hevc
+                || matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput)
+        }
+        Some("av1") => {
+            accel.vaapi.vulkan_av1
+                || matches!(accel.profile, Profile::Radeon | Profile::RadeonThroughput)
+        }
+        _ => false,
+    };
+    let vulkan_decodable = hardware_decodable(video, deinterlace, vaapi_decode, false);
+    if vulkan_enabled
+        && (accel.vaapi.placebo || accel.vaapi.vulkan_hevc || accel.vaapi.vulkan_av1)
+        && vulkan_decodable
         && hdr.is_some()
-        && matches!(video.codec_name.as_deref(), Some("hevc" | "av1"))
+        && vulkan_hdr_codec
     {
         if accel.profile == Profile::RadeonThroughput && video.codec_name.as_deref() == Some("hevc")
         {
@@ -683,12 +712,16 @@ fn escape_filter_path(path: &std::path::Path) -> Option<String> {
     Some(escaped)
 }
 
-pub(super) const VULKAN_DEVICE: &[&str] = &[
-    "-init_hw_device",
-    "vulkan=viptv:7900 XT",
-    "-filter_hw_device",
-    "viptv",
-];
+pub(super) fn vulkan_device_args(device: &std::path::Path) -> [String; 6] {
+    [
+        "-init_hw_device".into(),
+        format!("drm=dr:{}", device.display()),
+        "-init_hw_device".into(),
+        "vulkan=viptv@dr".into(),
+        "-filter_hw_device".into(),
+        "viptv".into(),
+    ]
+}
 pub(super) const VULKAN_DECODE: &[&str] = &[
     "-hwaccel",
     "vulkan",
@@ -698,14 +731,46 @@ pub(super) const VULKAN_DECODE: &[&str] = &[
     "vulkan",
 ];
 
-pub(super) async fn vulkan_usable(ffmpeg: &std::path::Path) -> bool {
-    let mut args = VULKAN_DEVICE.to_vec();
+async fn vulkan_hdr_usable(
+    ffmpeg: &std::path::Path,
+    device: &std::path::Path,
+    demuxer: &str,
+    sample: &'static [u8],
+) -> bool {
+    if !valid_device(device) {
+        return false;
+    }
+    let dev = vulkan_device_args(device);
+    let mut args: Vec<&str> = dev.iter().map(String::as_str).collect();
     args.extend_from_slice(VULKAN_DECODE);
-    args.extend(["-f", "hevc", "-i", "pipe:0", "-vf",
+    args.extend([
+        "-f",
+        demuxer,
+        "-i",
+        "pipe:0",
+        "-vf",
         "libplacebo=format=nv12:tonemapping=bt.2390:color_trc=bt709:color_primaries=bt709:colorspace=bt709",
-        "-c:v", "h264_vulkan", "-profile:v", "main", "-level:v", "4", "-rc_mode", "vbr",
-        "-b:v", "4000k", "-maxrate", "5000k", "-bufsize", "10000k", "-bf", "0", "-f", "null", "-"]);
-    probe(ffmpeg, &args, Some(HDR10_PROBE)).await
+        "-c:v",
+        "h264_vulkan",
+        "-profile:v",
+        "main",
+        "-level:v",
+        "4",
+        "-rc_mode",
+        "vbr",
+        "-b:v",
+        "4000k",
+        "-maxrate",
+        "5000k",
+        "-bufsize",
+        "10000k",
+        "-bf",
+        "0",
+        "-f",
+        "null",
+        "-",
+    ]);
+    probe(ffmpeg, &args, Some(sample)).await
 }
 
 fn placebo_lut(w: u32, h: u32, escaped: &str) -> String {
@@ -828,6 +893,7 @@ pub(super) fn vaapi_filter(
     width: u32,
     height: u32,
     deinterlace: Option<&str>,
+    hw_deinterlace: bool,
     software: &str,
 ) -> String {
     let (w, h) = fit(video, width, height);
@@ -845,6 +911,9 @@ pub(super) fn vaapi_filter(
     match (pipeline, tone_map) {
         // The planner only keeps HDR frames on the GPU for VPP tone mapping.
         (Pipeline::VaapiDecode, Some(_)) => format!("{VPP_TONEMAP},{scale}"),
+        (Pipeline::VaapiDecode, None) if hw_deinterlace => {
+            format!("deinterlace_vaapi=mode=motion_adaptive,{scale}")
+        }
         (Pipeline::VaapiDecode, None) => scale,
         (_, Some(ToneMap::Vpp)) => format!("{before}format=p010le,hwupload,{VPP_TONEMAP},{scale}"),
         (_, Some(ToneMap::Placebo)) => format!(
@@ -969,6 +1038,112 @@ pub(super) async fn qsv(ffmpeg: &std::path::Path, device: &std::path::Path) -> Q
     }
 }
 
+async fn vaapi_decode_probe(
+    ffmpeg: &std::path::Path,
+    device: &std::path::Path,
+    demuxer: &str,
+    sample: &'static [u8],
+) -> bool {
+    let init = format!("vaapi=viptv:{}", device.display());
+    probe(
+        ffmpeg,
+        &[
+            "-init_hw_device",
+            &init,
+            "-filter_hw_device",
+            "viptv",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            "viptv",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-abort_on",
+            "empty_output",
+            "-f",
+            demuxer,
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale_vaapi=w=64:h=64:format=nv12",
+            "-f",
+            "null",
+            "-",
+        ],
+        Some(sample),
+    )
+    .await
+}
+
+async fn vaapi_decode_caps(ffmpeg: &std::path::Path, device: &std::path::Path) -> DecodeCaps {
+    let (h264, hevc_8, hevc_10, vp9_8, vp9_10, av1_8, av1_10) = tokio::join!(
+        vaapi_decode_probe(ffmpeg, device, "h264", PROBE_H264),
+        vaapi_decode_probe(ffmpeg, device, "hevc", PROBE_HEVC8),
+        vaapi_decode_probe(ffmpeg, device, "hevc", HDR10_PROBE),
+        vaapi_decode_probe(ffmpeg, device, "ivf", PROBE_VP9_8),
+        vaapi_decode_probe(ffmpeg, device, "ivf", PROBE_VP9_10),
+        vaapi_decode_probe(ffmpeg, device, "ivf", PROBE_AV1_8),
+        vaapi_decode_probe(ffmpeg, device, "ivf", PROBE_AV1_10),
+    );
+    DecodeCaps {
+        h264,
+        hevc_8,
+        hevc_10,
+        vp9_8,
+        vp9_10,
+        av1_8,
+        av1_10,
+    }
+}
+
+async fn vaapi_deinterlace_usable(ffmpeg: &std::path::Path, device: &std::path::Path) -> bool {
+    let init = format!("vaapi=viptv:{}", device.display());
+    probe(
+        ffmpeg,
+        &[
+            "-init_hw_device",
+            &init,
+            "-filter_hw_device",
+            "viptv",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            "viptv",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-abort_on",
+            "empty_output",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "deinterlace_vaapi=mode=motion_adaptive,scale_vaapi=w=64:h=64:format=nv12",
+            "-c:v",
+            "h264_vaapi",
+            "-profile:v",
+            "main",
+            "-level:v",
+            "4",
+            "-rc_mode",
+            "VBR",
+            "-b:v",
+            "4000k",
+            "-maxrate",
+            "5000k",
+            "-bufsize",
+            "10000k",
+            "-bf",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ],
+        Some(PROBE_H264),
+    )
+    .await
+}
+
 /// Probe exactly the filter chains `vaapi_filter` builds, on a real HDR10
 /// frame. `encode` asks for general VAAPI transcoding (explicit VAAPI device);
 /// a Quick Sync device is only checked for HDR tone mapping.
@@ -994,6 +1169,20 @@ pub(super) async fn vaapi(
                 &filter,
                 "-c:v",
                 "h264_vaapi",
+                "-profile:v",
+                "main",
+                "-level:v",
+                "4",
+                "-rc_mode",
+                "VBR",
+                "-b:v",
+                "4000k",
+                "-maxrate",
+                "5000k",
+                "-bufsize",
+                "10000k",
+                "-bf",
+                "0",
                 "-f",
                 "null",
                 "-",
@@ -1014,6 +1203,20 @@ pub(super) async fn vaapi(
             "format=nv12,hwupload",
             "-c:v",
             "h264_vaapi",
+            "-profile:v",
+            "main",
+            "-level:v",
+            "4",
+            "-rc_mode",
+            "VBR",
+            "-b:v",
+            "4000k",
+            "-maxrate",
+            "5000k",
+            "-bufsize",
+            "10000k",
+            "-bf",
+            "0",
             "-frames:v",
             "2",
             "-f",
@@ -1031,23 +1234,39 @@ pub(super) async fn vaapi(
         Some(HDR10_PROBE),
     )
     .await;
-    let placebo = encode
-        && !tonemap
-        && {
-            let args = hdr10(hdr_output_filter(
-            "libplacebo=format=nv12:tonemapping=bt.2390:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,hwupload".into(),
-        ));
-            probe(
-                ffmpeg,
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                Some(HDR10_PROBE),
-            )
-            .await
+    if !encode {
+        return Vaapi {
+            encode: false,
+            tonemap,
+            ..Default::default()
         };
+    }
+    let placebo_args = hdr10(hdr_output_filter(
+        "libplacebo=format=nv12:tonemapping=bt.2390:range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,hwupload".into(),
+    ));
+    let (decode, placebo, vulkan_hevc, vulkan_av1, deinterlace) = tokio::join!(
+        vaapi_decode_caps(ffmpeg, device),
+        async {
+            !tonemap
+                && probe(
+                    ffmpeg,
+                    &placebo_args.iter().map(String::as_str).collect::<Vec<_>>(),
+                    Some(HDR10_PROBE),
+                )
+                .await
+        },
+        vulkan_hdr_usable(ffmpeg, device, "hevc", HDR10_PROBE),
+        vulkan_hdr_usable(ffmpeg, device, "ivf", PROBE_AV1_10),
+        vaapi_deinterlace_usable(ffmpeg, device),
+    );
     Vaapi {
         encode,
+        decode,
         tonemap,
         placebo,
+        vulkan_hevc,
+        vulkan_av1,
+        deinterlace,
     }
 }
 
@@ -1062,24 +1281,46 @@ mod tests {
         profile: Profile::Generic,
         vaapi: Vaapi {
             encode: false,
+            decode: DecodeCaps::baseline(),
             tonemap: false,
             placebo: false,
+            vulkan_hevc: false,
+            vulkan_av1: false,
+            deinterlace: false,
         },
     };
 
     #[test]
     fn radeon_hdr_keeps_video_on_device_and_retries_through_vaapi() {
         let accel = Accel {
-            profile: Profile::Radeon,
+            profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
+                decode: DecodeCaps::extended(),
                 placebo: true,
                 tonemap: false,
+                vulkan_hevc: true,
+                vulkan_av1: true,
+                deinterlace: false,
             },
             ..Default::default()
         };
+        assert_eq!(
+            vulkan_device_args(std::path::Path::new("/dev/dri/renderD129")),
+            [
+                "-init_hw_device",
+                "drm=dr:/dev/dri/renderD129",
+                "-init_hw_device",
+                "vulkan=viptv@dr",
+                "-filter_hw_device",
+                "viptv",
+            ]
+        );
         let video = stream(
             serde_json::json!({"codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
+        );
+        let av1 = stream(
+            serde_json::json!({"codec_name":"av1","pix_fmt":"yuv420p10le","width":3840,"height":2160}),
         );
         for hdr in [Some("smpte2084"), Some("arib-std-b67")] {
             assert_eq!(plan(true, accel, &video, hdr, Deinterlace::None), Pipeline::Copy);
@@ -1089,17 +1330,37 @@ mod tests {
             );
             let pipeline = plan(false, accel, &video, hdr, Deinterlace::None);
             assert_eq!(pipeline.encoder(), "h264_vulkan");
+            assert_eq!(
+                plan(false, accel, &av1, hdr, Deinterlace::None),
+                Pipeline::Vulkan
+            );
             let fast = Accel {
                 profile: Profile::RadeonThroughput,
                 ..accel
             };
             let upload = plan(false, fast, &video, hdr, Deinterlace::None);
             assert_eq!(upload, Pipeline::VulkanUpload);
+            assert_eq!(
+                plan(false, fast, &av1, hdr, Deinterlace::None),
+                Pipeline::Vulkan
+            );
             assert_eq!(upload.fallback(false), Some(Pipeline::Vulkan));
             assert_eq!(pipeline.fallback(false), Some(Pipeline::VaapiEncode));
+            let vaapi_only = Accel {
+                profile: Profile::VaapiOnly,
+                ..accel
+            };
+            assert_eq!(
+                plan(false, vaapi_only, &video, hdr, Deinterlace::None),
+                Pipeline::VaapiEncode
+            );
         }
         assert_eq!(
             plan(false, accel, &video, None, Deinterlace::None),
+            Pipeline::VaapiDecode
+        );
+        assert_eq!(
+            plan(false, accel, &av1, None, Deinterlace::None),
             Pipeline::VaapiDecode
         );
     }
@@ -1565,8 +1826,10 @@ mod tests {
             profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: false,
+                decode: DecodeCaps::baseline(),
                 tonemap: true,
                 placebo: false,
+                ..Default::default()
             },
         };
         let hevc = stream(
@@ -1615,8 +1878,10 @@ mod tests {
             profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
+                decode: DecodeCaps::baseline(),
                 tonemap: true,
                 placebo: false,
+                ..Default::default()
             },
         };
         assert_eq!(
@@ -1630,6 +1895,7 @@ mod tests {
             1920,
             1080,
             None,
+            false,
             "unused",
         );
         assert_eq!(
@@ -1643,6 +1909,7 @@ mod tests {
             1920,
             1080,
             Some("bwdif=mode=send_frame:parity=auto:deint=all,setfield=prog"),
+            false,
             "unused",
         );
         assert!(uploaded.starts_with("bwdif=mode=send_frame:parity=auto:deint=all,setfield=prog,format=p010le,hwupload,procamp_vaapi"));
@@ -1660,8 +1927,12 @@ mod tests {
             profile: Profile::Generic,
             vaapi: Vaapi {
                 encode: true,
+                decode: DecodeCaps::baseline(),
                 tonemap: false,
                 placebo: true,
+                vulkan_hevc: false,
+                vulkan_av1: false,
+                deinterlace: true,
             },
         };
         let h264 = stream(
@@ -1676,6 +1947,14 @@ mod tests {
         assert_eq!(
             plan(false, accel, &h264, None, Deinterlace::None),
             Pipeline::VaapiDecode
+        );
+        assert_eq!(
+            plan(false, accel, &h264, None, Deinterlace::Explicit),
+            Pipeline::VaapiDecode
+        );
+        assert_eq!(
+            plan(false, accel, &h264, None, Deinterlace::Automatic),
+            Pipeline::VaapiEncode
         );
         assert_eq!(
             plan(false, accel, &anamorphic, None, Deinterlace::None),
@@ -1698,9 +1977,23 @@ mod tests {
                 1920,
                 1080,
                 None,
+                false,
                 "unused"
             ),
             "scale_vaapi=w=1920:h=804:format=nv12"
+        );
+        assert_eq!(
+            vaapi_filter(
+                Pipeline::VaapiDecode,
+                None,
+                &h264,
+                1920,
+                1080,
+                None,
+                true,
+                "unused"
+            ),
+            "deinterlace_vaapi=mode=motion_adaptive,scale_vaapi=w=1920:h=804:format=nv12"
         );
         let placebo = vaapi_filter(
             Pipeline::VaapiEncode,
@@ -1709,6 +2002,7 @@ mod tests {
             1920,
             1080,
             None,
+            false,
             "unused",
         );
         assert!(placebo.starts_with("libplacebo=w=1920:h=1080:format=nv12:tonemapping=bt.2390"));
@@ -1720,8 +2014,10 @@ mod tests {
                 tone_map(
                     Vaapi {
                         encode: true,
+                        decode: DecodeCaps::baseline(),
                         tonemap: false,
-                        placebo: false
+                        placebo: false,
+                        ..Default::default()
                     },
                     Some("smpte2084")
                 ),
@@ -1729,6 +2025,7 @@ mod tests {
                 1920,
                 1080,
                 None,
+                false,
                 software,
             ),
             format!("{software},format=nv12,hwupload")
@@ -1741,8 +2038,10 @@ mod tests {
                     profile: Profile::Generic,
                     vaapi: Vaapi {
                         encode: true,
+                        decode: DecodeCaps::baseline(),
                         tonemap: false,
-                        placebo: false
+                        placebo: false,
+                        ..Default::default()
                     }
                 },
                 &hevc,
