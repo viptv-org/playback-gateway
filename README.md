@@ -178,33 +178,28 @@ No source credentials, databases or screenshots belong in this repository.
 
 ## HDR hardware profiles
 
-Use the [Intel profiles](docs/INTEL_QUICK_SYNC.md) for Arc Pro B50 or
-UHD 630. For a Radeon RX 7900 XT on Linux, set `VAAPI_DEVICE` to the
-mapped render node and `VAAPI_PROFILE=rx7900xt`. Use a single visible GPU
-with Mesa Vulkan Video, FFmpeg with libplacebo LUT support and the
-h264_vulkan encoder. The Ubuntu 26.04 Vulkan build in the Intel instructions
-includes Mesa drivers. The default image does not enable Vulkan.
+See [hardware acceleration](docs/HARDWARE_ACCELERATION.md) for the unified
+Intel Gen12+ (Core i5-12500 / UHD 770, N100/N150, Arc, Core Ultra) and AMD
+Radeon / Ryzen APU GPU image (`scripts/build-gpu-image.sh`, `compose.gpu.yaml`)
+and [Intel Quick Sync](docs/INTEL_QUICK_SYNC.md) for legacy Gen8–11 (UHD 630).
 
-The Radeon profile requires working VAAPI encoding and libplacebo, then
-probes Vulkan HEVC decode and bounded H.264 encode. Progressive square-pixel
-HEVC and AV1 HDR through 4096 by 2304 can stay on Vulkan for decode,
-Mobius LUT processing and encoding. Startup failures retry through VAAPI
-then software. SDR retains VAAPI acceleration. Copy takes precedence. The
-per-session playback trace reports the selected encoder and tone mapper
-after retries. Manager status describes capability.
+Set `QSV_DEVICE` on Intel or `VAAPI_DEVICE` on AMD; startup probing detects
+bounded VBR encoding, per-codec hardware decoding (`h264`, `hevc`, `vp9`,
+`av1`), zero-copy HDR tone mapping (`QsvOpenCl` on Intel Gen12+/Arc, DRM-derived
+Vulkan Video + `libplacebo` on AMD RDNA 2/3/4), and GPU deinterlacing without
+requiring model-specific profile names. Legacy `QSV_PROFILE=b50`,
+`QSV_PROFILE=uhd630`, `VAAPI_PROFILE=rx7900xt`, and
+`VAAPI_PROFILE=rx7900xt-throughput` remain supported as aliases.
 
-Use `VAAPI_PROFILE=rx7900xt-throughput` on hosts with sufficient CPU and
-upload bandwidth. For compatible HEVC HDR, this profile uses twelve CPU
-decoder threads and Vulkan for the Mobius transform, scaling and encoding.
-It avoids contention between hardware decode and encode. It retries on
-the all-Vulkan path if the assisted path fails to start. AV1 retains
-hardware decoding. Keep `rx7900xt` for CPU-constrained or shared hosts.
+Use `VAAPI_PROFILE=throughput` on AMD hosts with sufficient CPU and upload
+bandwidth to decode HEVC HDR on 12 CPU threads while keeping Vulkan Mobius LUT
+processing and `h264_vulkan` encoding on the GPU. Set `VAAPI_PROFILE=vaapi` to
+force VAAPI + `libplacebo` instead of Vulkan Video.
 
-Qualify PQ and HLG on the mapped Radeon with host FFmpeg including libx265.
-Run the following test separately with both profile values.
+Qualify PQ and HLG on a mapped Radeon with host FFmpeg including libx265:
 
 ```sh
-VAAPI_PROFILE=rx7900xt PLAYBACK_TEST_VAAPI_DEVICE=/dev/dri/renderD128 \
+PLAYBACK_TEST_VAAPI_DEVICE=/dev/dri/renderD128 \
 PLAYBACK_TEST_FFMPEG=/usr/bin/ffmpeg PLAYBACK_TEST_FFPROBE=/usr/bin/ffprobe \
 cargo test --locked -p playback-engine --features torrent --lib \
   real_vaapi_hdr10_session -- --ignored --nocapture

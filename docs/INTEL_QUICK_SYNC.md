@@ -67,28 +67,30 @@ The VPP capability probe uses the same metadata filter as runtime conversion.
 This correction does not add OpenCL support or qualify HLG/Dolby Vision paths.
 Direct/copy delivery remains unchanged and must not lose original HDR metadata.
 
-## Arc Pro B50 and Core Ultra 9 285HX
+## Gen12+ Intel Graphics (UHD 770 / i5-12500, N100/N150, Arc, Core Ultra)
 
-Build the media tools and runtime together on Ubuntu 26.04 for the full iHD
-driver and oneVPL GPU runtime. Keep this image separate from legacy Intel.
+Build the unified GPU image on Ubuntu 26.04 for the full iHD driver, oneVPL GPU
+runtime (`libmfx-gen1.2`), OpenCL NEO (`intel-opencl-icd`), and `libplacebo`.
+Keep this image separate from legacy pre-Xe Intel. See
+[HARDWARE_ACCELERATION.md](HARDWARE_ACCELERATION.md) for host HuC verification,
+Compose overrides, and the i5-12500 qualification checklist.
 
 ```sh
-docker build --build-arg INTEL_OPENCL=1 --build-arg VULKAN=1 --build-arg MEDIA_BASE=ubuntu:26.04 \
-  --build-arg 'MEDIA_PACKAGES=libx264-165 libxml2-16 intel-media-va-driver-non-free libmfx-gen1.2' \
-  -t playback-gateway:b50 .
-bash scripts/check-intel-qsv.sh playback-gateway:b50
-bash scripts/check-intel-hdr.sh playback-gateway:b50
+bash scripts/build-gpu-image.sh playback-gateway:gpu
+bash scripts/check-intel-qsv.sh playback-gateway:gpu
+bash scripts/check-intel-hdr.sh playback-gateway:gpu
 ```
 
-Pass `QSV_PROFILE=b50` alongside `QSV_DEVICE` and `VAAPI_DEVICE` on the B50
-render node only. The profile opts a working Quick Sync encoder into AV1 and
-VP9 hardware decoding for progressive square-pixel 4:2:0 8/10-bit sources up
-to 4096 by 2304. Run generated samples through av1_qsv and vp9_qsv before
-enabling the profile. Interlacing and unsupported formats keep CPU filters
-and GPU encoding. PQ and HLG each use their own Mobius LUT. Copy stays first.
-A decoder failure retries with CPU decode and QSV encode. The final software
-path uses libx264 with runtime CPU dispatch. Omit both devices for a CPU-only
-installation. No host-specific CPU instruction set is required by the binary.
+Set `QSV_DEVICE=/dev/dri/renderD128` on the Intel render node. Startup probing
+verifies bounded VBR encoding, per-codec hardware decoding (`h264`, `hevc`,
+`vp9`, `av1`), hardware deinterlacing (`vpp_qsv=deinterlace=2`), and zero-copy
+OpenCL Mobius HDR→SDR automatically without requiring `QSV_PROFILE=b50` (the
+`b50` value remains accepted as a backwards-compatible alias). Interlaced HDR
+and unsupported formats keep CPU filters and GPU encoding. PQ and HLG each use
+their own Mobius LUT. Copy stays first. A decoder failure retries with CPU
+decode and QSV encode. The final software path uses libx264 with runtime CPU
+dispatch. Omit both devices for a CPU-only installation. No host-specific CPU
+instruction set is required by the binary.
 
 The B50 startup probe decodes real HDR10 video, shares the resulting
 Quick Sync surfaces with OpenCL and encodes the result. On a successful
