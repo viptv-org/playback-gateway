@@ -35,7 +35,6 @@ pub struct PlaybackManager {
     pub(super) qsv_device: Option<PathBuf>,
     pub(super) qsv_ready: OnceCell<hardware::Qsv>,
     pub(super) vaapi_device: Option<PathBuf>,
-    pub(super) vulkan_ready: OnceCell<bool>,
     pub(super) vaapi_ready: OnceCell<hardware::Vaapi>,
     /// A VAAPI pipeline that failed on a real stream downgrades VAAPI for the
     /// process lifetime: later sessions plan straight onto the remaining GPU
@@ -144,7 +143,6 @@ impl PlaybackManager {
             qsv_ready: OnceCell::new(),
             vaapi_device,
             vaapi_ready: OnceCell::new(),
-            vulkan_ready: OnceCell::new(),
             vaapi_failed: AtomicBool::new(false),
             cleanup_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             upstreams: Arc::default(),
@@ -256,8 +254,12 @@ impl PlaybackManager {
                     hardware::vaapi(&self.config.ffmpeg, device, self.vaapi_device.is_some()).await;
                 tracing::info!(
                     encode = ready.encode,
+                    decoders = %ready.decode.summary(),
                     tonemap = ready.tonemap,
                     placebo = ready.placebo,
+                    vulkan_hevc = ready.vulkan_hevc,
+                    vulkan_av1 = ready.vulkan_av1,
+                    deinterlace = ready.deinterlace,
                     "VAAPI startup check"
                 );
                 ready
@@ -272,7 +274,7 @@ impl PlaybackManager {
         } else {
             self.vaapi_available().await
         };
-        let radeon = std::env::var("VAAPI_PROFILE");
+        let vaapi_profile = std::env::var("VAAPI_PROFILE");
         let profile = if qsv.encode {
             match std::env::var("QSV_PROFILE").as_deref() {
                 Ok("b50") if qsv.opencl => hardware::Profile::B50OpenCl,
@@ -281,18 +283,16 @@ impl PlaybackManager {
                 Ok("uhd630") => hardware::Profile::Uhd630,
                 _ => hardware::Profile::Generic,
             }
-        } else if vaapi.encode
-            && vaapi.placebo
-            && matches!(radeon.as_deref(), Ok("rx7900xt" | "rx7900xt-throughput"))
-            && *self
-                .vulkan_ready
-                .get_or_init(|| hardware::vulkan_usable(&self.config.ffmpeg))
-                .await
-        {
-            if radeon.as_deref() == Ok("rx7900xt-throughput") {
-                hardware::Profile::RadeonThroughput
-            } else {
-                hardware::Profile::Radeon
+        } else if vaapi.encode {
+            match vaapi_profile.as_deref() {
+                Ok("vaapi") => hardware::Profile::VaapiOnly,
+                Ok("throughput" | "rx7900xt-throughput")
+                    if vaapi.vulkan_hevc || vaapi.vulkan_av1 =>
+                {
+                    hardware::Profile::RadeonThroughput
+                }
+                Ok("rx7900xt") if vaapi.vulkan_hevc || vaapi.vulkan_av1 => hardware::Profile::Radeon,
+                _ => hardware::Profile::Generic,
             }
         } else {
             hardware::Profile::Generic
@@ -360,6 +360,12 @@ impl PlaybackManager {
         }
         match self.vaapi_ready.get() {
             None => "checking",
+            Some(vaapi)
+                if (vaapi.vulkan_hevc || vaapi.vulkan_av1)
+                    && std::env::var("VAAPI_PROFILE").as_deref() != Ok("vaapi") =>
+            {
+                "vulkan_placebo"
+            }
             Some(vaapi) if vaapi.tonemap => "vaapi",
             Some(vaapi) if vaapi.placebo => "libplacebo",
             Some(_) => "software",

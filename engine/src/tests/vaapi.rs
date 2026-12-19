@@ -98,7 +98,7 @@ async fn failing_gpu_tone_mapping_keeps_a_qualified_qsv_encoder() {
         .set(hardware::Vaapi {
             encode: false,
             tonemap: true,
-            placebo: false,
+            ..Default::default()
         })
         .unwrap();
     manager
@@ -427,8 +427,10 @@ async fn vaapi_device_transcodes_sdr_on_the_gpu_with_cpu_fallback() {
         .vaapi_ready
         .set(hardware::Vaapi {
             encode: true,
+            decode: hardware::DecodeCaps::baseline(),
             tonemap: false,
             placebo: true,
+            ..Default::default()
         })
         .unwrap();
     let result = manager
@@ -473,9 +475,7 @@ async fn vaapi_device_transcodes_sdr_on_the_gpu_with_cpu_fallback() {
 #[ignore = "requires real FFmpeg/ffprobe binaries"]
 async fn real_vaapi_hdr10_session_is_tone_mapped_on_the_gpu() {
     real_hdr_session("smpte2084").await;
-    if matches!(std::env::var("VAAPI_PROFILE").as_deref(), Ok("rx7900xt" | "rx7900xt-throughput")) {
-        real_hdr_session("arib-std-b67").await;
-    }
+    real_hdr_session("arib-std-b67").await;
 }
 
 #[cfg(unix)]
@@ -566,9 +566,16 @@ async fn real_hdr_session(transfer: &str) {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(attempts.lines().count(), 1, "no fallback: {attempts}");
-    if matches!(std::env::var("VAAPI_PROFILE").as_deref(), Ok("rx7900xt" | "rx7900xt-throughput")) {
+    let use_vulkan = vaapi.vulkan_hevc
+        && std::env::var("VAAPI_PROFILE").as_deref() != Ok("vaapi");
+    if use_vulkan {
+        assert!(attempts.contains("-init_hw_device drm=dr:"), "{attempts}");
+        assert!(attempts.contains("-init_hw_device vulkan=viptv@dr"), "{attempts}");
         assert!(attempts.contains("-c:v h264_vulkan"), "{attempts}");
-        if std::env::var("VAAPI_PROFILE").as_deref() == Ok("rx7900xt-throughput") {
+        if matches!(
+            std::env::var("VAAPI_PROFILE").as_deref(),
+            Ok("throughput" | "rx7900xt-throughput")
+        ) {
             assert!(attempts.contains("-threads 12"));
             assert!(attempts.contains("-async_depth 6"));
             assert!(!attempts.contains("-hwaccel vulkan"));

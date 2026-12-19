@@ -1183,7 +1183,8 @@ impl PlaybackManager {
                     cmd.arg("-copyts");
                 }
                 if pipeline.vulkan() {
-                    cmd.args(hardware::VULKAN_DEVICE);
+                    let device = self.vaapi_path().expect("validated device");
+                    cmd.args(hardware::vulkan_device_args(device));
                     if pipeline == hardware::Pipeline::VulkanUpload {
                         cmd.args(["-threads", "12"]);
                     } else {
@@ -1343,6 +1344,7 @@ impl PlaybackManager {
                                 width,
                                 height,
                                 deinterlace.as_deref(),
+                                interlaced && accel.vaapi.deinterlace,
                                 &transforms.join(","),
                             )
                         }
