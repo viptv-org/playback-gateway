@@ -1,0 +1,14 @@
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MEDIA_BASE: ubuntu:26.04
+        VULKAN: "1"
+        INTEL_OPENCL: "1"
+        MEDIA_PACKAGES: "libx264-165 libxml2-16 intel-media-va-driver-non-free libmfx-gen1.2"
+    devices:
+      - "${GPU_RENDER_DEVICE:-/dev/dri/renderD128}:${GPU_RENDER_DEVICE:-/dev/dri/renderD128}"
+    group_add:
+      - "${GPU_RENDER_GID:?Set GPU_RENDER_GID to stat -c %g /dev/dri/renderD128}"
