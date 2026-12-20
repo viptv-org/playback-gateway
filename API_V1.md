@@ -339,7 +339,10 @@ joining an existing output and copy plans are unaffected. Startup timeout is `50
 and source preparation failures currently use safe generic `502` codes. More
 specific upstream failure classification remains an acceptance item.
 
-`/health` and `/ready` expose no source, credential or job information. HTTPS
+`/health` returns `200 {"status":"ok"}` or `503 {"status":"unhealthy"}` when
+the configured media binaries reject an option the gateway passes. `/ready`
+returns `503 not_ready` until startup checks pass. `/health` and `/ready` expose
+no source, credential or job information. HTTPS
 ingress, pending-inspection admission hardening and multi-output input sharing
 are deployment acceptance requirements, not implied by a successful health check.
 

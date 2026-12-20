@@ -25,6 +25,7 @@ use std::sync::{
 pub struct Api {
     pub workers: Arc<Workers>,
     pub ready: Arc<AtomicBool>,
+    pub media_healthy: bool,
     pub media_origins: Arc<[String]>,
 }
 #[derive(Serialize)]
@@ -73,10 +74,7 @@ pub fn router(state: Api) -> Router {
             "/media/:viewer/:token/:file",
             get(media).options(media_options),
         )
-        .route(
-            "/health",
-            get(|| async { Json(serde_json::json!({"status":"ok"})) }),
-        )
+        .route("/health", get(health))
         .route("/ready", get(ready))
         .fallback(|| async { ApiError("not_found") })
         .method_not_allowed_fallback(|| async { ApiError("method_not_allowed") })
@@ -192,7 +190,10 @@ async fn create_session(
     body: Result<Json<CreateSession>, JsonRejection>,
     client_frame_ack: bool,
 ) -> Result<Response, ApiError> {
-    if !state.ready.load(Ordering::Acquire) || !state.workers.media_storage_available() {
+    if !state.ready.load(Ordering::Acquire)
+        || !state.media_healthy
+        || !state.workers.media_storage_available()
+    {
         return Err(ApiError("not_ready"));
     }
     let mut request = payload(body)?;
@@ -331,7 +332,7 @@ async fn capabilities(
         .available(&principal, now()?)
         .map_err(ApiError)?;
     Ok(Json(
-        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "demuxed_receiver_audio":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
+        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "demuxed_receiver_audio":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
     ))
 }
 async fn caption(
@@ -347,8 +348,22 @@ async fn caption(
         .map(Json)
         .map_err(ApiError)
 }
+async fn health(State(state): State<Api>) -> Response {
+    if state.media_healthy {
+        Json(serde_json::json!({"status":"ok"})).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unhealthy"})),
+        )
+            .into_response()
+    }
+}
 async fn ready(State(state): State<Api>) -> Response {
-    if state.ready.load(Ordering::Acquire) && state.workers.media_storage_available() {
+    if state.ready.load(Ordering::Acquire)
+        && state.media_healthy
+        && state.workers.media_storage_available()
+    {
         Json(serde_json::json!({"status":"ready"})).into_response()
     } else {
         ApiError("not_ready").into_response()
@@ -554,6 +569,7 @@ mod tests {
             media_origins: Arc::from([receiver.to_owned()]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let (_, _, issued) = call(
             &app,
@@ -623,6 +639,7 @@ mod tests {
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let mut spec = p.key.spec.clone();
         spec.scopes.push(Scope::Capabilities);
@@ -785,6 +802,7 @@ mod tests {
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let key = workers
             .credentials
@@ -822,6 +840,7 @@ mod tests {
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let key = workers
             .credentials
@@ -846,6 +865,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inconclusive_media_option_check_warns_and_keeps_health_green() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let scripts = tempfile::tempdir().unwrap();
+        let ffprobe = scripts.path().join("ffprobe");
+        let ffmpeg = scripts.path().join("ffmpeg");
+        std::fs::write(
+            &ffprobe,
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 5\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::write(&ffmpeg, "#!/bin/sh\nexit 0\n").unwrap();
+        for file in [&ffprobe, &ffmpeg] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let log_path = scripts.path().join("tracing.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || log.try_clone().unwrap())
+            .finish();
+        let healthy = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            crate::startup::check_media_options(&ffmpeg, &ffprobe, Duration::from_millis(100))
+                .await
+        };
+        let (_root, workers, _p) = fixture(false).await;
+        let app = router(Api {
+            media_origins: Arc::from([]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: healthy,
+        });
+        let (status, _, body) = call(&app, "GET", "/health", "", None, String::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(body)
+            .unwrap()
+            .contains(r#""status":"ok""#));
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains(&ffprobe.display().to_string()), "{logged}");
+        assert!(
+            logged.contains("ffprobe version 6.1.1-timeout-fixture"),
+            "{logged}"
+        );
+        assert!(logged.contains("timed out after 100 ms"), "{logged}");
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn authentication_readiness_and_invalid_bodies_fail_without_secret_echo() {
         let (_root, workers, p) = fixture(false).await;
         let ready = Arc::new(AtomicBool::new(false));
@@ -853,6 +922,7 @@ mod tests {
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: ready.clone(),
+            media_healthy: true,
         });
         let key = workers.credentials.issue(BOOTSTRAP, p.key.spec, 0).unwrap();
         assert_eq!(
@@ -940,6 +1010,7 @@ mod tests {
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let (status, _, protocol) = call(
             &app,
@@ -1012,6 +1083,7 @@ mod tests {
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let mut spec = p.key.spec.clone();
         spec.scopes.push(Scope::Capabilities);
@@ -1127,6 +1199,7 @@ exec sleep 30
             media_origins: Arc::from([]),
             workers: workers.clone(),
             ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
         });
         let (status, _, issued) = call(
             &app,
