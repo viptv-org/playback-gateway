@@ -1,10 +1,11 @@
 #![cfg(feature = "torrent")]
 use playback_engine::{TorrentConfig, TorrentManager};
 
+#[path = "../../test-support/port_probes.rs"]
+mod port_probes;
+
 fn accepted_connection(listener: tokio::net::TcpListener) -> bool {
-    let listener = listener.into_std().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    listener.accept().is_ok()
+    port_probes::contacted(listener.into_std().unwrap())
 }
 
 #[tokio::test]
@@ -236,6 +237,39 @@ async fn global_cache_budget_refuses_active_spools_and_reclaims_released_spools(
     .await
     .unwrap();
     assert!(manager.reserve_cache(1).await.is_ok());
+}
+
+#[tokio::test]
+async fn created_torrents_list_directory_files_by_name_whatever_the_creation_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("fixture");
+    let names: Vec<String> = (0..64).rev().map(|n| format!("file-{n:02}.bin")).collect();
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    for name in &names {
+        std::fs::write(source.join(name), name.as_bytes()).unwrap();
+    }
+    std::fs::write(source.join("nested").join("inner.bin"), b"inner").unwrap();
+    let torrent = librqbit::create_torrent(&source, Default::default())
+        .await
+        .unwrap();
+    let listed: Vec<String> = torrent
+        .as_info()
+        .info
+        .files
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            file.path
+                .iter()
+                .map(|part| String::from_utf8(part.0.to_vec()).unwrap())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    let mut expected: Vec<String> = names.into_iter().rev().collect();
+    expected.push("nested/inner.bin".into());
+    assert_eq!(listed, expected);
 }
 
 #[tokio::test]
