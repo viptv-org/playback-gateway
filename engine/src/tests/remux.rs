@@ -240,7 +240,6 @@ async fn real_ffmpeg_remux_transcode_and_cleanup() {
 #[tokio::test]
 #[ignore = "requires real FFmpeg/ffprobe binaries"]
 async fn a_720p60_source_is_stream_copied_into_hls() {
-    use std::os::unix::fs::PermissionsExt;
     let ffmpeg =
         PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").expect("PLAYBACK_TEST_FFMPEG"));
     let ffprobe =
@@ -344,16 +343,14 @@ async fn a_720p60_source_is_stream_copied_into_hls() {
 
     let arguments = root.path().join("ffmpeg-arguments.txt");
     let wrapper = root.path().join("ffmpeg-wrapper.sh");
-    std::fs::write(
+    crate::scripts::install_script(
         &wrapper,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexec \"{}\" \"$@\"\n",
             arguments.display(),
             ffmpeg.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
 
     let manager = PlaybackManager::new(Config {
         ffmpeg: wrapper,
@@ -421,7 +418,6 @@ async fn copied_live_fragments_start_independently_with_encoded_audio() {
 
 #[cfg(unix)]
 async fn copied_video_with_encoded_audio(live: bool) {
-    use std::os::unix::fs::PermissionsExt;
     let ffmpeg =
         PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").expect("PLAYBACK_TEST_FFMPEG"));
     let ffprobe =
@@ -492,16 +488,14 @@ async fn copied_video_with_encoded_audio(live: bool) {
     });
     let arguments = root.path().join("ffmpeg-arguments.txt");
     let wrapper = root.path().join("ffmpeg-wrapper.sh");
-    std::fs::write(
+    crate::scripts::install_script(
         &wrapper,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexec \"{}\" \"$@\"\n",
             arguments.display(),
             ffmpeg.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let manager = PlaybackManager::new(Config {
         ffmpeg: wrapper,
         ffprobe,

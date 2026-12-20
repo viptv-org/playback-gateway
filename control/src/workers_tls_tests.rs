@@ -3,7 +3,6 @@ use super::tests::{request, BOOTSTRAP};
 use super::*;
 use crate::credentials::{KeySpec, Quotas};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -249,8 +248,7 @@ fn trusted_binary(
         quoted(binary),
         quoted(binary)
     );
-    std::fs::write(&wrapper, body).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::scripts::install_script(&wrapper, body);
     (wrapper, trace)
 }
 

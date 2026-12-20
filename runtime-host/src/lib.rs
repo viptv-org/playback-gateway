@@ -238,6 +238,9 @@ fn read_frame(input: &mut impl BufRead) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../test-support/scripts.rs"]
+mod scripts;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,13 +268,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn readiness_banner_precedes_the_first_control_reply() {
-        use std::os::unix::fs::PermissionsExt;
         let _fixture = fixture_lock();
         let root = std::env::temp_dir().join(format!("viptv-banner-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let script = root.join("worker");
-        std::fs::write(&script, b"#!/bin/sh\nprintf '%s\\n' '{\"version\":2,\"ready\":true,\"qualification\":\"candidate\"}'\nwhile IFS= read -r request; do printf '%s\\n' '{\"version\":2,\"ok\":true}'; done\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::scripts::install_script(&script, b"#!/bin/sh\nprintf '%s\\n' '{\"version\":2,\"ready\":true,\"qualification\":\"candidate\"}'\nwhile IFS= read -r request; do printf '%s\\n' '{\"version\":2,\"ok\":true}'; done\n");
         let mut worker = None;
         for _ in 0..60 {
             match Worker::start(&script, &root, 64 << 20) {
@@ -298,12 +299,10 @@ mod tests {
     }
     #[cfg(unix)]
     fn fixture_worker(name: &str, script: &[u8]) -> (std::path::PathBuf, Worker) {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("viptv-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let executable = root.join("worker");
-        std::fs::write(&executable, script).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::scripts::install_script(&executable, script);
         for _ in 0..60 {
             match Worker::start(&executable, &root, 64 << 20) {
                 Ok(worker) => return (root, worker),
@@ -403,13 +402,11 @@ done
     #[cfg(unix)]
     #[test]
     fn hung_owned_child_is_killed_and_reaped() {
-        use std::os::unix::fs::PermissionsExt;
         let _fixture = fixture_lock();
         let root = std::env::temp_dir().join(format!("viptv-worker-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let script = root.join("worker");
-        std::fs::write(&script, b"#!/bin/sh\nexec sleep 60\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::scripts::install_script(&script, b"#!/bin/sh\nexec sleep 60\n");
         let started = Instant::now();
         assert_eq!(
             Worker::start(&script, &root, 64 << 20).unwrap_err(),

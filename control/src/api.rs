@@ -1101,10 +1101,9 @@ mod tests {
 
     #[tokio::test]
     async fn cast_receiver_per_codec_limits_control_http_session_planning() {
-        use std::os::unix::fs::PermissionsExt;
         let (root, workers, p) = fixture(false).await;
         let encoder = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &encoder,
             r#"#!/bin/sh
 printf '%s\n' "$@" > "$0.args"
@@ -1119,9 +1118,7 @@ done
 mv "$last.tmp" "$last"
 exec sleep 30
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let app = router(Api {
             media_origins: Arc::from([]),

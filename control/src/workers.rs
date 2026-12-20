@@ -1352,7 +1352,6 @@ pub(crate) mod tests {
         credentials::{KeySpec, Quotas},
         protocol::{Input, Output},
     };
-    use std::os::unix::fs::PermissionsExt;
 
     struct HttpSource {
         url: String,
@@ -3340,9 +3339,9 @@ pub(crate) mod tests {
     ) -> (tempfile::TempDir, Arc<Workers>, Principal) {
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(&probe, r#"#!/bin/sh
+        crate::scripts::install_script(&probe, r#"#!/bin/sh
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"mpegts"}}'
-"#).unwrap();
+"#);
         let encoder = root.path().join("encoder");
         let script = if stall {
             r#"#!/bin/sh
@@ -3380,10 +3379,7 @@ mv "$last.tmp" "$last"
 exec sleep 30
 "#
         };
-        std::fs::write(&encoder, script).unwrap();
-        for file in [&probe, &encoder] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::scripts::install_script(&encoder, script);
         let engine = PlaybackManager::new(playback_engine::Config {
             ffmpeg: encoder,
             ffprobe: probe,
@@ -3961,11 +3957,11 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     ) {
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(&probe, r#"#!/bin/sh
+        crate::scripts::install_script(&probe, r#"#!/bin/sh
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"mpegts"}}'
-"#).unwrap();
+"#);
         let encoder = root.path().join("encoder");
-        std::fs::write(&encoder, r#"#!/bin/sh
+        crate::scripts::install_script(&encoder, r#"#!/bin/sh
 printf x >> "$0.count"
 printf '%s\n' "$$" >> "$0.pids"
 for arg do case "$arg" in *independent_segments*) printf '%s' "$$" > "$0.ingest-pid" ;; esac; done
@@ -3978,10 +3974,7 @@ for n in 000000000 000000001 000000002; do
 done
 mv "$last.tmp" "$last"
 exec sleep 30
-"#).unwrap();
-        for file in [&probe, &encoder] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+"#);
         let engine = PlaybackManager::new(playback_engine::Config {
             ffmpeg: encoder,
             ffprobe: probe,
@@ -4221,7 +4214,6 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     #[tokio::test]
     async fn native_mp4_accepts_hevc_hdr_and_eac3_direct_plan() {
         use axum::{body::Body, http::{HeaderMap, Response}, routing::get, Router};
-        use std::os::unix::fs::PermissionsExt;
 
         let mut bytes = vec![0x00u8; 4096];
         bytes[..24].copy_from_slice(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom");
@@ -4271,18 +4263,14 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
 
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             r#"#!/bin/sh
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","profile":"Main 10","level":153,"color_transfer":"smpte2084","avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"tags":{"language":"eng"}}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"180.0"}}'
 "#,
-        )
-        .unwrap();
+        );
         let encoder = root.path().join("encoder");
-        std::fs::write(&encoder, "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 1\n").unwrap();
-        for file in [&probe, &encoder] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::scripts::install_script(&encoder, "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 1\n");
         let engine = PlaybackManager::new(playback_engine::Config {
             ffmpeg: encoder,
             ffprobe: probe,

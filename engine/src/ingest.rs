@@ -1854,14 +1854,10 @@ mod tests {
 
     #[cfg(unix)]
     fn scripted_ingest(root: &std::path::Path, encoder: &str) -> Arc<PlaybackManager> {
-        use std::os::unix::fs::PermissionsExt;
         let probe = root.join("probe");
-        std::fs::write(&probe, format!("#!/bin/sh\nprintf '%s' '{}'\n", serde_json::to_string(&live_facts()).unwrap())).unwrap();
+        crate::scripts::install_script(&probe, format!("#!/bin/sh\nprintf '%s' '{}'\n", serde_json::to_string(&live_facts()).unwrap()));
         let ffmpeg = root.join("encoder");
-        std::fs::write(&ffmpeg, encoder).unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::scripts::install_script(&ffmpeg, encoder);
         std::fs::create_dir(root.join("media")).unwrap();
         PlaybackManager::new(Config {
             ffmpeg,
@@ -2076,10 +2072,9 @@ Output #0, hls, to '/replay/index.m3u8':
     #[cfg(unix)]
     #[tokio::test]
     async fn live_start_reuses_ingest_facts_with_one_upstream_connection_and_no_separate_probe() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             r#"#!/bin/sh
 prev=""
@@ -2091,10 +2086,9 @@ for arg do
 done
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p","profile":"High","level":40,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"eng"}},{"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"spa"}}],"format":{"format_name":"mpegts","duration":"2.0"}}'
 "#,
-        )
-        .unwrap();
+        );
         let ffmpeg = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg,
             r#"#!/bin/sh
 for arg do
@@ -2114,11 +2108,7 @@ done
 mv "$last.tmp" "$last"
 exec sleep 30
 "#,
-        )
-        .unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg,
             ffprobe: probe,
@@ -2201,19 +2191,17 @@ exec sleep 30
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_live_ingest_before_first_segment_cleans_up_and_recovers() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             format!(
                 "#!/bin/sh\nprintf x >> \"$0.count\"\nprintf '%s' '{}'\n",
                 serde_json::to_string(&live_facts()).unwrap()
             ),
-        )
-        .unwrap();
+        );
         let ffmpeg = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg,
             format!(
                 r#"#!/bin/sh
@@ -2226,11 +2214,7 @@ fi
 "#,
                 SEGMENT_WRITER.trim_start_matches("#!/bin/sh\n")
             ),
-        )
-        .unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg,
             ffprobe: probe,
@@ -2280,10 +2264,9 @@ fi
     #[cfg(unix)]
     #[tokio::test]
     async fn live_ingest_falls_back_to_probe_when_ts_segment_contains_unrepresented_data() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             r#"#!/bin/sh
 prev=""
@@ -2302,17 +2285,12 @@ case "$input" in
         ;;
 esac
 "#,
-        )
-        .unwrap();
+        );
         let ffmpeg = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg,
             format!("{}exec sleep 30\n", SEGMENT_WRITER),
-        )
-        .unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg,
             ffprobe: probe,

@@ -348,10 +348,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pcm_pipe_forwards_complete_frames_and_drops_only_the_tail() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let vad = root.path().join("vad");
-        std::fs::write(
+        crate::scripts::install_script(
             &vad,
             r#"#!/usr/bin/env python3
 import sys
@@ -359,9 +358,7 @@ if sys.stdin.buffer.read() != bytes(range(256)) * 5:
     sys.exit(4)
 sys.stdout.buffer.write(bytes((0, 1)))
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&vad, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let mut decode = Command::new("python3");
         decode.args([
             "-c",

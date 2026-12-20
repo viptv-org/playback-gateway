@@ -89,7 +89,6 @@ async fn throttle_suspends_resumes_and_still_kills_the_encoder() {
 #[tokio::test]
 #[ignore = "requires real FFmpeg/ffprobe binaries"]
 async fn on_demand_encoding_pauses_ahead_of_the_viewer_and_resumes() {
-    use std::os::unix::fs::PermissionsExt;
     let ffmpeg =
         PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").expect("PLAYBACK_TEST_FFMPEG"));
     let ffprobe =
@@ -169,16 +168,14 @@ async fn on_demand_encoding_pauses_ahead_of_the_viewer_and_resumes() {
     });
     let arguments = root.path().join("ffmpeg-arguments.txt");
     let wrapper = root.path().join("ffmpeg-wrapper.sh");
-    std::fs::write(
+    crate::scripts::install_script(
         &wrapper,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexec \"{}\" \"$@\"\n",
             arguments.display(),
             ffmpeg.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let media = root.path().join("media");
     let manager = PlaybackManager::new(Config {
         ffmpeg: wrapper,

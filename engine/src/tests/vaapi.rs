@@ -2,11 +2,10 @@ use super::*;
 
 #[cfg(unix)]
 fn scripted(root: &std::path::Path, probe: &str, fails_on: &str) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let ffprobe = root.join("probe");
-    std::fs::write(&ffprobe, format!("#!/bin/sh\nprintf '%s' '{probe}'\n")).unwrap();
+    crate::scripts::install_script(&ffprobe, format!("#!/bin/sh\nprintf '%s' '{probe}'\n"));
     let ffmpeg = root.join("encoder");
-    std::fs::write(
+    crate::scripts::install_script(
         &ffmpeg,
         format!(
             r#"#!/bin/sh
@@ -20,11 +19,7 @@ printf x > "$dir/segment-000000000.ts"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment-000000000.ts\n#EXT-X-ENDLIST\n' > "$last"
 "#
         ),
-    )
-    .unwrap();
-    for path in [&ffprobe, &ffmpeg] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    );
     (ffprobe, ffmpeg)
 }
 
@@ -616,18 +611,13 @@ async fn real_hdr_session(transfer: &str) {
     });
     let media = root.path().join("media");
     let wrapper = root.path().join("ffmpeg-wrapper.sh");
-    std::fs::write(
+    crate::scripts::install_script(
         &wrapper,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.attempts\"\nexec \"{}\" \"$@\"\n",
             ffmpeg.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    );
     let manager = PlaybackManager::new_with_hardware(
         Config {
             ffmpeg: wrapper.clone(),

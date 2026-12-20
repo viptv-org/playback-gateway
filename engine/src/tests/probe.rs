@@ -147,14 +147,13 @@ async fn preparation_normalizes_output_and_does_not_start_a_worker() {
 #[cfg(unix)]
 #[tokio::test]
 async fn qsv_failure_retries_with_same_reservation_and_copies_compatible_audio() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let ffprobe = root.path().join("probe");
-    std::fs::write(&ffprobe, r#"#!/bin/sh
+    crate::scripts::install_script(&ffprobe, r#"#!/bin/sh
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":640,"height":360,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"eng"}}],"format":{"duration":"10"}}'
-"#).unwrap();
+"#);
     let ffmpeg = root.path().join("encoder");
-    std::fs::write(
+    crate::scripts::install_script(
         &ffmpeg,
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.attempts"
@@ -166,11 +165,7 @@ dir=${last%/*}
 printf x > "$dir/segment-000000000.ts"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment-000000000.ts\n#EXT-X-ENDLIST\n' > "$last"
 "#,
-    )
-    .unwrap();
-    for path in [&ffprobe, &ffmpeg] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    );
     let manager = PlaybackManager::new_with_qsv(
         Config {
             ffmpeg: ffmpeg.clone(),
