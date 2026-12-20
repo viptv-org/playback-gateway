@@ -984,6 +984,7 @@ impl PlaybackManager {
         source: &str,
         headers: &str,
     ) -> Result<LiveIngestProbe, String> {
+        self.initialize().await?;
         let key = ingest_key(scope, source, headers);
         let flight = self.ingest_flight(key).await;
         let _flight = flight.lock().await;
@@ -1314,6 +1315,7 @@ impl PlaybackManager {
         headers: &str,
         probe: Arc<Probe>,
     ) -> Result<Arc<SharedIngest>, String> {
+        self.initialize().await?;
         let indices = replay_indices(&probe).ok_or("Source replay unsupported")?;
         let kind = ReplayKind::for_probe(&probe);
         let captions = probe
@@ -1881,6 +1883,37 @@ mv "$last.tmp" "$last"
         assert_eq!(std::fs::read_to_string(root.path().join("encoder.count")).unwrap(), "xx");
         drop((first, fresh));
         manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_replay_writer_finishes_startup_cleanup_before_it_creates_a_replay() {
+        let mapped = "printf 'Input #0, mpegts, from '\\''https://fixture.invalid/live.ts'\\'':\\nStream mapping:\\n  Stream #0:0 -> #0:0 (copy)\\n  Stream #0:1 -> #0:1 (copy)\\n' >&2\n";
+        for writer in ["shared_ingest", "prepare_live_ingest"] {
+            let root = tempfile::tempdir().unwrap();
+            let manager = scripted_ingest(root.path(), &format!("{SEGMENT_WRITER}{mapped}exec sleep 30\n"));
+            let orphan = root.path().join("media").join(Uuid::new_v4().to_string());
+            std::fs::create_dir(&orphan).unwrap();
+            std::fs::write(orphan.join("index.m3u8"), "#EXTM3U\n").unwrap();
+            let held = manager.lifecycle.write().await;
+            let source = "https://fixture.invalid/live.ts";
+            let ingest = match writer {
+                "shared_ingest" => manager
+                    .shared_ingest("scope", source, "", Arc::new(serde_json::from_value(live_facts()).unwrap()))
+                    .await
+                    .unwrap(),
+                _ => match manager.prepare_live_ingest("scope", source, "").await.unwrap() {
+                    LiveIngestProbe::Ready(ingest) => ingest,
+                    LiveIngestProbe::Fallback => panic!("{writer} fell back to a separate probe"),
+                },
+            };
+            assert!(!orphan.exists(), "{writer} created a replay before startup cleanup");
+            manager.initialize().await.unwrap();
+            assert!(ingest.playlist.exists(), "startup cleanup deleted the replay {writer} created");
+            drop(held);
+            drop(ingest);
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]
