@@ -368,27 +368,104 @@ async fn latest_ts_segment(dir: &std::path::Path) -> Option<std::fs::File> {
     None
 }
 
+type StderrFlush = tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
+
+struct StderrLog {
+    buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    flush: Option<StderrFlush>,
+}
+
+impl StderrLog {
+    fn empty() -> Self {
+        Self {
+            buffer: Arc::default(),
+            flush: None,
+        }
+    }
+
+    fn append(&self, bytes: &[u8]) {
+        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = (64 * 1024usize).saturating_sub(buf.len());
+        buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+    }
+
+    fn collected(&self) -> Vec<u8> {
+        self.buffer.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Includes bytes written before the call that the collector has not read yet.
+    async fn flushed(&self) -> Vec<u8> {
+        if let Some(flush) = &self.flush {
+            let (reply, done) = tokio::sync::oneshot::channel();
+            if flush.send(reply).is_ok() {
+                let _ = done.await;
+            }
+        }
+        self.collected()
+    }
+}
+
+/// False once the pipe has reached end of file or failed.
+fn drain_available(stderr: &tokio::process::ChildStderr, log: &StderrLog) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut chunk = [0u8; 4096];
+        loop {
+            // SAFETY: the descriptor stays owned by `stderr` for the whole call
+            // and Tokio opened it non-blocking, so an empty pipe returns EAGAIN.
+            let count = unsafe {
+                libc::read(stderr.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len())
+            };
+            match count {
+                0 => return false,
+                n if n > 0 => log.append(&chunk[..n as usize]),
+                _ => match std::io::Error::last_os_error().kind() {
+                    std::io::ErrorKind::Interrupted => {}
+                    std::io::ErrorKind::WouldBlock => return true,
+                    _ => return false,
+                },
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stderr, log);
+        true
+    }
+}
+
 fn spawn_stderr_collector(
     mut stderr: tokio::process::ChildStderr,
-) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
-    let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let collected = buffer.clone();
+) -> (StderrLog, tokio::task::JoinHandle<()>) {
+    let (flush, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let log = StderrLog {
+        buffer: Arc::default(),
+        flush: Some(flush),
+    };
+    let collected = StderrLog {
+        buffer: log.buffer.clone(),
+        flush: None,
+    };
     let task = tokio::spawn(async move {
         let mut chunk = [0u8; 4096];
         loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut buf = collected.lock().unwrap_or_else(|e| e.into_inner());
-                    let remaining = (64 * 1024usize).saturating_sub(buf.len());
-                    if remaining > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            tokio::select! {
+                read = stderr.read(&mut chunk) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => collected.append(&chunk[..n]),
+                },
+                Some(reply) = requests.recv() => {
+                    let open = drain_available(&stderr, &collected);
+                    let _ = reply.send(());
+                    if !open {
+                        break;
                     }
                 }
             }
         }
     });
-    (buffer, task)
+    (log, task)
 }
 
 #[derive(Default)]
@@ -1118,12 +1195,12 @@ impl PlaybackManager {
                 return Err("Playback engine unavailable".into());
             }
         };
-        let (stderr_buf, stderr_task) = match child.stderr.take() {
+        let (stderr_log, stderr_task) = match child.stderr.take() {
             Some(stderr) => {
-                let (buf, task) = spawn_stderr_collector(stderr);
-                (buf, Some(task))
+                let (log, task) = spawn_stderr_collector(stderr);
+                (log, Some(task))
             }
-            None => (Arc::new(std::sync::Mutex::new(Vec::new())), None),
+            None => (StderrLog::empty(), None),
         };
         {
             let session = startup.session.as_mut().expect("startup session");
@@ -1170,10 +1247,7 @@ impl PlaybackManager {
         };
         if ready_state != Some(true) {
             startup.cleanup().await;
-            if let Some(task) = stderr_task {
-                let _ = timeout(Duration::from_millis(100), task).await;
-            }
-            let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let stderr = stderr_log.flushed().await;
             if ready_state.is_none()
                 || authenticated_hls
                 || ingest_startup_unrecoverable(&stderr)
@@ -1184,7 +1258,7 @@ impl PlaybackManager {
             sleep(Duration::from_millis(250)).await;
             return Ok(LiveIngestProbe::Fallback);
         }
-        let stderr_snapshot = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stderr_snapshot = stderr_log.flushed().await;
         let info = parse_ffmpeg_input_info(&stderr_snapshot);
         if info.has_subtitle {
             startup.cleanup().await;
@@ -1914,6 +1988,28 @@ mv "$last.tmp" "$last"
             drop(ingest);
             manager.shutdown().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stderr_snapshot_includes_output_the_collector_has_not_read_yet() {
+        let root = tempfile::tempdir().unwrap();
+        let written = root.path().join("written");
+        let fifo = std::ffi::CString::new(written.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf 'Stream mapping:\\n' >&2; printf x > \"$0\"; exec sleep 30")
+            .arg(&written)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (log, _task) = spawn_stderr_collector(child.stderr.take().unwrap());
+        assert_eq!(std::fs::read(&written).unwrap(), b"x");
+        assert!(log.collected().is_empty());
+        assert_eq!(log.flushed().await, b"Stream mapping:\n");
+        child.kill().await.unwrap();
     }
 
     #[tokio::test]
