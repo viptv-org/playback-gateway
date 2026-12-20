@@ -68,6 +68,9 @@ closes the backing file across storage clones. Full-payload storage keeps its
 existing initialization/callback behavior. The gateway owns admission/configuration;
 see `../../docs/ROLLING_TORRENT_CACHE.md` for scope and qualification.
 
+`create_torrent` walks directories in file-name order, so generated file
+indices do not depend on the filesystem's directory order.
+
 Run the owning workspace checks, the patched core ownership tests and focused
 real dependency lifetime regressions (with the owner's worker limit):
 

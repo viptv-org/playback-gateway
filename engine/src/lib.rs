@@ -50,6 +50,9 @@ mod subtitles;
 #[cfg(feature = "media")]
 pub mod subtitle_sync;
 #[cfg(test)]
+#[path = "../../test-support/port_probes.rs"]
+mod port_probes;
+#[cfg(test)]
 #[cfg(feature = "media")]
 mod tests;
 #[cfg(feature = "media")]

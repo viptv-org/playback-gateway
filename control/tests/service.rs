@@ -23,10 +23,11 @@ async fn request(address: std::net::SocketAddr, path: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+#[path = "../../test-support/port_probes.rs"]
+mod port_probes;
+
 fn accepted_connection(listener: TcpListener) -> bool {
-    let listener = listener.into_std().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    listener.accept().is_ok()
+    port_probes::contacted(listener.into_std().unwrap())
 }
 
 #[tokio::test]

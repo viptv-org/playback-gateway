@@ -1399,12 +1399,9 @@ pub(crate) mod tests {
                         let Ok((mut socket, _)) = incoming else { break; };
                         let observed = observed.clone(); let opened = opened.clone(); let bytes = bytes.clone();
                         clients.spawn(async move {
+                            let Some(request) = crate::port_probes::read_media_request(&mut socket).await else { return };
                             observed.fetch_add(1, Ordering::SeqCst); opened.fetch_add(1, Ordering::SeqCst);
                             let _count = ConnectionCount(observed);
-                            let mut request = Vec::new();
-                            while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
-                                match socket.read_u8().await { Ok(byte) => request.push(byte), Err(_) => return }
-                            }
                             assert!(!String::from_utf8_lossy(&request).contains("x-playback-egress-proxy"));
                             if socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n").await.is_err() { return; }
                             loop {
@@ -1447,7 +1444,7 @@ pub(crate) mod tests {
         parts: Vec<Vec<u8>>,
     ) -> (HttpSource, Arc<Mutex<BTreeMap<String, usize>>>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/index.m3u8", listener.local_addr().unwrap());
         let active = Arc::new(AtomicUsize::new(0));
@@ -1467,13 +1464,10 @@ pub(crate) mod tests {
                         let observed = observed.clone(); let opened = opened.clone();
                         let fetched = fetched.clone(); let parts = parts.clone();
                         clients.spawn(async move {
+                            let Some(request) = crate::port_probes::read_media_request(&mut socket).await else { return };
                             observed.fetch_add(1, Ordering::SeqCst);
                             opened.fetch_add(1, Ordering::SeqCst);
                             let _count = ConnectionCount(observed);
-                            let mut request = Vec::new();
-                            while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
-                                match socket.read_u8().await { Ok(byte) => request.push(byte), Err(_) => return }
-                            }
                             let text = String::from_utf8_lossy(&request);
                             let path = text.split_whitespace().nth(1).unwrap_or("").to_owned();
                             let (mime, body) = if path == "/index.m3u8" {
@@ -2017,7 +2011,7 @@ pub(crate) mod tests {
     #[ignore = "requires real FFmpeg/ffprobe; plain-HTTP live fixture that ends each response cleanly"]
     async fn real_live_source_ending_each_response_cleanly_keeps_one_monotonic_output() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
         let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -2048,15 +2042,10 @@ pub(crate) mod tests {
                     let (active, peak, requests, bytes) =
                         (active.clone(), peak.clone(), requests.clone(), bytes.clone());
                     tokio::spawn(async move {
-                        let mut request = Vec::new();
-                        while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
-                            match socket.read_u8().await {
-                                Ok(byte) => request.push(byte),
-                                Err(_) => return,
-                            }
-                        }
-                        // Only media reads count; local port scanners send HEAD.
-                        if !request.starts_with(b"GET ") {
+                        if crate::port_probes::read_media_request(&mut socket)
+                            .await
+                            .is_none()
+                        {
                             return;
                         }
                         requests.fetch_add(1, Ordering::SeqCst);

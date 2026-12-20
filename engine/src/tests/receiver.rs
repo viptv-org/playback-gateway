@@ -1275,17 +1275,10 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
 }
 
 #[tokio::test]
+#[ignore = "requires real FFmpeg/libx264/E-AC-3 and ffprobe; loopback fixture only"]
 async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_reclaims_prefix() {
-    let ffmpeg = PathBuf::from(std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into()));
-    let ffprobe = PathBuf::from(std::env::var("FFPROBE_PATH").unwrap_or_else(|_| "ffprobe".into()));
-    if !Command::new(&ffmpeg)
-        .arg("-version")
-        .status()
-        .await
-        .is_ok_and(|s| s.success())
-    {
-        return;
-    }
+    let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
+    let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
 
     let root = tempfile::tempdir().unwrap();
     let srt_path = root.path().join("subs.srt");

@@ -916,9 +916,7 @@ mod tests {
         Sources::new(TorrentConfig::default(), proxy).unwrap()
     }
     fn accepted_connection(listener: tokio::net::TcpListener) -> bool {
-        let listener = listener.into_std().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        listener.accept().is_ok()
+        crate::port_probes::contacted(listener.into_std().unwrap())
     }
     fn fixture_range(headers: &HttpHeaders, bytes: &[u8]) -> Response<Body> {
         let range = headers

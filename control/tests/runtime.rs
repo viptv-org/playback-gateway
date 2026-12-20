@@ -31,6 +31,8 @@ fn state_root(root: &Path) -> PathBuf {
 
 mod support;
 use support::isolated_address;
+#[path = "../../test-support/port_probes.rs"]
+mod port_probes;
 
 struct Source {
     url: String,
@@ -67,9 +69,9 @@ async fn source(bytes: Vec<u8>) -> Source {
             tokio::select! {
                 incoming=listener.accept()=>{let Ok((mut socket,_))=incoming else {break};let observed=observed.clone();let opened=opened.clone();let bytes=bytes.clone();peers.spawn(async move {
                     struct Count(Arc<AtomicUsize>);impl Drop for Count{fn drop(&mut self){self.0.fetch_sub(1,Ordering::SeqCst);}}
+                    if port_probes::read_media_request(&mut socket).await.is_none(){return}
                     observed.fetch_add(1,Ordering::SeqCst);let _count=Count(observed);
                     opened.fetch_add(1,Ordering::SeqCst);
-                    let mut header=Vec::new();while !header.ends_with(b"\r\n\r\n") && header.len()<16384 {match socket.read_u8().await{Ok(byte)=>header.push(byte),Err(_)=>return}}
                     if socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n").await.is_err(){return}
                     loop {for chunk in bytes.chunks(if high {188*4096}else{188*100}){if socket.write_all(chunk).await.is_err(){return}tokio::time::sleep(if overflow {Duration::from_millis(1)}else if captions {interval}else{Duration::from_millis(if high {150}else{30})}).await;}if overflow {let _=socket.read_u8().await;return;}}
                 });}, _=peers.join_next(),if !peers.is_empty()=>{}

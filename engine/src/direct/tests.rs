@@ -1088,19 +1088,16 @@ fn ranged(headers: &HeaderMap, body: Vec<u8>, kind: &'static str) -> Response {
 /// generic proxies stay conservative and no provider credentials cross origins.
 #[tokio::test]
 async fn validated_proxy_follows_cdn_without_leaking_credentials_or_transport_fields() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = requests.clone();
     let server = tokio::spawn(async move {
         loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            while !bytes.ends_with(b"\r\n\r\n") {
-                bytes.push(socket.read_u8().await.unwrap());
-                assert!(bytes.len() < 16_384);
-            }
+            let (mut socket, bytes) = crate::port_probes::accept_request(&listener)
+                .await
+                .unwrap();
             let request = String::from_utf8(bytes).unwrap();
             let body = if request.starts_with("GET http://origin.example/") {
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nhttp://cdn.example/variant.jpg\n"
