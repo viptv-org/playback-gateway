@@ -5,8 +5,20 @@ pub(crate) const CONFLICT: &str = "Torrent cache already in use";
 pub(crate) const UNAVAILABLE: &str = "Torrent cache lock unavailable";
 const INTERRUPTED_ATTEMPTS: usize = 8;
 
-pub(crate) fn acquire(file: &File) -> Result<(), String> {
-    lock_with(file, native_attempt)
+/// Unlocks explicitly on drop: a forked child that has not exec'd yet shares
+/// the lock, so closing this descriptor alone would not release it.
+#[derive(Debug)]
+pub(crate) struct CacheLock(File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = unlock(&self.0);
+    }
+}
+
+pub(crate) fn acquire(file: File) -> Result<CacheLock, String> {
+    lock_with(&file, native_attempt)?;
+    Ok(CacheLock(file))
 }
 
 fn lock_with(file: &File, attempt: impl Fn(&File) -> Attempt) -> Result<(), String> {
@@ -51,6 +63,22 @@ fn native_attempt(file: &File) -> Attempt {
         Err(std::fs::TryLockError::WouldBlock) => Attempt::Conflict,
         Err(std::fs::TryLockError::Error(error)) => Attempt::from(error),
     }
+}
+
+#[cfg(target_os = "android")]
+fn unlock(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: file owns a valid descriptor for the entire call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn unlock(file: &File) -> std::io::Result<()> {
+    file.unlock()
 }
 
 #[cfg(any(target_os = "android", all(test, unix)))]
@@ -149,15 +177,15 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_ownership_is_nonblocking_and_released_with_its_owner() {
+    fn exclusive_ownership_is_nonblocking_and_released_with_its_owner_despite_inherited_aliases() {
         let (_root, owner, competing) = cache_lock("cache-lock");
-        acquire(&owner).unwrap();
-        assert_eq!(acquire(&competing), Err(CONFLICT.to_owned()));
-        let alias = owner.try_clone().unwrap();
-        drop(owner);
-        assert_eq!(acquire(&competing), Err(CONFLICT.to_owned()));
-        drop(alias);
-        acquire(&competing).unwrap();
+        let inherited = owner.try_clone().unwrap();
+        let held = acquire(owner).unwrap();
+        let competing_alias = competing.try_clone().unwrap();
+        assert_eq!(acquire(competing).err(), Some(CONFLICT.to_owned()));
+        drop(held);
+        let _reacquired = acquire(competing_alias).unwrap();
+        drop(inherited);
     }
 
     #[cfg(unix)]

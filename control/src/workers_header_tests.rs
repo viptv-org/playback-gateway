@@ -7,7 +7,6 @@ use axum::{
     routing::get,
     Router,
 };
-use std::os::unix::fs::PermissionsExt;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires real FFmpeg/ffprobe; isolated authenticated ranged MP4"]
@@ -140,8 +139,7 @@ async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
     for (name, executable) in [("ffmpeg", &ffmpeg), ("ffprobe", &ffprobe)] {
         let wrapper = root.path().join(name);
         let quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
-        std::fs::write(&wrapper, format!("#!/bin/sh\nfor arg do case \"$arg\" in *header-private-fixture*|*{}*) exit 98 ;; esac; done\nprintf x >> \"$0.called\"\nexec {} \"$@\"\n", input_url, quote(executable))).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::scripts::install_script(&wrapper, format!("#!/bin/sh\nfor arg do case \"$arg\" in *header-private-fixture*|*{}*) exit 98 ;; esac; done\nprintf x >> \"$0.called\"\nexec {} \"$@\"\n", input_url, quote(executable)));
         wrappers.push(wrapper);
     }
     let engine = PlaybackManager::new(playback_engine::Config {

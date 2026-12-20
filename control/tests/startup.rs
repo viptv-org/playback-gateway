@@ -10,6 +10,9 @@ use tokio::{
     process::Command,
 };
 
+#[path = "../../test-support/scripts.rs"]
+mod scripts;
+
 const PASSING_SCRIPT: &str = r#"#!/bin/sh
 if [ "$1 $2" = "-hide_banner -h" ]; then
   echo '  -tls_verify <boolean> ED..... Verify the certificates and hostname (default true)'
@@ -44,7 +47,7 @@ exit 1
 }
 
 fn write_script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
+    scripts::install_script(path, body);
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 

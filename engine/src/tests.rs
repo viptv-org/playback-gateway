@@ -15,14 +15,11 @@ mod vaapi;
 
 #[cfg(unix)]
 fn scripted_probe(root: &std::path::Path, body: &str) -> Arc<PlaybackManager> {
-    use std::os::unix::fs::PermissionsExt;
     let script = root.join("probe.sh");
-    std::fs::write(
+    crate::scripts::install_script(
         &script,
         format!("#!/bin/sh\nprintf x >> \"$0.count\"\n{body}\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     PlaybackManager::new(Config {
         ffmpeg: root.join("missing-ffmpeg"),
         ffprobe: script,

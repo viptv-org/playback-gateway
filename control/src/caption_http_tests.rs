@@ -224,7 +224,6 @@ async fn real_retained_worker_publishes_through_authenticated_caption_lifecycle(
 #[tokio::test]
 #[ignore = "requires owned retained HLS and real decoder/VAD; slow estimator cancellation lifecycle"]
 async fn slow_subtitle_estimator_cancels_and_releases_the_only_worker() {
-    use std::os::unix::fs::PermissionsExt;
     for action in ["manual", "back", "release", "revoke", "credential_revoke"] {
         let (root,workers,p)=fixture(false).await;
         let key=workers.credentials.issue(BOOTSTRAP,p.key.spec.clone(),0).unwrap();
@@ -243,8 +242,7 @@ async fn slow_subtitle_estimator_cancels_and_releases_the_only_worker() {
             let path=root.path().join(script);std::fs::remove_file(&path).unwrap();std::os::unix::fs::symlink(std::env::var(variable).unwrap(),path).unwrap();
         }
         let marker=root.path().join("estimator.pid");let estimator=root.path().join("slow-estimator");
-        std::fs::write(&estimator,format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 60\n",marker.display())).unwrap();
-        std::fs::set_permissions(&estimator,std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::scripts::install_script(&estimator,format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 60\n",marker.display()));
         std::env::set_var("VIPTV_SUBTITLE_SYNC_VAD",std::env::var("PLAYBACK_SYNC_VAD").unwrap());
         std::env::set_var("VIPTV_SUBTITLE_SYNC_ESTIMATOR",&estimator);
         let endpoint=format!("/v1/sessions/{id}/subtitle-sync");let generation=format!("slow-{action}");

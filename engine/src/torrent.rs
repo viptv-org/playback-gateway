@@ -89,7 +89,7 @@ struct ManagerInner {
     runtime: OnceCell<tokio::runtime::Handle>,
     config: TorrentConfig,
     network_policy: NetworkPolicy,
-    cache_lock: OnceCell<Arc<std::fs::File>>,
+    cache_lock: OnceCell<Arc<cache_lock::CacheLock>>,
     state: Mutex<ManagerState>,
     settlement_failed: AtomicBool,
     acquisition_owners: std::sync::Mutex<Vec<OwnedTasks>>,
@@ -106,7 +106,7 @@ struct ManagerState {
     pending: HashMap<(String, String), Arc<PendingPayload>>,
 }
 struct Entry {
-    _cache_lock: Arc<std::fs::File>,
+    _cache_lock: Arc<cache_lock::CacheLock>,
     session: Arc<Session>,
     managed: Arc<librqbit::ManagedTorrent>,
     files: Vec<TorrentFile>,
@@ -1269,7 +1269,7 @@ fn private_dir(path: &std::path::Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn prepare_cache(path: &std::path::Path) -> Result<std::fs::File, String> {
+fn prepare_cache(path: &std::path::Path) -> Result<cache_lock::CacheLock, String> {
     if path.exists() {
         let m = std::fs::symlink_metadata(path).map_err(|_| "Torrent cache unavailable")?;
         if !m.is_dir() || m.file_type().is_symlink() {
@@ -1288,7 +1288,7 @@ fn prepare_cache(path: &std::path::Path) -> Result<std::fs::File, String> {
     let lock = options
         .open(path.join(".gateway-lock"))
         .map_err(|_| cache_lock::UNAVAILABLE.to_owned())?;
-    cache_lock::acquire(&lock)?;
+    let lock = cache_lock::acquire(lock)?;
     // Only gateway-owned cache folders may be stale after a previous crash.
     for e in std::fs::read_dir(path).map_err(|_| "Torrent cache unavailable")? {
         let e = e.map_err(|_| "Torrent cache unavailable")?;
@@ -1305,7 +1305,7 @@ fn prepare_cache(path: &std::path::Path) -> Result<std::fs::File, String> {
 
 /// A bounded spool reservation in the same budget as torrent payloads.
 pub struct TorrentCacheReservation {
-    _cache_lock: Arc<std::fs::File>,
+    _cache_lock: Arc<cache_lock::CacheLock>,
     manager: Arc<ManagerInner>,
     bytes: u64,
     folder: PathBuf,

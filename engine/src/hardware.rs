@@ -1595,25 +1595,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn qsv_startup_probe_requires_bounded_vbr_and_discovers_capabilities() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let reject_vbr = root.path().join("no-huc-ffmpeg");
-        std::fs::write(
+        crate::scripts::install_script(
             &reject_vbr,
             "#!/bin/sh\ncase \"$*\" in *\"-maxrate 5000k\"*) exit 1 ;; esac\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&reject_vbr, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let missing_huc = qsv(&reject_vbr, std::path::Path::new("/dev/dri/renderD128")).await;
         assert!(!missing_huc.encode, "CQP-only host must fail bounded VBR startup probe");
 
         let gen12_mock = root.path().join("gen12-ffmpeg");
-        std::fs::write(
+        crate::scripts::install_script(
             &gen12_mock,
             "#!/bin/sh\ncase \"$*\" in *\"-c:v vp9_qsv\"*) exit 1 ;; esac\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&gen12_mock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let probed = qsv(&gen12_mock, std::path::Path::new("/dev/dri/renderD128")).await;
         assert!(probed.encode);
         assert!(probed.opencl);

@@ -454,7 +454,6 @@ fn runtime_failure(code: &str) -> &'static str {
 mod tests {
     use super::*;
     use std::{
-        os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicBool, Ordering},
         time::Instant,
     };
@@ -479,12 +478,10 @@ done
     fn refusing_worker(root: &std::path::Path) -> Worker {
         let closes = root.join("closes");
         let executable = root.join("worker");
-        std::fs::write(
+        crate::scripts::install_script(
             &executable,
             REFUSING_WORKER.replace("CLOSE_LOG", &closes.display().to_string()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         for _ in 0..60 {
             match Worker::start(&executable, root, 64 << 20) {
                 Ok(worker) => return worker,

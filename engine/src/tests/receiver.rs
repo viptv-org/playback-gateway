@@ -339,7 +339,6 @@ fn direct_format_respects_receiver_per_codec_limits() {
 #[cfg(unix)]
 #[tokio::test]
 async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_without_hvc1_tag() {
-    use std::os::unix::fs::PermissionsExt;
     let audio = serde_json::json!({"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2});
     let dv5_video = serde_json::json!({
         "index": 0, "codec_type": "video", "codec_name": "hevc",
@@ -448,11 +447,10 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             "format": {"duration": "180", "format_name": "matroska,webm"}
         });
         let probe_bin = root.path().join("probe");
-        std::fs::write(&probe_bin, format!("#!/bin/sh\nprintf '%s' '{facts}'\n")).unwrap();
-        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::scripts::install_script(&probe_bin, format!("#!/bin/sh\nprintf '%s' '{facts}'\n"));
         let args_file = root.path().join("ffmpeg.args");
         let ffmpeg_bin = root.path().join("ffmpeg");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg_bin,
             format!(
                 r#"#!/bin/sh
@@ -470,9 +468,7 @@ exec sleep 30
 "#,
                 args_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&ffmpeg_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg: ffmpeg_bin,
             ffprobe: probe_bin,
@@ -745,7 +741,6 @@ fn ass_drawings_are_dropped_from_webvtt_and_dialogue_is_kept() {
 #[tokio::test]
 #[ignore = "requires real FFmpeg with libx265/ac3 and ffprobe; loopback fixtures only"]
 async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
-    use std::os::unix::fs::PermissionsExt;
     let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
     let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
     let root = tempfile::tempdir().unwrap();
@@ -808,16 +803,14 @@ async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
     ] {
         let arguments = root.path().join(format!("{case}.args"));
         let wrapper = root.path().join(format!("{case}.sh"));
-        std::fs::write(
+        crate::scripts::install_script(
             &wrapper,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexec \"{}\" \"$@\"\n",
                 arguments.display(),
                 ffmpeg.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg: wrapper,
             ffprobe: ffprobe.clone(),

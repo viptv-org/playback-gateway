@@ -368,27 +368,104 @@ async fn latest_ts_segment(dir: &std::path::Path) -> Option<std::fs::File> {
     None
 }
 
+type StderrFlush = tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
+
+struct StderrLog {
+    buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    flush: Option<StderrFlush>,
+}
+
+impl StderrLog {
+    fn empty() -> Self {
+        Self {
+            buffer: Arc::default(),
+            flush: None,
+        }
+    }
+
+    fn append(&self, bytes: &[u8]) {
+        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = (64 * 1024usize).saturating_sub(buf.len());
+        buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+    }
+
+    fn collected(&self) -> Vec<u8> {
+        self.buffer.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Includes bytes written before the call that the collector has not read yet.
+    async fn flushed(&self) -> Vec<u8> {
+        if let Some(flush) = &self.flush {
+            let (reply, done) = tokio::sync::oneshot::channel();
+            if flush.send(reply).is_ok() {
+                let _ = done.await;
+            }
+        }
+        self.collected()
+    }
+}
+
+/// False once the pipe has reached end of file or failed.
+fn drain_available(stderr: &tokio::process::ChildStderr, log: &StderrLog) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut chunk = [0u8; 4096];
+        loop {
+            // SAFETY: the descriptor stays owned by `stderr` for the whole call
+            // and Tokio opened it non-blocking, so an empty pipe returns EAGAIN.
+            let count = unsafe {
+                libc::read(stderr.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len())
+            };
+            match count {
+                0 => return false,
+                n if n > 0 => log.append(&chunk[..n as usize]),
+                _ => match std::io::Error::last_os_error().kind() {
+                    std::io::ErrorKind::Interrupted => {}
+                    std::io::ErrorKind::WouldBlock => return true,
+                    _ => return false,
+                },
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stderr, log);
+        true
+    }
+}
+
 fn spawn_stderr_collector(
     mut stderr: tokio::process::ChildStderr,
-) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
-    let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let collected = buffer.clone();
+) -> (StderrLog, tokio::task::JoinHandle<()>) {
+    let (flush, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let log = StderrLog {
+        buffer: Arc::default(),
+        flush: Some(flush),
+    };
+    let collected = StderrLog {
+        buffer: log.buffer.clone(),
+        flush: None,
+    };
     let task = tokio::spawn(async move {
         let mut chunk = [0u8; 4096];
         loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut buf = collected.lock().unwrap_or_else(|e| e.into_inner());
-                    let remaining = (64 * 1024usize).saturating_sub(buf.len());
-                    if remaining > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            tokio::select! {
+                read = stderr.read(&mut chunk) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => collected.append(&chunk[..n]),
+                },
+                Some(reply) = requests.recv() => {
+                    let open = drain_available(&stderr, &collected);
+                    let _ = reply.send(());
+                    if !open {
+                        break;
                     }
                 }
             }
         }
     });
-    (buffer, task)
+    (log, task)
 }
 
 #[derive(Default)]
@@ -1118,12 +1195,12 @@ impl PlaybackManager {
                 return Err("Playback engine unavailable".into());
             }
         };
-        let (stderr_buf, stderr_task) = match child.stderr.take() {
+        let (stderr_log, stderr_task) = match child.stderr.take() {
             Some(stderr) => {
-                let (buf, task) = spawn_stderr_collector(stderr);
-                (buf, Some(task))
+                let (log, task) = spawn_stderr_collector(stderr);
+                (log, Some(task))
             }
-            None => (Arc::new(std::sync::Mutex::new(Vec::new())), None),
+            None => (StderrLog::empty(), None),
         };
         {
             let session = startup.session.as_mut().expect("startup session");
@@ -1170,10 +1247,7 @@ impl PlaybackManager {
         };
         if ready_state != Some(true) {
             startup.cleanup().await;
-            if let Some(task) = stderr_task {
-                let _ = timeout(Duration::from_millis(100), task).await;
-            }
-            let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let stderr = stderr_log.flushed().await;
             if ready_state.is_none()
                 || authenticated_hls
                 || ingest_startup_unrecoverable(&stderr)
@@ -1184,7 +1258,7 @@ impl PlaybackManager {
             sleep(Duration::from_millis(250)).await;
             return Ok(LiveIngestProbe::Fallback);
         }
-        let stderr_snapshot = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stderr_snapshot = stderr_log.flushed().await;
         let info = parse_ffmpeg_input_info(&stderr_snapshot);
         if info.has_subtitle {
             startup.cleanup().await;
@@ -1780,14 +1854,10 @@ mod tests {
 
     #[cfg(unix)]
     fn scripted_ingest(root: &std::path::Path, encoder: &str) -> Arc<PlaybackManager> {
-        use std::os::unix::fs::PermissionsExt;
         let probe = root.join("probe");
-        std::fs::write(&probe, format!("#!/bin/sh\nprintf '%s' '{}'\n", serde_json::to_string(&live_facts()).unwrap())).unwrap();
+        crate::scripts::install_script(&probe, format!("#!/bin/sh\nprintf '%s' '{}'\n", serde_json::to_string(&live_facts()).unwrap()));
         let ffmpeg = root.join("encoder");
-        std::fs::write(&ffmpeg, encoder).unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::scripts::install_script(&ffmpeg, encoder);
         std::fs::create_dir(root.join("media")).unwrap();
         PlaybackManager::new(Config {
             ffmpeg,
@@ -1806,8 +1876,8 @@ mod tests {
     }
 
     const SEGMENT_WRITER: &str = r#"#!/bin/sh
-printf x >> "$0.count"
 printf '%s\n' "$*" >> "$0.args"
+printf x >> "$0.count"
 for last do :; done
 dir=${last%/*}
 n=$(cat "$0.next" 2>/dev/null || echo 0)
@@ -1916,6 +1986,28 @@ mv "$last.tmp" "$last"
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stderr_snapshot_includes_output_the_collector_has_not_read_yet() {
+        let root = tempfile::tempdir().unwrap();
+        let written = root.path().join("written");
+        let fifo = std::ffi::CString::new(written.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf 'Stream mapping:\\n' >&2; printf x > \"$0\"; exec sleep 30")
+            .arg(&written)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (log, _task) = spawn_stderr_collector(child.stderr.take().unwrap());
+        assert_eq!(std::fs::read(&written).unwrap(), b"x");
+        assert!(log.collected().is_empty());
+        assert_eq!(log.flushed().await, b"Stream mapping:\n");
+        child.kill().await.unwrap();
+    }
+
     #[tokio::test]
     async fn replay_budget_counts_partial_segments_and_fails_closed() {
         let root = tempfile::tempdir().unwrap();
@@ -1980,10 +2072,9 @@ Output #0, hls, to '/replay/index.m3u8':
     #[cfg(unix)]
     #[tokio::test]
     async fn live_start_reuses_ingest_facts_with_one_upstream_connection_and_no_separate_probe() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             r#"#!/bin/sh
 prev=""
@@ -1995,10 +2086,9 @@ for arg do
 done
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p","profile":"High","level":40,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"eng"}},{"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"spa"}}],"format":{"format_name":"mpegts","duration":"2.0"}}'
 "#,
-        )
-        .unwrap();
+        );
         let ffmpeg = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg,
             r#"#!/bin/sh
 for arg do
@@ -2018,11 +2108,7 @@ done
 mv "$last.tmp" "$last"
 exec sleep 30
 "#,
-        )
-        .unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg,
             ffprobe: probe,
@@ -2105,19 +2191,17 @@ exec sleep 30
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_live_ingest_before_first_segment_cleans_up_and_recovers() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             format!(
                 "#!/bin/sh\nprintf x >> \"$0.count\"\nprintf '%s' '{}'\n",
                 serde_json::to_string(&live_facts()).unwrap()
             ),
-        )
-        .unwrap();
+        );
         let ffmpeg = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg,
             format!(
                 r#"#!/bin/sh
@@ -2130,11 +2214,7 @@ fi
 "#,
                 SEGMENT_WRITER.trim_start_matches("#!/bin/sh\n")
             ),
-        )
-        .unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg,
             ffprobe: probe,
@@ -2184,10 +2264,9 @@ fi
     #[cfg(unix)]
     #[tokio::test]
     async fn live_ingest_falls_back_to_probe_when_ts_segment_contains_unrepresented_data() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
-        std::fs::write(
+        crate::scripts::install_script(
             &probe,
             r#"#!/bin/sh
 prev=""
@@ -2206,17 +2285,12 @@ case "$input" in
         ;;
 esac
 "#,
-        )
-        .unwrap();
+        );
         let ffmpeg = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffmpeg,
             format!("{}exec sleep 30\n", SEGMENT_WRITER),
-        )
-        .unwrap();
-        for file in [&probe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let manager = PlaybackManager::new(Config {
             ffmpeg,
             ffprobe: probe,

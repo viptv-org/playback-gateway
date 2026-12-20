@@ -866,20 +866,15 @@ mod tests {
 
     #[tokio::test]
     async fn inconclusive_media_option_check_warns_and_keeps_health_green() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
         let scripts = tempfile::tempdir().unwrap();
         let ffprobe = scripts.path().join("ffprobe");
         let ffmpeg = scripts.path().join("ffmpeg");
-        std::fs::write(
+        crate::scripts::install_script(
             &ffprobe,
             "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 5\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::write(&ffmpeg, "#!/bin/sh\nexit 0\n").unwrap();
-        for file in [&ffprobe, &ffmpeg] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
+        crate::scripts::install_script(&ffmpeg, "#!/bin/sh\nexit 0\n");
         let log_path = scripts.path().join("tracing.log");
         let log = std::fs::File::create(&log_path).unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -1173,10 +1168,9 @@ mod tests {
 
     #[tokio::test]
     async fn cast_receiver_per_codec_limits_control_http_session_planning() {
-        use std::os::unix::fs::PermissionsExt;
         let (root, workers, p) = fixture(false).await;
         let encoder = root.path().join("encoder");
-        std::fs::write(
+        crate::scripts::install_script(
             &encoder,
             r#"#!/bin/sh
 printf '%s\n' "$@" > "$0.args"
@@ -1191,9 +1185,7 @@ done
 mv "$last.tmp" "$last"
 exec sleep 30
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let app = router(Api {
             media_origins: Arc::from([]),
