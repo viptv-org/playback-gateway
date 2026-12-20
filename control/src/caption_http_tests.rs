@@ -145,7 +145,7 @@ async fn subtitle_sync_is_viewer_scoped_monotonic_and_manual_fenced() {
     let (_root,workers,p)=fixture(false).await;
     let key=workers.credentials.issue(BOOTSTRAP,p.key.spec.clone(),0).unwrap();
     let foreign=workers.credentials.issue(BOOTSTRAP,p.key.spec.clone(),0).unwrap();
-    let app=router(Api{workers:workers.clone(),ready:Arc::new(AtomicBool::new(true)),media_origins:Arc::from([])});
+    let app=router(Api{workers:workers.clone(),ready:Arc::new(AtomicBool::new(true)),media_healthy:true,media_origins:Arc::from([])});
     let mut input=request(1920);input.input.live=false;
     let (status,_,created)=call(&app,"POST","/v1/sessions",&key.secret,Some("sync-viewer"),serde_json::to_string(&input).unwrap()).await;
     assert_eq!(status,StatusCode::CREATED);
@@ -178,7 +178,7 @@ async fn real_retained_worker_publishes_through_authenticated_caption_lifecycle(
     let (root,workers,p)=fixture(false).await;
     let key=workers.credentials.issue(BOOTSTRAP,p.key.spec.clone(),0).unwrap();
     let foreign=workers.credentials.issue(BOOTSTRAP,p.key.spec.clone(),0).unwrap();
-    let app=router(Api{workers:workers.clone(),ready:Arc::new(AtomicBool::new(true)),media_origins:Arc::from([])});
+    let app=router(Api{workers:workers.clone(),ready:Arc::new(AtomicBool::new(true)),media_healthy:true,media_origins:Arc::from([])});
     let mut input=request(1920);input.input.live=false;
     let (status,_,created)=call(&app,"POST","/v1/sessions",&key.secret,Some("real-retained-sync"),serde_json::to_string(&input).unwrap()).await;
     assert_eq!(status,StatusCode::CREATED);
@@ -228,7 +228,7 @@ async fn slow_subtitle_estimator_cancels_and_releases_the_only_worker() {
     for action in ["manual", "back", "release", "revoke", "credential_revoke"] {
         let (root,workers,p)=fixture(false).await;
         let key=workers.credentials.issue(BOOTSTRAP,p.key.spec.clone(),0).unwrap();
-        let app=router(Api{workers:workers.clone(),ready:Arc::new(AtomicBool::new(true)),media_origins:Arc::from([])});
+        let app=router(Api{workers:workers.clone(),ready:Arc::new(AtomicBool::new(true)),media_healthy:true,media_origins:Arc::from([])});
         let mut input=request(1920);input.input.live=false;
         let (status,_,created)=call(&app,"POST","/v1/sessions",&key.secret,Some(&format!("slow-{action}")),serde_json::to_string(&input).unwrap()).await;
         assert_eq!(status,StatusCode::CREATED);
