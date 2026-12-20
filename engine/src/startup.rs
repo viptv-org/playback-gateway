@@ -1,6 +1,5 @@
 use super::*;
 
-const STARTUP_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +19,30 @@ impl MediaOptionFailure {
             self.detail
         )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaOptionWarning {
+    pub program: PathBuf,
+    pub version: String,
+    pub detail: String,
+}
+impl MediaOptionWarning {
+    pub fn message(&self) -> String {
+        format!(
+            "media binary {} ({}) option check inconclusive: {}",
+            self.program.display(),
+            self.version,
+            self.detail
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaOptionCheck {
+    Accepted,
+    Rejected(MediaOptionFailure),
+    Inconclusive(MediaOptionWarning),
 }
 
 fn rejection_line(line: &str) -> Option<String> {
@@ -203,11 +226,11 @@ fn ffmpeg_command(program: &PathBuf, url: &str) -> Command {
     command
 }
 
-async fn binary_version(program: &PathBuf) -> String {
+async fn binary_version(program: &PathBuf, limit: Duration) -> String {
     let mut command = Command::new(program);
     contain_media_process(&mut command);
     let output = timeout(
-        STARTUP_VERSION_TIMEOUT,
+        limit.min(STARTUP_VERSION_TIMEOUT),
         command
             .kill_on_drop(true)
             .stdin(Stdio::null())
@@ -226,13 +249,12 @@ async fn binary_version(program: &PathBuf) -> String {
     }
 }
 
-async fn run_check(mut command: Command, program: &PathBuf) -> Result<(), MediaOptionFailure> {
-    let checked = timeout(STARTUP_CHECK_TIMEOUT, command.output()).await;
+async fn run_check(mut command: Command, program: &PathBuf, limit: Duration) -> MediaOptionCheck {
+    let checked = timeout(limit, command.output()).await;
     match checked {
-        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) if output.status.success() => MediaOptionCheck::Accepted,
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let option = rejected_option(&stderr).unwrap_or_else(|| "unknown".to_owned());
             let detail = stderr
                 .lines()
                 .rev()
@@ -245,53 +267,60 @@ async fn run_check(mut command: Command, program: &PathBuf) -> Result<(), MediaO
                         .collect()
                 })
                 .unwrap_or_else(|| format!("exit {}", output.status.code().unwrap_or(-1)));
-            Err(MediaOptionFailure {
-                program: program.clone(),
-                version: binary_version(program).await,
-                option,
-                detail,
-            })
+            let version = binary_version(program, limit).await;
+            match rejected_option(&stderr) {
+                Some(option) => MediaOptionCheck::Rejected(MediaOptionFailure {
+                    program: program.clone(),
+                    version,
+                    option,
+                    detail,
+                }),
+                None => MediaOptionCheck::Inconclusive(MediaOptionWarning {
+                    program: program.clone(),
+                    version,
+                    detail,
+                }),
+            }
         }
-        _ => Err(MediaOptionFailure {
+        Ok(Err(_)) => MediaOptionCheck::Inconclusive(MediaOptionWarning {
             program: program.clone(),
-            version: binary_version(program).await,
-            option: "startup check".to_owned(),
-            detail: "check did not complete".to_owned(),
+            version: binary_version(program, limit).await,
+            detail: "binary did not start".to_owned(),
+        }),
+        Err(_) => MediaOptionCheck::Inconclusive(MediaOptionWarning {
+            program: program.clone(),
+            version: binary_version(program, limit).await,
+            detail: format!("timed out after {} ms", limit.as_millis()),
         }),
     }
+}
+
+async fn loopback_unavailable(program: &PathBuf, limit: Duration) -> MediaOptionCheck {
+    MediaOptionCheck::Inconclusive(MediaOptionWarning {
+        program: program.clone(),
+        version: binary_version(program, limit).await,
+        detail: "loopback listener unavailable".to_owned(),
+    })
 }
 
 pub async fn verify_media_options(
     ffmpeg: &PathBuf,
     ffprobe: &PathBuf,
-) -> Result<(), MediaOptionFailure> {
+    limit: Duration,
+) -> MediaOptionCheck {
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => listener,
-        Err(_) => {
-            return Err(MediaOptionFailure {
-                program: ffprobe.clone(),
-                version: "unknown version".to_owned(),
-                option: "startup check".to_owned(),
-                detail: "loopback listener unavailable".to_owned(),
-            })
-        }
+        Err(_) => return loopback_unavailable(ffprobe, limit).await,
     };
     let address = match listener.local_addr() {
         Ok(address) => address,
-        Err(_) => {
-            return Err(MediaOptionFailure {
-                program: ffprobe.clone(),
-                version: "unknown version".to_owned(),
-                option: "startup check".to_owned(),
-                detail: "loopback listener unavailable".to_owned(),
-            })
-        }
+        Err(_) => return loopback_unavailable(ffprobe, limit).await,
     };
     let url = format!("http://{address}/startup.wav");
     let server = tokio::spawn(serve(listener, Arc::new(trivial_media())));
-    let result = match run_check(probe_command(ffprobe, &url), ffprobe).await {
-        Ok(()) => run_check(ffmpeg_command(ffmpeg, &url), ffmpeg).await,
-        Err(failure) => Err(failure),
+    let result = match run_check(probe_command(ffprobe, &url), ffprobe, limit).await {
+        MediaOptionCheck::Accepted => run_check(ffmpeg_command(ffmpeg, &url), ffmpeg, limit).await,
+        other => other,
     };
     server.abort();
     result

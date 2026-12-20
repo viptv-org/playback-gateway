@@ -865,6 +865,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inconclusive_media_option_check_warns_and_keeps_health_green() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let scripts = tempfile::tempdir().unwrap();
+        let ffprobe = scripts.path().join("ffprobe");
+        let ffmpeg = scripts.path().join("ffmpeg");
+        std::fs::write(
+            &ffprobe,
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 5\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::write(&ffmpeg, "#!/bin/sh\nexit 0\n").unwrap();
+        for file in [&ffprobe, &ffmpeg] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let log_path = scripts.path().join("tracing.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || log.try_clone().unwrap())
+            .finish();
+        let healthy = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            crate::startup::check_media_options(&ffmpeg, &ffprobe, Duration::from_millis(100))
+                .await
+        };
+        let (_root, workers, _p) = fixture(false).await;
+        let app = router(Api {
+            media_origins: Arc::from([]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: healthy,
+        });
+        let (status, _, body) = call(&app, "GET", "/health", "", None, String::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(body)
+            .unwrap()
+            .contains(r#""status":"ok""#));
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains(&ffprobe.display().to_string()), "{logged}");
+        assert!(
+            logged.contains("ffprobe version 6.1.1-timeout-fixture"),
+            "{logged}"
+        );
+        assert!(logged.contains("timed out after 100 ms"), "{logged}");
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn authentication_readiness_and_invalid_bodies_fail_without_secret_echo() {
         let (_root, workers, p) = fixture(false).await;
         let ready = Arc::new(AtomicBool::new(false));

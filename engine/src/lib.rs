@@ -69,7 +69,9 @@ pub use prepared::{OutputPlan, PreparedPlayback};
 #[cfg(feature = "media")]
 pub use process::contain_media_process;
 #[cfg(feature = "media")]
-pub use startup::{verify_media_options, MediaOptionFailure};
+pub use startup::{
+    verify_media_options, MediaOptionCheck, MediaOptionFailure, MediaOptionWarning,
+};
 #[cfg(feature = "media")]
 pub use types::{
     Capabilities, Config, MediaTrack, PlaybackResponse, Receiver, ReceiverVideo, SelectedAudio,

@@ -9,6 +9,7 @@ pub mod network;
 pub mod protocol;
 pub mod sessions;
 pub mod sources;
+pub mod startup;
 pub mod workers;
 
 mod runtime_sources;

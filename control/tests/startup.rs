@@ -162,6 +162,28 @@ async fn rejected_ffmpeg_option_is_logged_and_health_is_unhealthy() {
 }
 
 #[tokio::test]
+async fn unrecognized_ffprobe_exit_warns_and_keeps_health_green() {
+    let scripts = tempfile::tempdir().unwrap();
+    let ffmpeg = scripts.path().join("ffmpeg");
+    let ffprobe = scripts.path().join("ffprobe");
+    write_script(&ffmpeg, PASSING_SCRIPT);
+    write_script(
+        &ffprobe,
+        &rejecting_script("ffprobe version 6.1.1-unknown-fixture", "boom"),
+    );
+    let (health, ready, logs) = run_gateway(&ffmpeg, &ffprobe).await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.contains(r#""status":"ok""#), "{health}");
+    assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+    assert!(!logs.contains("rejected option"), "{logs}");
+    assert!(logs.contains("WARN"), "{logs}");
+    assert!(logs.contains("inconclusive"), "{logs}");
+    assert!(logs.contains(&ffprobe.display().to_string()), "{logs}");
+    assert!(logs.contains("ffprobe version 6.1.1-unknown-fixture"), "{logs}");
+    assert!(logs.contains("boom"), "{logs}");
+}
+
+#[tokio::test]
 async fn accepted_media_options_keep_health_and_readiness_green() {
     let scripts = tempfile::tempdir().unwrap();
     let ffmpeg = scripts.path().join("ffmpeg");
