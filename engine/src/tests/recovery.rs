@@ -208,14 +208,8 @@ async fn real_egress_proxy_covers_root_redirects_nested_segments_and_keys() {
             let received = trace.clone();
             let server = tokio::spawn(async move {
                 loop {
-                    let (mut socket, _) = proxy.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
-                        match socket.read_u8().await {
-                            Ok(byte) => request.push(byte),
-                            Err(_) => break,
-                        }
-                    }
+                    let (mut socket, request) =
+                        crate::port_probes::accept_request(&proxy).await.unwrap();
                     let request = String::from_utf8_lossy(&request).into_owned();
                     let initial = request
                         .lines()
@@ -268,9 +262,7 @@ async fn real_egress_proxy_covers_root_redirects_nested_segments_and_keys() {
             server.abort();
             let _ = server.await;
             assert!(
-                timeout(Duration::from_millis(30), forbidden.accept())
-                    .await
-                    .is_err(),
+                !crate::port_probes::contacted(forbidden.into_std().unwrap()),
                 "{kind} must never contact a destination outside the proxy"
             );
             let output = outcome.expect("bounded failure").unwrap();
@@ -385,14 +377,7 @@ async fn body_fault_server(
                     let state = state.clone();
                     let failed = failed.clone();
                     connections.spawn(async move {
-                        let mut request = Vec::new();
-                        while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
-                            let mut byte = [0];
-                            match timeout(Duration::from_secs(3),socket.read(&mut byte)).await {
-                                Ok(Ok(1)) => request.push(byte[0]),
-                                _ => return,
-                            }
-                        }
+                        let Ok(Some(request)) = timeout(Duration::from_secs(3), crate::port_probes::read_media_request(&mut socket)).await else { return };
                         let request = String::from_utf8_lossy(&request);
                         let range = request.lines().find_map(|line| {
                             let (name,value) = line.split_once(':')?;

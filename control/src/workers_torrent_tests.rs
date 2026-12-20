@@ -31,9 +31,8 @@ async fn pending_torrent_admission_blocks_concurrent_inputs_and_cancellation_rec
     let address = listener.local_addr().unwrap();
     let (opened, opening) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = crate::port_probes::accept_request(&listener).await.unwrap();
         let mut header = vec![0; 4096];
-        let _ = socket.read(&mut header).await.unwrap();
         let _ = opened.send(());
         let _ = socket.read(&mut header).await;
     });

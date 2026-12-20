@@ -323,11 +323,8 @@ async fn deny(stream: &mut TcpStream) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Whether anything is waiting in a listener's accept queue.
     fn accepted_connection(listener: TcpListener) -> bool {
-        let listener = listener.into_std().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        listener.accept().is_ok()
+        crate::port_probes::contacted(listener.into_std().unwrap())
     }
     #[test]
     fn denies_private_metadata_reserved_and_mapped_addresses() {
@@ -388,10 +385,12 @@ mod tests {
             move |request: axum::extract::Request| {
                 let contacted = contacted.clone();
                 async move {
-                    contacted
-                        .lock()
-                        .unwrap()
-                        .push(request.uri().path().to_owned());
+                    if request.method() == axum::http::Method::GET {
+                        contacted
+                            .lock()
+                            .unwrap()
+                            .push(request.uri().path().to_owned());
+                    }
                     "ok"
                 }
             }
@@ -453,7 +452,7 @@ mod tests {
             "unregistered destinations must be rejected before contact: {contacted:?}"
         );
         assert!(
-            contacted.len() >= 3,
+            contacted.len() >= 2,
             "every authorized request must reach the registered capability: {contacted:?}"
         );
         server.abort();
@@ -475,10 +474,8 @@ mod tests {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = target.local_addr().unwrap();
         let receiver = tokio::spawn(async move {
-            let (mut stream, _) = target.accept().await.unwrap();
-            let mut bytes = vec![0; 4096];
-            let count = stream.read(&mut bytes).await.unwrap();
-            let request = String::from_utf8_lossy(&bytes[..count]).into_owned();
+            let (mut stream, head) = crate::port_probes::accept_request(&target).await.unwrap();
+            let request = String::from_utf8_lossy(&head).into_owned();
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await

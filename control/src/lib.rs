@@ -12,3 +12,6 @@ pub mod sources;
 pub mod workers;
 
 mod runtime_sources;
+#[cfg(test)]
+#[path = "../../test-support/port_probes.rs"]
+mod port_probes;
