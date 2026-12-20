@@ -1876,8 +1876,8 @@ mod tests {
     }
 
     const SEGMENT_WRITER: &str = r#"#!/bin/sh
-printf x >> "$0.count"
 printf '%s\n' "$*" >> "$0.args"
+printf x >> "$0.count"
 for last do :; done
 dir=${last%/*}
 n=$(cat "$0.next" 2>/dev/null || echo 0)
