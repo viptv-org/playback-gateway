@@ -238,6 +238,8 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     let _storage_lock = lock_storage(&settings.data)?;
     verify_media_binary(&settings.ffmpeg).await?;
     verify_media_binary(&settings.ffprobe).await?;
+    let media_options =
+        playback_engine::verify_media_options(&settings.ffmpeg, &settings.ffprobe).await;
     let credentials = Arc::new(Credentials::open(
         settings.data.join("credentials.sqlite"),
         &settings.key,
@@ -263,6 +265,9 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     install_tracing(telemetry.log_layer());
     if let Some(reason) = observability_warning {
         tracing::warn!(?reason, "Optional observability disabled");
+    }
+    if let Err(failure) = &media_options {
+        tracing::error!("{}", failure.message());
     }
     tracing::info!(
         observability_enabled = telemetry.enabled(),
@@ -308,6 +313,7 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     let app = api::router(Api {
         workers: workers.clone(),
         ready: ready.clone(),
+        media_healthy: media_options.is_ok(),
         media_origins: settings.media_origins.into(),
     })
     .layer(axum::middleware::from_fn_with_state(

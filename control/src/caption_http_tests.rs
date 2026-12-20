@@ -14,6 +14,7 @@ async fn viewer_caption_http_is_srt_scoped_nonrenewing_and_revocable() {
     let app = router(Api {
         workers: workers.clone(),
         ready: Arc::new(AtomicBool::new(true)),
+        media_healthy: true,
         media_origins: Arc::from([]),
     });
     let mut input = request(1920);
