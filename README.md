@@ -160,8 +160,10 @@ Pre-Xe Intel Quick Sync requires a compatible hardware runtime in addition to
 oneVPL. The optional [Intel legacy profile](docs/INTEL_QUICK_SYNC.md) packages and
 checks that runtime without changing the default generic image.
 
-`/health` is liveness; `/ready` reflects startup checks and the reaper. SIGTERM
-and Ctrl-C stop accepting requests, drain in-flight requests and stop workers.
+`/health` reports `503 unhealthy` when the configured FFmpeg or ffprobe rejects a
+media option the gateway passes; `/ready` reflects startup checks, that media
+option check and the reaper. SIGTERM and Ctrl-C stop accepting requests, drain
+in-flight requests and stop workers.
 HTTP draining has a five-second grace bound so an unread response cannot defer
 worker shutdown indefinitely. Linux media children also terminate with their
 creating parent thread after abrupt owner death; other host platforms are not

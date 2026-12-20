@@ -3,6 +3,7 @@ use playback_gateway::{
     api::{self, Api},
     credentials::Credentials,
     network::NetworkPolicy,
+    startup,
     workers::Workers,
 };
 use std::{
@@ -264,6 +265,12 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     if let Some(reason) = observability_warning {
         tracing::warn!(?reason, "Optional observability disabled");
     }
+    let media_healthy = startup::check_media_options(
+        &settings.ffmpeg,
+        &settings.ffprobe,
+        startup::MEDIA_OPTION_CHECK_TIMEOUT,
+    )
+    .await;
     tracing::info!(
         observability_enabled = telemetry.enabled(),
         "Optional observability configured"
@@ -308,6 +315,7 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     let app = api::router(Api {
         workers: workers.clone(),
         ready: ready.clone(),
+        media_healthy,
         media_origins: settings.media_origins.into(),
     })
     .layer(axum::middleware::from_fn_with_state(
