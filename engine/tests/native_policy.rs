@@ -1,3 +1,4 @@
+#![cfg(feature = "torrent")]
 //! Source refusal is verified before the cache or payload files exist.
 use playback_engine::torrent::{vet_native_metainfo, TorrentConfig, TorrentManager};
 fn metadata() -> Vec<u8> {
