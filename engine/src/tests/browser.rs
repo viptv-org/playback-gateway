@@ -366,38 +366,17 @@ async fn qualified_live_hevc_audio_conversion_keeps_video_and_continuous_progres
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn tracks_json_and_playback_response_share_file_track_titles() {
-    let root = tempfile::tempdir().unwrap();
-    let facts = serde_json::json!({
-        "streams": [
-            {"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,
-             "width":1280,"height":720,"pix_fmt":"yuv420p",
-             "avg_frame_rate":"30/1","r_frame_rate":"30/1"},
-            {"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
-             "tags":{"language":"eng"},"disposition":{"default":1}},
-            {"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":6,
-             "tags":{"language":"eng","title":"Commentary"},"disposition":{"commentary":1}},
-            {"index":3,"codec_type":"subtitle","codec_name":"subrip",
-             "tags":{"language":"eng","title":"Signs & Songs"},"disposition":{"default":1,"forced":1}},
-            {"index":4,"codec_type":"subtitle","codec_name":"subrip",
-             "tags":{"language":"spa"}}
-        ],
-        "format":{"format_name":"mov,mp4"}
-    });
-    let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
-    let (url, task) = fixture(vec![1u8; 64]).await;
-    let caps: Capabilities = serde_json::from_value(serde_json::json!({
+fn direct_mp4_caps() -> Capabilities {
+    serde_json::from_value(serde_json::json!({
         "direct_play": true, "h264": true, "aac": true,
         "direct_mp4": true, "direct_hls": false,
         "max_width": 1920, "max_height": 1080
     }))
-    .unwrap();
-    let response = manager
-        .start(url, HashMap::new(), 0.0, Some(caps), false)
-        .await
-        .unwrap();
-    assert_eq!(response.mode, "direct");
+    .unwrap()
+}
+
+#[cfg(unix)]
+async fn tracks_json(manager: &PlaybackManager, response: &crate::PlaybackResponse) -> serde_json::Value {
     let parts = response.url.split('/').collect::<Vec<_>>();
     let served = manager
         .serve_original(
@@ -413,26 +392,137 @@ async fn tracks_json_and_playback_response_share_file_track_titles() {
     let body = axum::body::to_bytes(served.into_body(), 65536)
         .await
         .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let titles = |tracks: &serde_json::Value| {
-        tracks
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|track| track["title"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(titles(&json["audio"]), ["audio track 1", "Commentary"]);
-    assert_eq!(titles(&json["subtitles"]), ["Signs & Songs", "subtitle track 4"]);
-    assert_eq!(json["audio"][0]["channels"], 2);
-    assert_eq!(json["audio"][1]["channels"], 6);
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[cfg(unix)]
+fn track_titles(tracks: &serde_json::Value) -> Vec<String> {
+    tracks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| track["title"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tracks_json_and_playback_response_share_file_track_titles() {
+    let root = tempfile::tempdir().unwrap();
+    let facts = serde_json::json!({
+        "streams": [
+            {"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,
+             "width":1280,"height":720,"pix_fmt":"yuv420p",
+             "avg_frame_rate":"30/1","r_frame_rate":"30/1"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"eng"},"disposition":{"default":1}},
+            {"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":6,
+             "tags":{"language":"eng","title":"Commentary"},"disposition":{"commentary":1}},
+            {"index":3,"codec_type":"subtitle","codec_name":"subrip",
+             "tags":{"language":"eng","title":"Signs & Songs"},"disposition":{"default":1,"forced":1}},
+            {"index":4,"codec_type":"subtitle","codec_name":"subrip",
+             "tags":{"language":"spa"}},
+            {"index":5,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":1},
+            {"index":6,"codec_type":"subtitle","codec_name":"subrip"},
+            {"index":7,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"fra","title":"   "}},
+            {"index":8,"codec_type":"subtitle","codec_name":"subrip",
+             "tags":{"language":"deu","title":""}}
+        ],
+        "format":{"format_name":"mov,mp4"}
+    });
+    let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
+    let (url, task) = fixture(vec![1u8; 64]).await;
+    let response = manager
+        .start(url, HashMap::new(), 0.0, Some(direct_mp4_caps()), false)
+        .await
+        .unwrap();
+    assert_eq!(response.mode, "direct");
+    let json = tracks_json(&manager, &response).await;
     assert_eq!(
-        titles(&serde_json::to_value(&response.audio_tracks).unwrap()),
-        titles(&json["audio"])
+        track_titles(&json["audio"]),
+        ["audio track 1", "Commentary", "audio track 5", "audio track 7"]
     );
     assert_eq!(
-        titles(&serde_json::to_value(&response.subtitle_tracks).unwrap()),
-        titles(&json["subtitles"])
+        track_titles(&json["subtitles"]),
+        ["Signs & Songs", "subtitle track 4", "subtitle track 6", "subtitle track 8"]
+    );
+    assert_eq!(json["audio"][0]["channels"], 2);
+    assert_eq!(json["audio"][1]["channels"], 6);
+    assert_eq!(json["audio"][0]["language"], "eng");
+    assert!(json["audio"][2]["language"].is_null());
+    assert_eq!(json["audio"][3]["language"], "fra");
+    assert_eq!(json["subtitles"][1]["language"], "spa");
+    assert!(json["subtitles"][2]["language"].is_null());
+    assert_eq!(json["subtitles"][3]["language"], "deu");
+    assert_eq!(
+        track_titles(&serde_json::to_value(&response.audio_tracks).unwrap()),
+        track_titles(&json["audio"])
+    );
+    assert_eq!(
+        track_titles(&serde_json::to_value(&response.subtitle_tracks).unwrap()),
+        track_titles(&json["subtitles"])
+    );
+    manager.stop(&response.id).await;
+    manager.shutdown().await;
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tracks_json_sanitizes_and_truncates_file_titles() {
+    let root = tempfile::tempdir().unwrap();
+    let (url, task) = fixture(vec![1u8; 64]).await;
+    let token = "fixturetoken86";
+    let csrf = "fixturecsrf86";
+    let authorization = format!("Bearer {token}");
+    let long = "Q".repeat(200);
+    let facts = serde_json::json!({
+        "streams": [
+            {"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,
+             "width":1280,"height":720,"pix_fmt":"yuv420p",
+             "avg_frame_rate":"30/1","r_frame_rate":"30/1"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"eng","title":url.as_str()}},
+            {"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"eng","title":csrf}},
+            {"index":3,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"eng","title":authorization.as_str()}},
+            {"index":4,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"eng","title":"Com\u{0007}mentary\trelease"}},
+            {"index":5,"codec_type":"subtitle","codec_name":"subrip",
+             "tags":{"language":"eng","title":long}}
+        ],
+        "format":{"format_name":"mov,mp4"}
+    });
+    let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
+    let headers = HashMap::from([
+        ("Authorization".to_owned(), authorization),
+        ("x-csrf-token".to_owned(), csrf.to_owned()),
+    ]);
+    let response = manager
+        .start(url, headers, 0.0, Some(direct_mp4_caps()), false)
+        .await
+        .unwrap();
+    assert_eq!(response.mode, "direct");
+    let json = tracks_json(&manager, &response).await;
+    assert_eq!(
+        track_titles(&json["audio"]),
+        [
+            "[link omitted]",
+            "[private value omitted]",
+            "[private value omitted]",
+            "Commentary release"
+        ]
+    );
+    assert_eq!(track_titles(&json["subtitles"]), ["Q".repeat(128)]);
+    assert_eq!(
+        track_titles(&serde_json::to_value(&response.audio_tracks).unwrap()),
+        track_titles(&json["audio"])
+    );
+    assert_eq!(
+        track_titles(&serde_json::to_value(&response.subtitle_tracks).unwrap()),
+        track_titles(&json["subtitles"])
     );
     manager.stop(&response.id).await;
     manager.shutdown().await;
