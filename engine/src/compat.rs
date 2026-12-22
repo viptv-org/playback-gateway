@@ -215,6 +215,28 @@ impl Probe {
             })
             .collect()
     }
+    pub(super) fn titled_tracks(
+        &self,
+        kind: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Vec<MediaTrack> {
+        let mut tracks = self.tracks(kind);
+        for track in &mut tracks {
+            if let Some(title) = self
+                .streams
+                .iter()
+                .find(|s| s.index == Some(track.input_index))
+                .and_then(ProbeStream::title_tag)
+            {
+                let title = crate::source_display_text(title, 128, url, headers);
+                if !title.is_empty() {
+                    track.title = title;
+                }
+            }
+        }
+        tracks
+    }
     pub(super) fn select_subtitle(
         &self,
         index: Option<u32>,

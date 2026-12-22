@@ -453,22 +453,9 @@ impl PlaybackManager {
             .subtitle_track_index
             .or_else(|| probe.preferred_subtitle_index(&selection, selected_input));
         let selected_caption = probe.select_subtitle(caption_index)?;
-        let mut audio_tracks = probe.tracks("audio");
-        let mut subtitle_tracks = probe.tracks("subtitle");
+        let mut audio_tracks = probe.titled_tracks("audio", validated.as_str(), &headers);
+        let mut subtitle_tracks = probe.titled_tracks("subtitle", validated.as_str(), &headers);
         for track in audio_tracks.iter_mut().chain(subtitle_tracks.iter_mut()) {
-            if let Some(stream) = probe
-                .streams
-                .iter()
-                .find(|s| s.index == Some(track.input_index))
-            {
-                if let Some(title) = stream.title_tag() {
-                    let title =
-                        crate::source_display_text(title, 128, validated.as_str(), &headers);
-                    if !title.is_empty() {
-                        track.title = title;
-                    }
-                }
-            }
             track.selected = selected_input.and_then(|s| s.index) == Some(track.input_index)
                 || selected_caption.and_then(|s| s.index) == Some(track.input_index);
         }
