@@ -364,3 +364,77 @@ async fn qualified_live_hevc_audio_conversion_keeps_video_and_continuous_progres
     manager.shutdown().await;
     task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tracks_json_and_playback_response_share_file_track_titles() {
+    let root = tempfile::tempdir().unwrap();
+    let facts = serde_json::json!({
+        "streams": [
+            {"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,
+             "width":1280,"height":720,"pix_fmt":"yuv420p",
+             "avg_frame_rate":"30/1","r_frame_rate":"30/1"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,
+             "tags":{"language":"eng"},"disposition":{"default":1}},
+            {"index":2,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":6,
+             "tags":{"language":"eng","title":"Commentary"},"disposition":{"commentary":1}},
+            {"index":3,"codec_type":"subtitle","codec_name":"subrip",
+             "tags":{"language":"eng","title":"Signs & Songs"},"disposition":{"default":1,"forced":1}},
+            {"index":4,"codec_type":"subtitle","codec_name":"subrip",
+             "tags":{"language":"spa"}}
+        ],
+        "format":{"format_name":"mov,mp4"}
+    });
+    let manager = scripted_probe(root.path(), &format!("printf '%s' '{facts}'"));
+    let (url, task) = fixture(vec![1u8; 64]).await;
+    let caps: Capabilities = serde_json::from_value(serde_json::json!({
+        "direct_play": true, "h264": true, "aac": true,
+        "direct_mp4": true, "direct_hls": false,
+        "max_width": 1920, "max_height": 1080
+    }))
+    .unwrap();
+    let response = manager
+        .start(url, HashMap::new(), 0.0, Some(caps), false)
+        .await
+        .unwrap();
+    assert_eq!(response.mode, "direct");
+    let parts = response.url.split('/').collect::<Vec<_>>();
+    let served = manager
+        .serve_original(
+            parts[2],
+            parts[3],
+            "tracks.json",
+            Method::GET,
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let body = axum::body::to_bytes(served.into_body(), 65536)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let titles = |tracks: &serde_json::Value| {
+        tracks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|track| track["title"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&json["audio"]), ["audio track 1", "Commentary"]);
+    assert_eq!(titles(&json["subtitles"]), ["Signs & Songs", "subtitle track 4"]);
+    assert_eq!(json["audio"][0]["channels"], 2);
+    assert_eq!(json["audio"][1]["channels"], 6);
+    assert_eq!(
+        titles(&serde_json::to_value(&response.audio_tracks).unwrap()),
+        titles(&json["audio"])
+    );
+    assert_eq!(
+        titles(&serde_json::to_value(&response.subtitle_tracks).unwrap()),
+        titles(&json["subtitles"])
+    );
+    manager.stop(&response.id).await;
+    manager.shutdown().await;
+    task.abort();
+}

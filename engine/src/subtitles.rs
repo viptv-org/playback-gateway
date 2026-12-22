@@ -19,23 +19,11 @@ impl PlaybackManager {
             .await
             .ok_or("Media metadata unavailable")?;
         if file == "tracks.json" {
-            let mut tracks = probe.tracks("subtitle");
-            for track in &mut tracks {
-                track.title = track
-                    .language
-                    .clone()
-                    .unwrap_or_else(|| format!("Subtitle {}", track.input_index + 1));
-            }
-            let mut audio = probe.tracks("audio");
-            for track in &mut audio {
-                track.title = format!(
-                    "Audio {} · {}",
-                    track.input_index + 1,
-                    track.language.as_deref().unwrap_or("und")
-                );
-            }
+            let display_headers = sanitize::header_map(&source_headers);
+            let subtitles = probe.titled_tracks("subtitle", &url, &display_headers);
+            let audio = probe.titled_tracks("audio", &url, &display_headers);
             let body =
-                serde_json::to_vec(&serde_json::json!({"subtitles": tracks, "audio": audio}))
+                serde_json::to_vec(&serde_json::json!({"subtitles": subtitles, "audio": audio}))
                     .map_err(|_| "Media metadata unavailable")?;
             return Response::builder()
                 .header("Content-Type", "application/json")
