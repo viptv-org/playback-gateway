@@ -74,6 +74,7 @@ fn receivers_copy_only_the_video_they_declare_and_can_decode() {
         hdr: false,
         video: Vec::new(),
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let hdr = Receiver {
@@ -81,6 +82,7 @@ fn receivers_copy_only_the_video_they_declare_and_can_decode() {
         hdr: true,
         video: Vec::new(),
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let audio = serde_json::json!({"codec_type":"audio","codec_name":"dts","channels":6});
@@ -212,6 +214,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("hevc", Some(3840), 2160, true, true),
         ],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let declared = names(&["h264", "hevc", "vp9"]);
@@ -232,6 +235,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("vp9", Some(3840), 2160, true, true),
         ],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     assert!(probe(hevc("yuv420p", None), audio.clone()).receiver_video(&per_codec_hdr, &declared, 3840, 2160));
@@ -250,6 +254,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
             video_limit("H265", None, 2160, true, false),
         ],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     assert!(probe(hevc("yuv420p10le", None), audio.clone()).receiver_video(&sdr_10bit_hevc, &declared, 3840, 2160));
@@ -262,6 +267,7 @@ fn per_codec_limits_gate_each_codec_by_its_own_size_bit_depth_and_hdr() {
         hdr: true,
         video: Vec::new(),
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     assert!(!probe(h264(3840, 2160, 51), audio.clone()).receiver_h264(&flat, 3840, 2160));
@@ -289,6 +295,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
                 video_limit("hevc", Some(3840), 2160, true, true),
             ],
             demuxed_audio: false,
+            hls_ts_only: false,
             eac3_channels: None,
         }),
         ..Capabilities::default()
@@ -327,6 +334,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
                 video_limit("hevc", Some(1920), 1080, false, false),
             ],
             demuxed_audio: false,
+            hls_ts_only: false,
             eac3_channels: None,
         }),
         ..base_caps.clone()
@@ -342,6 +350,7 @@ fn direct_format_respects_receiver_per_codec_limits() {
             hdr: true,
             video: Vec::new(),
             demuxed_audio: false,
+            hls_ts_only: false,
             eac3_channels: None,
         }),
         ..base_caps
@@ -394,6 +403,7 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             max_level: Some(153),
         }],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let dv_receiver = Receiver {
@@ -409,6 +419,7 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
             max_level: Some(153),
         }],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
 
@@ -416,7 +427,7 @@ async fn dolby_vision_profile_5_is_refused_without_dv_receiver_and_copied_withou
     for receiver in [
         None,
         Some(hdr10_only_receiver.clone()),
-        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false, eac3_channels: None }),
+        Some(Receiver { ten_bit: true, hdr: true, video: Vec::new(), demuxed_audio: false, hls_ts_only: false, eac3_channels: None }),
     ] {
         let root = tempfile::tempdir().unwrap();
         let facts = serde_json::json!({
@@ -551,6 +562,7 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             video_limit("hevc", Some(3840), 2160, true, true),
         ],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let receiver_720_h264_4k_hevc_8bit = Receiver {
@@ -561,6 +573,7 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
             video_limit("hevc", Some(3840), 2160, false, false),
         ],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let receiver_flat_4k = Receiver {
@@ -568,6 +581,7 @@ async fn cast_receiver_plans_output_against_each_codecs_own_limit() {
         hdr: true,
         video: Vec::new(),
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let mut hevc_4k_hdr = hevc("yuv420p10le", Some("smpte2084"));
@@ -809,6 +823,7 @@ async fn cast_receivers_remux_what_they_decode_and_transcode_the_rest() {
                 hdr: false,
                 video: Vec::new(),
                 demuxed_audio: false,
+                hls_ts_only: false,
                 eac3_channels: None,
             },
             names(&["h264", "hevc"]),
@@ -1014,6 +1029,7 @@ async fn receiver_copy_seek_keeps_audio_synced_from_segment_zero() {
             hdr: false,
             video: vec![video_limit("h264", Some(1920), 1080, false, false)],
             demuxed_audio: false,
+            hls_ts_only: false,
             eac3_channels: None,
         }),
         ..Capabilities::default()
@@ -1119,6 +1135,7 @@ fn direct_mp4_allows_receiver_hdr_hevc_ac3_multi_audio_and_unmatched_subtitle_pr
                 },
             ],
             demuxed_audio: false,
+            hls_ts_only: false,
             eac3_channels: None,
         }),
         ..Capabilities::default()
@@ -1414,6 +1431,7 @@ async fn receiver_demuxed_audio_emits_separate_fmp4_renditions_subtitles_and_rec
             hdr: false,
             video: vec![video_limit("h264", Some(1920), 1080, false, false)],
             demuxed_audio: true,
+            hls_ts_only: false,
             eac3_channels: None,
         }),
         ..Capabilities::default()
@@ -1843,6 +1861,7 @@ fn demuxed_receivers_reject_vp9_av1_and_raw_dolby_vision_profile_7() {
             video_limit("av1", Some(1920), 1080, false, false),
         ],
         demuxed_audio: true,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let declared = names(&["hevc", "vp9", "av1"]);
@@ -1892,6 +1911,7 @@ fn unknown_hevc_level_falls_back_to_resolution_bounds() {
             max_level: Some(150),
         }],
         demuxed_audio: false,
+        hls_ts_only: false,
         eac3_channels: None,
     };
     let declared = names(&["hevc"]);

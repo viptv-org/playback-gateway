@@ -109,8 +109,10 @@ pub(super) fn direct_format(
     }
     // A WebCodecs client reads the original container itself, so it is not bound
     // by the native envelope's single-audio-stream or AAC-only rules.
-    if let Some(extension) = direct_file_format(probe, caps, audio) {
-        return Some(extension);
+    if !caps.receiver_hls_ts() {
+        if let Some(extension) = direct_file_format(probe, caps, audio) {
+            return Some(extension);
+        }
     }
     let first_audio = probe
         .streams
@@ -166,44 +168,19 @@ pub(super) fn direct_format(
         }
     }
     let video = probe.video().ok()?;
-    let (h264_limit, hevc_limit) = match &caps.receiver {
-        Some(receiver) => (
-            receiver.video_limit("h264", caps.max_width, caps.max_height),
-            receiver.video_limit("hevc", caps.max_width, caps.max_height),
-        ),
-        None => (
-            Some(types::VideoLimit {
-                max_width: caps.max_width,
-                max_height: caps.max_height,
-                max_level: None,
-                ten_bit: false,
-                hdr10: false,
-                hlg: false,
-                dolby_vision: false,
-            }),
-            Some(types::VideoLimit {
-                max_width: caps.max_width,
-                max_height: caps.max_height,
-                max_level: None,
-                ten_bit: false,
-                hdr10: false,
-                hlg: false,
-                dolby_vision: false,
-            }),
-        ),
+    let hevc_limit = match &caps.receiver {
+        Some(receiver) => receiver.video_limit("hevc", caps.max_width, caps.max_height),
+        None => Some(types::VideoLimit {
+            max_width: caps.max_width,
+            max_height: caps.max_height,
+            max_level: None,
+            ten_bit: false,
+            hdr10: false,
+            hlg: false,
+            dolby_vision: false,
+        }),
     };
-    let default_h264_level = if caps.receiver.is_some() {
-        H264_BASELINE_COPY_LEVEL
-    } else {
-        H264_COPY_LEVEL
-    };
-    let h264 = h264_limit.is_some_and(|limit| {
-        let max_level = limit
-            .max_level
-            .unwrap_or(default_h264_level)
-            .min(H264_COPY_LEVEL);
-        probe.compatible_video(limit.max_width, limit.max_height, max_level)
-    });
+    let h264 = probe.h264_copy_allowed(caps, caps.max_width, caps.max_height);
     let hevc = hevc_limit.is_some_and(|limit| {
         let max_level = limit.max_level.unwrap_or(150).min(150);
         caps.hevc
@@ -237,6 +214,8 @@ pub(super) fn direct_format(
     let format = probe.format.get("format_name")?.as_str()?;
     if format.split(',').any(|f| f == "hls") {
         (hls_audio_ok
+            // An upstream playlist can change its segment format after inspection.
+            && !caps.receiver_hls_ts()
             && caps.direct_hls.unwrap_or(true)
             && (h264 || (hevc && caps.receiver.is_none())))
         .then_some("hls")

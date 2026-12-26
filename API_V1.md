@@ -129,15 +129,16 @@ Each entry of `audio_tracks` / `subtitle_tracks` has a `title` (the file's
 title tag, else `"audio track N"` / `"subtitle track N"`); audio entries also
 carry `channels` when the probe reports it.
 
-`receiver` (optional, `{"ten_bit": bool, "hdr": bool, "video": [{"codec": str, "max_width": u32?, "max_height": u32, "ten_bit": bool, "hdr": bool}]}`)
-marks a cast receiver (Google Cast, AirPlay). Its `video_codecs`/`audio_codecs`
+`receiver` (optional, `{"ten_bit": bool, "hdr": bool, "video": [{"codec": str, "max_width": u32?, "max_height": u32, "ten_bit": bool, "hdr": bool, "max_level": u32?}]}`)
+describes a TV or cast receiver. Its `video_codecs`/`audio_codecs`
 are the receiver's decoders (`h264`, `hevc`, `vp9`, `av1`; `aac`, `ac3`,
 `eac3`), `max_width`/`max_height` its largest picture, and `protocol` is `hls`
 or `native_mp4`. When `video` is non-empty, each source codec is checked against
 its own entry (omitting `max_width` derives 16:9 width from `max_height`) and
 unlisted codecs are not copied; when `video` is omitted or empty, top-level
-`max_width`/`max_height`/`ten_bit`/`hdr` apply to every declared codec. Managed
-output is HLS fMP4, and every subtitle stays a WebVTT rendition:
+`max_width`/`max_height`/`ten_bit`/`hdr` apply to every declared codec. H.264
+`max_level` is expressed in tenths, for example `41` for level 4.1. Managed
+output defaults to fMP4 HLS, and every subtitle stays a WebVTT rendition:
 
 | Source | Plan |
 |---|---|
@@ -154,6 +155,19 @@ selected subtitle uses MPEG-TS, so its video is copied only when it is H.264.
 `video` are rejected, and `progressive` is refused for receivers. Normalized output plans, including chosen tracks and conversion modes,
 still determine worker sharing; request preferences cannot merge incompatible
 outputs. Use matching control clients/gateway builds for these new fields.
+
+Gateways advertising `receiver_hls_ts: true` in `/v1/capabilities` accept
+`output.receiver.hls_ts_only: true` for receivers that require MPEG-TS HLS.
+The field defaults to false and is omitted when false. It cannot be combined
+with `receiver.demuxed_audio: true`. Original MP4 remains eligible when requested
+with `native_mp4` and verified compatible. HLS uses managed MPEG-TS with H.264
+and AAC, and WebVTT for selected text subtitles. The receiver's H.264 envelope
+still governs original, copied, and encoded video. TS-only receivers and
+receivers using `stereo_aac` require a verified H.264 profile and level for
+original delivery or video copy. MPEG-TS copy at a nonzero VOD position
+requires a verified keyframe within six seconds before the requested position.
+If copying is impossible, automatic mode can encode video and audio-only
+conversion returns `unsupported_output`.
 
 This is a schema example, not a playable public URL. Live `progressive` is
 accepted only for the supported subset described in

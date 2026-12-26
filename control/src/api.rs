@@ -332,7 +332,7 @@ async fn capabilities(
         .available(&principal, now()?)
         .map_err(ApiError)?;
     Ok(Json(
-        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "stereo_aac":true, "demuxed_receiver_audio":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
+        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "stereo_aac":true, "demuxed_receiver_audio":true, "receiver_hls_ts":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
     ))
 }
 async fn caption(
@@ -721,6 +721,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         let capabilities: Value = serde_json::from_slice(&capabilities).unwrap();
         assert_eq!(capabilities["required_audio_index"], true);
         assert_eq!(capabilities["stereo_aac"], true);
+        assert_eq!(capabilities["receiver_hls_ts"], true);
         assert_eq!(capabilities["subtitle_mode"], true);
         for scope in ["capabilities", "create", "read", "renew", "release"] {
             assert!(capabilities["scopes"]
@@ -1225,6 +1226,75 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         workers.reap(now().unwrap() + 16).await.unwrap();
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_mp4_ts_receiver_keeps_compatible_video_in_the_hls_fallback() {
+        let (_root, workers, principal) = fixture(false).await;
+        let app = router(Api {
+            media_origins: Arc::from([]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
+        });
+        let (status, _, issued) = call(
+            &app,
+            "POST",
+            "/v1/keys",
+            BOOTSTRAP,
+            None,
+            serde_json::to_string(&principal.key.spec).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let issued: Value = serde_json::from_slice(&issued).unwrap();
+        let key = issued["secret"].as_str().unwrap();
+        let mut body = serde_json::to_value(request(1920)).unwrap();
+        body["input"]["live"] = json!(false);
+        body["output"]["protocol"] = json!("native_mp4");
+        body["output"]["receiver"] = json!({
+            "hls_ts_only": true,
+            "video": [{"codec": "h264", "max_height": 1080, "max_level": 41}]
+        });
+        let (status, _, created) = call(
+            &app,
+            "POST",
+            "/v1/sessions",
+            key,
+            Some("ts-receiver"),
+            body.to_string(),
+        )
+        .await;
+        let playback = &serde_json::from_slice::<Value>(&created).unwrap()["playback"];
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(playback["format"], "hls");
+        assert_eq!(playback["video_mode"], "copy");
+        let (status, _, playlist) = call(
+            &app,
+            "GET",
+            playback["url"].as_str().unwrap(),
+            key,
+            None,
+            String::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let playlist = std::str::from_utf8(&playlist).unwrap();
+        assert!(playlist.lines().any(|line| line.ends_with(".ts")));
+        assert!(!playlist.contains("#EXT-X-MAP:"));
+
+        body["output"]["receiver"]["demuxed_audio"] = json!(true);
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            "/v1/sessions",
+            key,
+            Some("contradictory-receiver"),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         workers.shutdown().await;
     }
 
