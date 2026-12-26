@@ -219,7 +219,7 @@ impl Workers {
         let sources = Arc::new(Sources::new(config, &proxy.url())?);
         sources.initialize().await?;
         Ok(Self {
-            sessions: Arc::new(Mutex::new(Sessions::default())),
+            sessions: Arc::new(Mutex::new(Sessions::with_output_limit(engine.output_limit()))),
             credentials,
             engine,
             teardown,
@@ -559,6 +559,9 @@ impl Workers {
         .await
         .map_err(|_| "startup_timeout")?
         .map_err(|error| {
+            if error == playback_engine::MSG_PLAYBACK_CAPACITY {
+                return "output_capacity";
+            }
             tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
             "source_preparation_failed"
         })?;
@@ -612,6 +615,14 @@ impl Workers {
             );
         if reclaimed {
             let _ = self.reap(timestamp).await;
+        }
+        let release_slot = self
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .reclaim_for_output_limit(principal, request, plan)?;
+        if release_slot {
+            self.reap(timestamp).await?;
         }
         let reservation = {
             let mut sessions = self
@@ -713,6 +724,13 @@ impl Workers {
                 operation.processing(&response.video_mode, &response.audio_mode);
                 operation.finish(service_telemetry::Outcome::Success);
                 response
+            }
+            Ok(Err(reason)) if reason == playback_engine::MSG_PLAYBACK_CAPACITY => {
+                operation.finish(service_telemetry::Outcome::Failed(
+                    service_telemetry::Failure::Capacity,
+                ));
+                guard.failure = Failure::OutputCapacity;
+                return Err(guard.failure.code());
             }
             Ok(Err(_)) => {
                 operation.finish(service_telemetry::Outcome::Failed(
@@ -3309,6 +3327,63 @@ pub(crate) mod tests {
         workers.shutdown().await;
     }
     #[tokio::test]
+    async fn global_output_pressure_reuses_then_replaces_a_released_vod_for_audio_recovery() {
+        let (root, workers, mut p) = fixture(false).await;
+        // The stereo policy checks for an ADTS audio PES before publishing.
+        let mut packet = [0; 188];
+        packet[..15].copy_from_slice(&[
+            0x47, 0x41, 1, 0x10, 0, 0, 1, 0xc0, 0, 178, 0x80, 0, 0, 0xff, 0xf1,
+        ]);
+        std::fs::write(root.path().join("encoder.ts"), packet).unwrap();
+        // The engine has one slot, but this key can request several outputs.
+        p.key.spec.quotas.inputs = 4;
+        p.key.spec.quotas.outputs = 4;
+        let mut vod = request(640);
+        vod.input.live = false;
+        let first = workers.create(&p, &vod, "first", 0).await.unwrap();
+        workers.sessions.lock().unwrap().release(&p, &first.id, 1).unwrap();
+        let again = workers.create(&p, &vod, "rejoin", 2).await.unwrap();
+        assert_eq!(again.job_id, first.job_id, "joining costs no output slot");
+        workers.sessions.lock().unwrap().release(&p, &again.id, 3).unwrap();
+        vod.output.conversion = crate::protocol::Conversion::Audio;
+        vod.output.audio_policy = Some(crate::protocol::AudioPolicy::StereoAac);
+        let recovered = workers.create(&p, &vod, "recover", 4).await.unwrap();
+        assert_ne!(recovered.job_id, first.job_id);
+        assert_eq!(recovered.status, Status::Ready);
+        assert_eq!(workers.sessions.lock().unwrap().job_count(), 1);
+        assert_eq!(workers.engine.active_count().await, 1);
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn global_output_pressure_preserves_an_active_viewer_and_a_prepared_seek() {
+        let (_root, workers, mut p) = fixture(false).await;
+        p.key.spec.quotas.inputs = 4;
+        p.key.spec.quotas.outputs = 4;
+        let mut vod = request(640);
+        vod.input.live = false;
+        let first = workers.create(&p, &vod, "first", 0).await.unwrap();
+        vod.position_seconds = 4.3;
+        let pending = workers.create_prepared(&p, &vod, "seek", 1).await.unwrap();
+        assert_eq!(
+            workers.activate(&p, &pending.id, 2).await.unwrap_err(),
+            "output_capacity"
+        );
+        {
+            let mut sessions = workers.sessions.lock().unwrap();
+            assert_eq!(sessions.get(&p, &first.id, 2).unwrap().status, Status::Ready);
+            assert_eq!(sessions.get(&p, &pending.id, 2).unwrap().status, Status::Prepared);
+            sessions.release(&p, &first.id, 3).unwrap();
+        }
+        let sought = workers.activate(&p, &pending.id, 4).await.unwrap();
+        assert_eq!(sought.id, pending.id);
+        assert_ne!(sought.job_id, first.job_id);
+        assert_eq!(sought.status, Status::Ready);
+        assert_eq!(workers.engine.active_count().await, 1);
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn rapid_replacements_reclaim_released_jobs_before_the_idle_grace_elapses() {
         let (_root, workers, principal) = fixture_with_outputs(false, 2).await;
         let mut input = request(640);
@@ -3394,7 +3469,7 @@ for last do :; done
 dir=${last%/*}
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
 for n in 000000000 000000001 000000002; do
-    printf 'fixture' > "$dir/segment-$n.ts"
+    if test -f "$0.ts"; then cat "$0.ts"; else printf 'fixture'; fi > "$dir/segment-$n.ts"
     printf '#EXTINF:2,\nsegment-%s.ts\n' "$n" >> "$last.tmp"
 done
 mv "$last.tmp" "$last"

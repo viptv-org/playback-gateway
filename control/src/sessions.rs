@@ -99,6 +99,7 @@ pub enum Failure {
     SourceUnavailable,
     SourceConnectionLimit,
     UnsupportedMedia,
+    OutputCapacity,
     ProcessingFailed,
     StartupTimeout,
 }
@@ -108,6 +109,7 @@ impl Failure {
             Self::SourceUnavailable => "source_unavailable",
             Self::SourceConnectionLimit => "source_connection_limit",
             Self::UnsupportedMedia => "unsupported_media",
+            Self::OutputCapacity => "output_capacity",
             Self::ProcessingFailed => "processing_failed",
             Self::StartupTimeout => "startup_timeout",
         }
@@ -117,6 +119,7 @@ impl Failure {
             Self::SourceUnavailable,
             Self::SourceConnectionLimit,
             Self::UnsupportedMedia,
+            Self::OutputCapacity,
             Self::ProcessingFailed,
             Self::StartupTimeout,
         ]
@@ -131,6 +134,7 @@ pub struct Sessions {
     preparing: BTreeMap<String, PendingSource>,
     idle_grace: u64,
     max_records: usize,
+    max_outputs: usize,
     max_video_encodes: Option<usize>,
 }
 struct PendingSource {
@@ -146,11 +150,19 @@ impl Default for Sessions {
             preparing: BTreeMap::new(),
             idle_grace: IDLE_GRACE_SECONDS,
             max_records: 16384,
+            max_outputs: usize::MAX,
             max_video_encodes: None,
         }
     }
 }
 impl Sessions {
+    pub(crate) fn with_output_limit(max_outputs: usize) -> Self {
+        Self {
+            max_outputs,
+            ..Self::default()
+        }
+    }
+
     pub fn limit_video_encodes(&mut self, limit: Option<usize>) {
         self.max_video_encodes = limit;
     }
@@ -309,6 +321,47 @@ impl Sessions {
                 .saturating_sub(viewers.saturating_add(pending_viewers)),
         }
     }
+    /// Engine slots are shared by all keys. An idle output for the same input
+    /// can still block a seek or an audio-only conversion of that input.
+    /// Only consider eviction after inspection rules out joining the job.
+    pub(crate) fn reclaim_for_output_limit(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+    ) -> Result<bool, &'static str> {
+        if self.jobs.len() < self.max_outputs {
+            return Ok(false);
+        }
+        if plan.shareable {
+            let (_, fingerprint) = job_identity(request, plan)?;
+            if self.jobs.values().any(|job| job.fingerprint == fingerprint) {
+                return Ok(false);
+            }
+        }
+        let oldest = self
+            .jobs
+            .values_mut()
+            .filter(|job| {
+                !job.live
+                    && job.viewers.is_empty()
+                    && job.idle_since.is_some()
+                    && job.state == JobState::Ready
+            })
+            .min_by_key(|job| {
+                (
+                    !job.reservations.contains(&principal.key.id),
+                    job.idle_since,
+                    job.created,
+                )
+            });
+        if let Some(job) = oldest {
+            job.state = JobState::Stopping;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Cache reuse must not prevent the next explicit seek/track replacement.
     /// Reclaim only this key's fully released jobs under admission pressure;
     /// stopping jobs remain charged until the worker confirms physical teardown.
@@ -636,6 +689,11 @@ impl Sessions {
         let existing = self.jobs.values().find(|j| j.fingerprint == fingerprint);
         if existing.is_some_and(|job| job.state == JobState::Stopping) {
             return Err("input_cleanup_pending");
+        }
+        // Starting and stopping jobs both count. Check while holding the
+        // reservation lock, before consuming a prepared viewer or a new ID.
+        if existing.is_none() && self.jobs.len() >= self.max_outputs {
+            return Err("output_capacity");
         }
         let own_jobs: BTreeSet<_> = self
             .jobs
