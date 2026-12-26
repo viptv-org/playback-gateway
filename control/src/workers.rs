@@ -458,6 +458,7 @@ impl Workers {
         let progressive = request.output.protocol == OutputProtocol::Progressive;
         let native_mp4 = request.output.protocol == OutputProtocol::NativeMp4;
         let caps = Capabilities {
+            stereo_aac: request.output.audio_policy == Some(crate::protocol::AudioPolicy::StereoAac),
             h264: has(&request.output.video_codecs, "h264"),
             aac: has(&request.output.audio_codecs, "aac"),
             hevc: has(&request.output.video_codecs, "hevc"),
@@ -3437,6 +3438,7 @@ exec sleep 30
                 trackers: Vec::new(),
             },
             output: Output {
+                audio_policy: None,
                 conversion: crate::protocol::Conversion::Auto,
                 audio_language: None,
                 preferred_audio_language: None,

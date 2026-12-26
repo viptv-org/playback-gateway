@@ -96,6 +96,17 @@ selection and language preferences are passed to the inspected engine planner.
 `subtitles_off` cannot be combined with a subtitle index or preferred subtitle
 language.
 
+`audio_policy` is optional. `"stereo_aac"` requires inspection of the selected
+source track before original delivery or audio copy: AAC-LC, one or two channels,
+and a known 32, 44.1 or 48 kHz sample rate. Other selected audio is encoded to
+AAC-LC stereo at 48 kHz while compatible video is copied. AC-3/E-AC-3 are converted
+because this output has no simultaneous AAC fallback. Video-only inputs remain
+video-only; inspection and required-track failures fail preparation.
+Omitting the policy preserves codec-based planning. Clients check
+`/v1/capabilities` for `"stereo_aac": true` before sending the policy. On older
+gateways, request HLS with AAC and `conversion: "audio"` (or `"audio_video"` when
+video conversion is also required).
+
 A preferred subtitle language picks a text track in that language, the default
 one first, skipping signs-only tracks (forced, or titled signs/songs/forced
 without full/dialogue). Optional `subtitle_mode` is `always` (default) or
