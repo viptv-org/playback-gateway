@@ -266,6 +266,7 @@ impl PlaybackManager {
         let caps = capabilities.unwrap_or_default();
         let receiver_hls_ts = caps.receiver_hls_ts();
         let audio_only = (caps.stereo_aac || receiver_hls_ts) && reason == Some("audio-codec");
+        let receiver_audio_only = audio_only && caps.receiver.is_some();
         if receiver_hls_ts
             && caps.receiver.as_ref().is_some_and(|receiver| receiver.demuxed_audio)
         {
@@ -480,7 +481,10 @@ impl PlaybackManager {
         // delivery is decided below from the client's declared decoders, so an
         // HDR, wide-gamut or otherwise unusual source is still playable whenever
         // the client can demux and decode it.
-        let selected_input = probe.select_audio(&selection)?;
+        let selected_input = match probe.select_audio(&selection) {
+            Err(error) if receiver_audio_only => return Ok(PreparedPlayback::unsupported(error)),
+            result => result?,
+        };
         if audio_only && selected_input.is_none() {
             return Ok(PreparedPlayback::unsupported("Source has no audio track to convert"));
         }
@@ -749,7 +753,13 @@ impl PlaybackManager {
         // Managed output re-encodes into the envelope the browser declared, so the
         // inspected source must be inside it. Original delivery above is exempt:
         // there the client's own decoders, not this policy, decide.
-        probe.ensure_supported()?;
+        if let Err(error) = probe.ensure_supported() {
+            return if receiver_audio_only {
+                Ok(PreparedPlayback::unsupported(error))
+            } else {
+                Err(error)
+            };
+        }
         let browser_fmp4 = !receiver_hls_ts
             && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
         let streaming_fmp4 = !caps.direct_play && selected_subtitle.is_none() && browser_fmp4;
@@ -924,7 +934,7 @@ impl PlaybackManager {
         let mut deinterlace = None;
         let mut lut3d_available = false;
         let mut placebo_available = false;
-        if !copy_video && (deinterlace_needed || hdr) {
+        if !receiver_copy && (deinterlace_needed || hdr) {
             let filters = self.available_filters().await?;
             lut3d_available = filters.contains("lut3d");
             placebo_available = filters.contains("libplacebo");

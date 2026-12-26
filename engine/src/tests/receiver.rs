@@ -1851,6 +1851,52 @@ async fn web_without_receiver_facts_copies_h264_51_while_conservative_receivers_
 }
 
 #[test]
+fn inspected_receiver_fails_closed_for_unverified_original_h264() {
+    for (level, profile, expected) in [
+        (41, "High", Some("mp4")),
+        (51, "High", None),
+        (-99, "High", None),
+        (41, "High 10", None),
+    ] {
+        let mut video = h264(1920, 1080, 41);
+        video["level"] = serde_json::json!(level);
+        video["profile"] = serde_json::json!(profile);
+        let mut source = probe(
+            video,
+            serde_json::json!({
+                "codec_type": "audio", "codec_name": "aac", "profile": "LC",
+                "channels": 2, "sample_rate": "48000"
+            }),
+        );
+        source.format["format_name"] = serde_json::json!("mov,mp4");
+        source.streams[1].audio_frame_decoded = true;
+        for (hls_ts_only, stereo_aac) in [(true, false), (false, true)] {
+            let caps = Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                direct_mp4: Some(true),
+                stereo_aac,
+                receiver: Some(Receiver {
+                    hls_ts_only,
+                    ..Receiver::default()
+                }),
+                ..Capabilities::default()
+            };
+            assert_eq!(
+                direct_format(
+                    &source,
+                    &caps,
+                    source.streams.get(1),
+                    &TrackSelection::default(),
+                ),
+                expected,
+                "level={level} profile={profile} hls_ts_only={hls_ts_only}"
+            );
+        }
+    }
+}
+
+#[test]
 fn demuxed_receivers_reject_vp9_av1_and_raw_dolby_vision_profile_7() {
     let mut hdr = Receiver {
         ten_bit: true,

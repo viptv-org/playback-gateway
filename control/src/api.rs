@@ -638,7 +638,7 @@ mod tests {
         crate::scripts::install_script(
             &root.path().join("probe"),
             r#"#!/bin/sh
-printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":640,"height":360,"pix_fmt":"yuv420p","profile":"Main","level":90,"avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6}],"format":{"format_name":"mp4","duration":"10"}}'
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":640,"height":360,"pix_fmt":"yuv420p10le","profile":"Main 10","level":90,"avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive","side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5,"dv_bl_signal_compatibility_id":0}]},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6}],"format":{"format_name":"mp4","duration":"10"}}'
 "#,
         );
         let mut spec = principal.key.spec.clone();
@@ -668,11 +668,17 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         input.input.live = false;
         input.output.audio_policy = Some(crate::protocol::AudioPolicy::StereoAac);
         input.output.conversion = crate::protocol::Conversion::Audio;
-        for (idempotency, required_audio_index, expected) in [
-            ("uncopyable-video", None, "unsupported_output"),
-            ("unavailable-audio", Some(1), "source_preparation_failed"),
+        for (idempotency, required_audio_index, hls_ts_only, expected) in [
+            ("uncopyable-video", None, false, "unsupported_output"),
+            ("unavailable-audio", Some(1), false, "source_preparation_failed"),
+            ("ts-uncopyable-video", None, true, "unsupported_output"),
+            ("ts-unavailable-audio", Some(1), true, "unsupported_output"),
         ] {
             input.output.required_audio_index = required_audio_index;
+            input.output.receiver = hls_ts_only.then_some(crate::protocol::Receiver {
+                hls_ts_only,
+                ..crate::protocol::Receiver::default()
+            });
             let (status, _, body) = call(
                 &app,
                 "POST",
@@ -1231,7 +1237,28 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
 
     #[tokio::test]
     async fn native_mp4_ts_receiver_keeps_compatible_video_in_the_hls_fallback() {
-        let (_root, workers, principal) = fixture(false).await;
+        let (root, workers, principal) = fixture(false).await;
+        crate::scripts::install_script(
+            &root.path().join("encoder"),
+            r#"#!/bin/sh
+ext=ts
+for last do
+    if [ "$last" = fmp4 ]; then ext=m4s; fi
+done
+dir=${last%/*}
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
+if [ "$ext" = m4s ]; then
+    printf 'fixture' > "$dir/init.mp4"
+    printf '#EXT-X-MAP:URI="init.mp4"\n' >> "$last.tmp"
+fi
+for n in 000000000 000000001 000000002; do
+    printf 'fixture' > "$dir/segment-$n.$ext"
+    printf '#EXTINF:2,\nsegment-%s.%s\n' "$n" "$ext" >> "$last.tmp"
+done
+mv "$last.tmp" "$last"
+exec sleep 30
+"#,
+        );
         let app = router(Api {
             media_origins: Arc::from([]),
             workers: workers.clone(),
@@ -1254,35 +1281,48 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         body["input"]["live"] = json!(false);
         body["output"]["protocol"] = json!("native_mp4");
         body["output"]["receiver"] = json!({
-            "hls_ts_only": true,
             "video": [{"codec": "h264", "max_height": 1080, "max_level": 41}]
         });
-        let (status, _, created) = call(
-            &app,
-            "POST",
-            "/v1/sessions",
-            key,
-            Some("ts-receiver"),
-            body.to_string(),
-        )
-        .await;
-        let playback = &serde_json::from_slice::<Value>(&created).unwrap()["playback"];
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(playback["format"], "hls");
-        assert_eq!(playback["video_mode"], "copy");
-        let (status, _, playlist) = call(
-            &app,
-            "GET",
-            playback["url"].as_str().unwrap(),
-            key,
-            None,
-            String::new(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let playlist = std::str::from_utf8(&playlist).unwrap();
-        assert!(playlist.lines().any(|line| line.ends_with(".ts")));
-        assert!(!playlist.contains("#EXT-X-MAP:"));
+        for (case, ts_only, extension) in [("fmp4-receiver", false, ".m4s"), ("ts-receiver", true, ".ts")] {
+            if ts_only {
+                body["output"]["receiver"]["hls_ts_only"] = json!(true);
+            }
+            let (status, _, created) = call(
+                &app,
+                "POST",
+                "/v1/sessions",
+                key,
+                Some(case),
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{case}");
+            let created: Value = serde_json::from_slice(&created).unwrap();
+            let playback = &created["playback"];
+            assert_eq!(playback["format"], "hls");
+            assert_eq!(playback["video_mode"], "copy");
+            let (status, _, playlist) = call(
+                &app,
+                "GET",
+                playback["url"].as_str().unwrap(),
+                key,
+                None,
+                String::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let playlist = std::str::from_utf8(&playlist).unwrap();
+            assert!(playlist.lines().any(|line| line.ends_with(extension)));
+            assert_eq!(playlist.contains("#EXT-X-MAP:"), !ts_only);
+
+            let id = created["id"].as_str().unwrap();
+            let path = format!("/v1/sessions/{id}");
+            assert_eq!(
+                call(&app, "DELETE", &path, key, None, String::new()).await.0,
+                StatusCode::NO_CONTENT,
+            );
+            workers.reap(now().unwrap() + 16).await.unwrap();
+        }
 
         body["output"]["receiver"]["demuxed_audio"] = json!(true);
         let (status, _, _) = call(
