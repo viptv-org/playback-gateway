@@ -1785,25 +1785,36 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires real FFmpeg/ffprobe; isolated plain-HTTP live fixture"]
     async fn real_http_live_five_viewers_share_one_upstream_and_scopes_remain_isolated() {
+        live_viewers_reuse_output_and_ingest(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real FFmpeg/ffprobe; isolated plain-HTTP live fixture"]
+    async fn real_stereo_aac_live_viewers_reuse_output_and_ingest() {
+        live_viewers_reuse_output_and_ingest(true).await;
+    }
+
+    async fn live_viewers_reuse_output_and_ingest(stereo_aac: bool) {
         let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
         let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input.ts");
+        let mut generate = tokio::process::Command::new(&ffmpeg);
+        generate.kill_on_drop(true).args([
+            "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+        ]);
+        if stereo_aac {
+            generate.args([
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+                "-c:a", "eac3", "-ac", "6",
+            ]);
+        }
         let output = tokio::time::timeout(
             Duration::from_secs(20),
-            tokio::process::Command::new(&ffmpeg)
-                .kill_on_drop(true)
+            generate
                 .args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=320x180:rate=25",
                     "-t",
                     "12",
-                    "-an",
                     "-c:v",
                     "libx264",
                     "-threads",
@@ -1855,6 +1866,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut input = request(1920);
         input.input.url = source.url.clone();
+        input.output.audio_policy = stereo_aac.then_some(crate::protocol::AudioPolicy::StereoAac);
         let first = workers
             .create(&principal, &input, "first", 0)
             .await
@@ -1885,6 +1897,8 @@ pub(crate) mod tests {
             .delivery(&principal, &viewers[1], 5)
             .unwrap()
             .unwrap();
+        assert_eq!(media.video_mode, "copy");
+        assert_eq!(media.audio_mode, if stereo_aac { "encode" } else { "none" });
         let token = media.url.split('/').nth(3).unwrap();
         let playlist = workers
             .media(
@@ -1963,14 +1977,14 @@ pub(crate) mod tests {
             .unwrap();
         let decoded = root.path().join("resized.ts");
         std::fs::write(&decoded, bytes).unwrap();
+        let mut decode = tokio::process::Command::new(&ffmpeg);
+        decode.kill_on_drop(true).args(["-v", "error", "-i"]).arg(&decoded);
+        if stereo_aac {
+            decode.args(["-map", "0:v:0", "-map", "0:a:0"]);
+        }
         let decode = tokio::time::timeout(
             Duration::from_secs(10),
-            tokio::process::Command::new(&ffmpeg)
-                .kill_on_drop(true)
-                .args(["-v", "error", "-i"])
-                .arg(&decoded)
-                .args(["-f", "null", "-"])
-                .output(),
+            decode.args(["-f", "null", "-"]).output(),
         )
         .await
         .unwrap()

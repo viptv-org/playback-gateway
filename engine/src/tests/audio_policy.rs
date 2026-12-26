@@ -37,6 +37,7 @@ async fn tone_source(
     path: &std::path::Path,
     codec: &str,
     channels: &str,
+    audio_duration: &str,
 ) {
     let output = timeout(
         Duration::from_secs(30),
@@ -53,7 +54,7 @@ async fn tone_source(
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=880:sample_rate=48000:duration=8",
+                &format!("sine=frequency=880:sample_rate=48000:duration={audio_duration}"),
                 "-map",
                 "0:v",
                 "-map",
@@ -178,6 +179,7 @@ async fn rendition(
     manager: &PlaybackManager,
     response: &PlaybackResponse,
     playlist: &str,
+    segment_limit: usize,
 ) -> Vec<u8> {
     let playlist = String::from_utf8(served(manager, response, playlist).await).unwrap();
     let mut bytes = Vec::new();
@@ -187,11 +189,13 @@ async fn rendition(
     }) {
         bytes.extend(served(manager, response, init).await);
     }
-    let segment = playlist
+    for segment in playlist
         .lines()
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap();
-    bytes.extend(served(manager, response, segment).await);
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .take(segment_limit)
+    {
+        bytes.extend(served(manager, response, segment).await);
+    }
     bytes
 }
 
@@ -203,7 +207,19 @@ async fn decoded_tone(ffmpeg: &std::path::Path, path: &std::path::Path, frequenc
             .args(["-v", "error", "-nostdin", "-i"])
             .arg(path)
             .args([
-                "-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+                "-map",
+                "0:a:0",
+                "-af",
+                "asetpts=PTS-STARTPTS",
+                "-t",
+                "1",
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "-f",
+                "s16le",
+                "pipe:1",
             ])
             .output(),
     )
@@ -240,7 +256,7 @@ async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
     let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
     let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
     let root = tempfile::tempdir().unwrap();
-    tone_source(&ffmpeg, &root.path().join("tone.mp4"), "eac3", "6").await;
+    tone_source(&ffmpeg, &root.path().join("tone.mp4"), "eac3", "6", "8").await;
     let (base, server) = fixture_server(root.path()).await;
     let manager = PlaybackManager::new(Config {
         ffmpeg: ffmpeg.clone(),
@@ -267,9 +283,12 @@ async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
     assert_eq!(response.mode, "transcode");
     assert!(response.url.ends_with("/master.m3u8"));
     let audio = root.path().join("decoded-audio.mp4");
-    tokio::fs::write(&audio, rendition(&manager, &response, "audio.m3u8").await)
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &audio,
+        rendition(&manager, &response, "audio.m3u8", 1).await,
+    )
+    .await
+    .unwrap();
     let inspected = Command::new(&ffprobe)
         .args(["-v", "error", "-show_streams", "-of", "json"])
         .arg(&audio)
@@ -285,6 +304,350 @@ async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
     assert_eq!(stream["sample_rate"], "48000");
     assert_eq!(stream["tags"]["language"], "ita");
     decoded_tone(&ffmpeg, &audio, 880.0).await;
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264/aac and ffprobe; loopback fixtures only"]
+async fn stereo_policy_rejects_hls_with_no_audio_packets_after_seek() {
+    let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
+    let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    tone_source(
+        &ffmpeg,
+        &root.path().join("short-audio.mkv"),
+        "aac",
+        "2",
+        "1",
+    )
+    .await;
+    let (base, server) = fixture_server(root.path()).await;
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe,
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let selection = TrackSelection {
+        conversion_reason: Some("audio-codec".into()),
+        ..TrackSelection::default()
+    };
+    let url = format!("{base}/short-audio.mkv");
+    for (receiver, format) in [(None, "ts"), (Some(Receiver::default()), "mp4")] {
+        let caps = Capabilities {
+            receiver,
+            direct_mp4: Some(false),
+            ..stereo_caps()
+        };
+        let plan = manager
+            .prepare_with_selection(
+                url.clone(),
+                HashMap::new(),
+                4.25,
+                Some(caps.clone()),
+                true,
+                false,
+                None,
+                TrackSelection::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.plan.as_ref().unwrap().audio_mode, "encode");
+        assert!(
+            plan.start().await.is_err(),
+            "{format} HLS with a declared audio track and no packets must fail startup"
+        );
+        assert_eq!(manager.active_count().await, 0);
+
+        let recovered = manager
+            .start_with_selection(
+                url.clone(),
+                HashMap::new(),
+                0.0,
+                Some(caps),
+                true,
+                false,
+                None,
+                selection.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.video_mode, "copy");
+        assert_eq!(recovered.audio_mode, "encode");
+        let audio = root.path().join(format!("decoded-audio.{format}"));
+        tokio::fs::write(
+            &audio,
+            rendition(&manager, &recovered, "index.m3u8", 1).await,
+        )
+        .await
+        .unwrap();
+        decoded_tone(&ffmpeg, &audio, 880.0).await;
+        assert!(manager.stop(&recovered.id).await);
+    }
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264/flac and ffprobe; loopback fixtures only"]
+async fn stereo_policy_publishes_the_delayed_selected_track_across_hls_paths() {
+    let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
+    let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("two-tracks.mkv");
+    let output = timeout(
+        Duration::from_secs(20),
+        Command::new(&ffmpeg)
+            .kill_on_drop(true)
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=24:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=8",
+                "-itsoffset",
+                "3.25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=4.75",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-preset",
+                "ultrafast",
+                "-profile:v",
+                "main",
+                "-level:v",
+                "3.0",
+                "-g",
+                "24",
+                "-c:a",
+                "flac",
+                "-ac:a:1",
+                "6",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-metadata:s:a:1",
+                "language=ita",
+                "-disposition:a:0",
+                "default",
+                "-disposition:a:1",
+                "0",
+            ])
+            .arg(&source)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    tokio::fs::rename(&source, root.path().join("two-tracks.mp4"))
+        .await
+        .unwrap();
+    let (base, server) = fixture_server(root.path()).await;
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe: ffprobe.clone(),
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let url = format!("{base}/two-tracks.mp4");
+    for (live, video_failure, playlist, extension) in [
+        (true, false, "index.m3u8", "ts"),
+        (false, false, "audio.m3u8", "mp4"),
+        (false, true, "audio.m3u8", "mp4"),
+    ] {
+        let caps = Capabilities {
+            receiver: if live { None } else { stereo_caps().receiver },
+            ..stereo_caps()
+        };
+        let response = manager
+            .start_with_selection(
+                url.clone(),
+                HashMap::new(),
+                0.0,
+                Some(caps),
+                video_failure,
+                live,
+                None,
+                TrackSelection {
+                    required_audio_index: Some(1),
+                    ..TrackSelection::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("live={live}, video_failure={video_failure}: {error}"));
+        assert_eq!(response.live, live);
+        assert_eq!(response.format, "hls");
+        assert_eq!(
+            response.video_mode,
+            if video_failure { "encode" } else { "copy" }
+        );
+        assert_eq!(response.audio_mode, "encode");
+        let selected = response.selected_audio.as_ref().unwrap();
+        assert_eq!(selected.input_index, 2);
+        assert_eq!(selected.language.as_deref(), Some("ita"));
+        let sample = root.path().join(format!("output.{extension}"));
+        tokio::fs::write(
+            &sample,
+            rendition(&manager, &response, playlist, if live { 5 } else { 1 }).await,
+        )
+        .await
+        .unwrap();
+        decoded_tone(&ffmpeg, &sample, 880.0).await;
+        assert!(manager.stop(&response.id).await);
+        assert_eq!(manager.upstream_connections(), 0);
+        assert_eq!(manager.available_output_slots(), 1);
+    }
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264/aac and ffprobe; loopback fixtures only"]
+async fn stereo_policy_preserves_inspected_original_aac_and_video_only_hls() {
+    let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
+    let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let tone = root.path().join("stereo.mp4");
+    tone_source(&ffmpeg, &tone, "aac", "2", "8").await;
+    let output = Command::new(&ffmpeg)
+        .kill_on_drop(true)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&tone)
+        .args(["-an", "-c:v", "copy"])
+        .arg(root.path().join("video-only.mp4"))
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let (base, server) = fixture_server(root.path()).await;
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe,
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let direct = manager
+        .start_with_selection(
+            format!("{base}/stereo.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(stereo_caps()),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.mode, "direct");
+    assert_eq!(direct.audio_mode, "copy");
+    let original = root.path().join("served-original.mp4");
+    let capability = direct.url.split('/').nth(3).unwrap();
+    let response = manager
+        .serve_original(
+            &direct.id,
+            capability,
+            "source.stream",
+            axum::http::Method::GET,
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    tokio::fs::write(&original, bytes).await.unwrap();
+    decoded_tone(&ffmpeg, &original, 880.0).await;
+    assert!(manager.stop(&direct.id).await);
+
+    for stereo_aac in [false, true] {
+        let retry = manager
+            .start_with_selection(
+                format!("{base}/stereo.mp4"),
+                HashMap::new(),
+                4.25,
+                Some(Capabilities {
+                    stereo_aac,
+                    receiver: None,
+                    direct_mp4: Some(false),
+                    direct_hls: Some(true),
+                    direct_audio_codecs: Some(vec!["aac".into()]),
+                    ..stereo_caps()
+                }),
+                true,
+                false,
+                None,
+                TrackSelection {
+                    conversion_reason: Some("audio-codec".into()),
+                    ..TrackSelection::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.video_mode, "copy");
+        assert_eq!(retry.audio_mode, "encode");
+        assert!(
+            (3.9..=4.25).contains(&retry.position),
+            "actual H.264 seek origin was {}",
+            retry.position
+        );
+        let sample = root.path().join("after-seek.ts");
+        tokio::fs::write(&sample, rendition(&manager, &retry, "index.m3u8", 1).await)
+            .await
+            .unwrap();
+        decoded_tone(&ffmpeg, &sample, 880.0).await;
+        assert!(manager.stop(&retry.id).await);
+    }
+
+    let video_only = manager
+        .start_with_selection(
+            format!("{base}/video-only.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                direct_mp4: Some(false),
+                ..stereo_caps()
+            }),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(video_only.format, "hls");
+    assert_eq!(video_only.video_mode, "copy");
+    assert_eq!(video_only.audio_mode, "none");
+    assert!(video_only.selected_audio.is_none());
+    assert!(video_only.url.ends_with("/index.m3u8"));
+    assert!(!rendition(&manager, &video_only, "index.m3u8", 1)
+        .await
+        .is_empty());
     manager.shutdown().await;
     server.abort();
 }

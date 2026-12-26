@@ -14,6 +14,7 @@ pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
 pub(super) const HLS_MIN_DELETE_GRACE_SECONDS: u32 = 12;
 pub(super) const HLS_CACHE_TRIM_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const HLS_CACHE_MAX_BYTES: u64 = 768 * 1024 * 1024;
+pub(super) const HLS_MAX_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 // WebVTT segments are tiny (~200 bytes) and players like hls.js buffer AV up to
 // 75s ahead while fetching subtitle segments near currentTime. Keep a wider
 // caption retention window so AV prefetch never deletes the viewer's current
@@ -859,7 +860,7 @@ pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) ->
         bytes = bytes.saturating_add(meta.len());
         // The configured 120s window plus 60s delete grace can retain up to
         // 180 two-second AV/VTT files; leave a small margin for playlists.
-        if count > max_files || meta.len() > 32 * 1024 * 1024 || bytes > HLS_CACHE_MAX_BYTES {
+        if count > max_files || meta.len() > HLS_MAX_SEGMENT_BYTES || bytes > HLS_CACHE_MAX_BYTES {
             tracing::warn!(file_count = count, file_bytes = meta.len(), total_bytes = bytes,
                 "Playback cache watchdog limit exceeded");
             return false;
@@ -990,6 +991,101 @@ pub(super) async fn playback_ready_with_audio(
         return write_master(dir, demuxed_audio, None).await;
     }
     true
+}
+
+#[derive(Default)]
+pub(super) struct AudioReadiness {
+    checked_through: Option<u64>,
+    audio_segment: Option<u64>,
+    checks: u32,
+    ts_bytes: u64,
+    elapsed: Duration,
+}
+
+impl AudioReadiness {
+    const MAX_CHECKS: u32 = 8;
+
+    pub(super) fn report(&self, output_ready: bool) {
+        tracing::debug!(
+            checks = self.checks,
+            local_audio_check_ms = self.elapsed.as_millis() as u64,
+            local_audio_ts_bytes = self.ts_bytes,
+            audio_packets = self.audio_segment.is_some(),
+            output_ready,
+            "HLS startup audio inspection"
+        );
+    }
+
+    async fn ready(&mut self, dir: &std::path::Path, demuxed: bool) -> bool {
+        let name = if demuxed { "audio.m3u8" } else { "index.m3u8" };
+        let Ok(playlist) = tokio::fs::read_to_string(dir.join(name)).await else {
+            return false;
+        };
+        let mut map = None;
+        for line in playlist.lines() {
+            if let Some(init) = line.strip_prefix("#EXT-X-MAP:URI=\"").and_then(|s| s.strip_suffix('"')) {
+                map = Some(init);
+                continue;
+            }
+            let Some(index) = (if demuxed { audio_segment_number(line) } else { segment_number(line) }) else {
+                continue;
+            };
+            if self.audio_segment == Some(index) {
+                return true;
+            }
+            if self.checked_through.is_some_and(|checked| checked >= index) {
+                continue;
+            }
+            if self.checks == Self::MAX_CHECKS {
+                break;
+            }
+            let segment = dir.join(line);
+            let started = Instant::now();
+            let result = if media_type(line) == Some("video/mp2t") {
+                let budget = HLS_MAX_SEGMENT_BYTES - self.ts_bytes;
+                if budget == 0 {
+                    break;
+                }
+                tokio::task::spawn_blocking(move || crate::audio_packets::in_ts(&segment, budget)).await
+            } else if let Some(init) = map.filter(|init| media_type(init) == Some("video/mp4")) {
+                let init = dir.join(init);
+                tokio::task::spawn_blocking(move || crate::audio_packets::in_fmp4(&init, &segment).map(|present| (present, 0))).await
+            } else {
+                return false;
+            };
+            self.checks += 1;
+            self.elapsed += started.elapsed();
+            let Ok(Ok((has_audio, ts_bytes))) = result else {
+                return false;
+            };
+            self.ts_bytes += ts_bytes;
+            self.checked_through = Some(index);
+            if has_audio {
+                self.audio_segment = Some(index);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(super) async fn output_ready(
+    dir: &std::path::Path,
+    subtitle: Option<&SelectedSubtitle>,
+    demuxed_audio: Option<&DemuxedAudioMeta>,
+    shared_captions: bool,
+    audio_readiness: Option<&mut AudioReadiness>,
+) -> bool {
+    if let Some(audio) = audio_readiness {
+        if !audio.ready(dir, demuxed_audio.is_some()).await {
+            return false;
+        }
+    }
+    if shared_captions {
+        shared_caption_ready(dir, subtitle).await
+    } else {
+        playback_ready_with_audio(dir, subtitle, demuxed_audio).await
+    }
 }
 
 /// Readers reload an unfinished playlist at its advertised target duration,

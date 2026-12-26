@@ -24,11 +24,16 @@ struct ProbeFrame {
     top_field_first: Option<u8>,
 }
 
-pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,sample_rate,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id";
+pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,duration,nb_frames,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,sample_rate,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id";
 
 pub(super) fn decoded_field_order(bytes: &[u8]) -> Result<Probe, ProbeFailure> {
     let mut document: ProbeDocument =
         serde_json::from_slice(bytes).map_err(|_| ProbeFailure::InvalidJson)?;
+    for audio in document.metadata.streams.iter_mut().filter(|s| s.codec_type.as_deref() == Some("audio")) {
+        audio.audio_frame_decoded = audio.index.is_some_and(|index| {
+            document.frames.iter().any(|frame| frame.stream_index == Some(index))
+        });
+    }
     for video in document
         .metadata
         .streams

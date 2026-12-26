@@ -100,8 +100,10 @@ language.
 source track before original delivery or audio copy: AAC-LC, one or two channels,
 and a known 32, 44.1 or 48 kHz sample rate. Other selected audio is encoded to
 AAC-LC stereo at 48 kHz while compatible video is copied. AC-3/E-AC-3 are converted
-because this output has no simultaneous AAC fallback. Video-only inputs remain
-video-only; inspection and required-track failures fail preparation.
+because this output has no simultaneous AAC fallback. Managed HLS verifies
+audio packets in the first published audio-bearing rendition or muxed segment
+before opening a viewer. Video-only inputs remain video-only. Inspection and
+required-track failures fail preparation.
 Omitting the policy preserves codec-based planning. Clients check
 `/v1/capabilities` for `"stereo_aac": true` before sending the policy. On older
 gateways, request HLS with AAC and `conversion: "audio"` (or `"audio_video"` when
