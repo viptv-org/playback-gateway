@@ -4,7 +4,7 @@ use crate::{
     media_capacity::MediaCapacity,
     network::{EgressProxy, NetworkPolicy, TrustedRange},
     protocol::{CreateSession, OutputProtocol},
-    sessions::{Failure, Sessions, Status, Viewer},
+    sessions::{Failure, Reservation, Sessions, Status, Viewer},
     sources::{ResolvedSource, Sources},
 };
 use playback_engine::{Capabilities, PlaybackManager, PlaybackResponse, TrackSelection};
@@ -219,7 +219,9 @@ impl Workers {
         let sources = Arc::new(Sources::new(config, &proxy.url())?);
         sources.initialize().await?;
         Ok(Self {
-            sessions: Arc::new(Mutex::new(Sessions::with_output_limit(engine.output_limit()))),
+            sessions: Arc::new(Mutex::new(Sessions::with_output_limit(
+                engine.output_limit(),
+            ))),
             credentials,
             engine,
             teardown,
@@ -335,6 +337,18 @@ impl Workers {
         self.create_core(principal, request, idempotency, now, None)
             .await
     }
+    async fn joined(&self, reservation: Reservation, now: u64) -> Viewer {
+        if reservation.stopped_idle {
+            if let Err(error) = self.reap(now).await {
+                tracing::warn!(
+                    error,
+                    "Idle VOD encode teardown after reservation is still pending"
+                );
+            }
+        }
+        reservation.viewer
+    }
+
     async fn create_core(
         &self,
         principal: &Principal,
@@ -347,6 +361,14 @@ impl Workers {
             && self.cancelled_preparation_id(principal, idempotency, &request.namespace)
         {
             return Err("source_preparation_cancelled");
+        }
+        let cached = self
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .rejoin_vod(principal, request, idempotency, now, adopt.as_deref())?;
+        if let Some(reservation) = cached {
+            return Ok(self.joined(reservation, now).await);
         }
         if request.input.live {
             self.reclaim_idle_for_admission(principal, now).await?;
@@ -560,7 +582,7 @@ impl Workers {
         .map_err(|_| "startup_timeout")?
         .map_err(|error| {
             if error == playback_engine::MSG_PLAYBACK_CAPACITY {
-                return "output_capacity";
+                return "input_capacity";
             }
             tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
             "source_preparation_failed"
@@ -588,21 +610,6 @@ impl Workers {
         let timestamp = now.saturating_add(started.elapsed().as_secs());
         self.require_active(principal, timestamp).await?;
         self.retire_unjoinable_live_job(request, plan, timestamp).await?;
-        if !request.input.live && plan.video_mode == "encode" {
-            let stopped = self
-                .sessions
-                .lock()
-                .map_err(|_| "session_store_unavailable")?
-                .stop_idle_vod_encodes_except(principal, request, plan);
-            if stopped {
-                if let Err(error) = self.reap(timestamp).await {
-                    tracing::warn!(
-                        error,
-                        "Idle VOD encode teardown before a new encode is still pending"
-                    );
-                }
-            }
-        }
         let reclaimed = self
             .sessions
             .lock()
@@ -613,9 +620,13 @@ impl Workers {
                 plan,
                 timestamp,
                 pending.as_ref().map(|pending| pending.id.as_str()),
+                adopt.is_some(),
             )?;
         if reclaimed {
-            self.reap(timestamp).await?;
+            if let Err(error) = self.reap(timestamp).await {
+                tracing::warn!(error, "Output cleanup still pending");
+            }
+            self.require_active(principal, timestamp).await?;
         }
         let reservation = {
             let mut sessions = self
@@ -654,15 +665,7 @@ impl Workers {
             }
         };
         if !reservation.start_job {
-            if reservation.stopped_idle {
-                if let Err(error) = self.reap(timestamp).await {
-                    tracing::warn!(
-                        error,
-                        "Idle VOD encode teardown after reservation is still pending"
-                    );
-                }
-            }
-            return Ok(reservation.viewer);
+            return Ok(self.joined(reservation, timestamp).await);
         }
         let job = reservation.viewer.job_id.clone();
         if let Some(route) = route {
@@ -836,7 +839,6 @@ impl Workers {
         request.validate()?;
         principal.require(&request.namespace, Scope::Create)?;
         self.require_active(principal, now).await?;
-        // A prepared viewer does not consume an input or output until activation.
         self.sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
@@ -3328,16 +3330,25 @@ pub(crate) mod tests {
             0x47, 0x41, 1, 0x10, 0, 0, 1, 0xc0, 0, 178, 0x80, 0, 0, 0xff, 0xf1,
         ]);
         std::fs::write(root.path().join("encoder.ts"), packet).unwrap();
-        // The engine has one slot, but this key can request several outputs.
         p.key.spec.quotas.inputs = 4;
         p.key.spec.quotas.outputs = 4;
         let mut vod = request(640);
         vod.input.live = false;
         let first = workers.create(&p, &vod, "first", 0).await.unwrap();
-        workers.sessions.lock().unwrap().release(&p, &first.id, 1).unwrap();
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &first.id, 1)
+            .unwrap();
         let again = workers.create(&p, &vod, "rejoin", 2).await.unwrap();
         assert_eq!(again.job_id, first.job_id, "joining costs no output slot");
-        workers.sessions.lock().unwrap().release(&p, &again.id, 3).unwrap();
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &again.id, 3)
+            .unwrap();
         vod.output.conversion = crate::protocol::Conversion::Audio;
         vod.output.audio_policy = Some(crate::protocol::AudioPolicy::StereoAac);
         let recovered = workers.create(&p, &vod, "recover", 4).await.unwrap();
@@ -3345,6 +3356,26 @@ pub(crate) mod tests {
         assert_eq!(recovered.status, Status::Ready);
         assert_eq!(workers.sessions.lock().unwrap().job_count(), 1);
         assert_eq!(workers.engine.active_count().await, 1);
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &recovered.id, 5)
+            .unwrap();
+        vod.position_seconds = 4.3;
+        let sought = workers.create(&p, &vod, "seek", 6).await.unwrap();
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &sought.id, 7)
+            .unwrap();
+        let resumed = workers.create(&p, &vod, "resume", 8).await.unwrap();
+        assert_eq!(resumed.job_id, sought.job_id);
+        assert_eq!(
+            std::fs::read(root.path().join("encoder.probes")).unwrap(),
+            b"x"
+        );
         workers.shutdown().await;
     }
 
@@ -3354,10 +3385,20 @@ pub(crate) mod tests {
         let mut vod = request(640);
         vod.input.live = false;
         let first = workers.create(&p, &vod, "first", 0).await.unwrap();
-        workers.sessions.lock().unwrap().release(&p, &first.id, 1).unwrap();
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &first.id, 1)
+            .unwrap();
         let resumed = workers.create(&p, &vod, "resume", 2).await.unwrap();
         assert_eq!(first.job_id, resumed.job_id);
-        workers.sessions.lock().unwrap().release(&p, &resumed.id, 3).unwrap();
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &resumed.id, 3)
+            .unwrap();
         vod.position_seconds = 4.3;
         let sought = workers.create(&p, &vod, "seek", 4).await.unwrap();
         assert_ne!(resumed.job_id, sought.job_id);
@@ -3380,8 +3421,14 @@ pub(crate) mod tests {
         );
         {
             let mut sessions = workers.sessions.lock().unwrap();
-            assert_eq!(sessions.get(&p, &first.id, 2).unwrap().status, Status::Ready);
-            assert_eq!(sessions.get(&p, &pending.id, 2).unwrap().status, Status::Prepared);
+            assert_eq!(
+                sessions.get(&p, &first.id, 2).unwrap().status,
+                Status::Ready
+            );
+            assert_eq!(
+                sessions.get(&p, &pending.id, 2).unwrap().status,
+                Status::Prepared
+            );
             sessions.release(&p, &first.id, 3).unwrap();
         }
         let sought = workers.activate(&p, &pending.id, 4).await.unwrap();
@@ -3471,6 +3518,13 @@ exec sleep 30
 "#
         } else {
             r#"#!/bin/sh
+for arg do
+    if test "$arg" = framecrc && test -f "$0.ts"; then
+        printf x >> "$0.probes"
+        printf '#tb 0: 1/1000\n#media_type 0: video\n0, 4000, 4000, 40, 5000, 0x1234\n'
+        exit 0
+    fi
+done
 printf x >> "$0.count"
 printf '%s\n' "$$" >> "$0.pids"
 for arg do case "$arg" in *independent_segments*) printf '%s' "$$" > "$0.ingest-pid"; printf '%s\n' "$*" >> "$0.ingest-args" ;; esac; done

@@ -368,13 +368,17 @@ Invalid requests are `400`, invalid credentials `401`, missing operation scope
 `403`, unknown/foreign session IDs `404`, expired renewal `410`, incompatible
 output `422`, and key quota exhaustion `429`. A viewer holding too many
 unread in-flight media responses is refused `429 media_capacity` until its
-responses complete or drop. When the gateway reaches `MAX_OUTPUTS`, a viewer
-can still join a matching output. A different output can reclaim an idle
-on-demand job with no viewers, preferring one from the same key. A slot
-remains charged through teardown. If the gateway has no available output
-slot, the request returns `429 output_capacity`. A new output that needs a video encode while
-`MAX_VIDEO_ENCODES` encodes already run is refused `429 encoder_capacity`;
-joining an existing output and copy plans are unaffected. Startup timeout is `504`; worker
+responses complete or drop.
+
+An identical HTTP on-demand request from the same key can reuse a ready
+output without another source probe. A new output may reclaim an idle
+on-demand job with no viewers. Key quotas can only reclaim that key's jobs.
+Global limits prefer jobs from the same key. Slots remain charged through
+teardown. When no suitable slot is available the gateway returns `429` with
+`input_capacity`, `output_capacity` (`MAX_OUTPUTS`) or `encoder_capacity`
+(`MAX_VIDEO_ENCODES`). Joining an existing output uses no new encoder.
+
+Startup timeout is `504`. Worker
 and source preparation failures currently use safe generic `502` codes. More
 specific upstream failure classification remains an acceptance item.
 
