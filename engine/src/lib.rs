@@ -84,13 +84,10 @@ pub use types::{
 };
 
 #[cfg(feature = "media")]
-use compat::{
-    conservative_frame_rate, normalize_audio_language, HdrKind, Probe, ProbeStream,
-    H264_BASELINE_COPY_LEVEL, H264_COPY_LEVEL,
-};
+use compat::{conservative_frame_rate, normalize_audio_language, HdrKind, Probe, ProbeStream};
 #[cfg(test)]
 #[cfg(feature = "media")]
-use compat::signs_only_name;
+use compat::{signs_only_name, H264_COPY_LEVEL};
 #[cfg(test)]
 #[cfg(feature = "media")]
 use direct_gate::direct_file_extension;

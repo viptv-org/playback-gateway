@@ -1,5 +1,7 @@
 use super::*;
 
+const H264_ENCODE_LEVEL: u32 = 40;
+
 pub(super) fn direct_play_allowed(caps: &Capabilities, env_value: Option<&str>) -> bool {
     let explicit_native_mp4 = caps.direct_mp4 == Some(true) && caps.direct_hls == Some(false);
     caps.direct_play && (explicit_native_mp4 || env_value != Some("0"))
@@ -12,8 +14,12 @@ fn cpu_filter_threads() -> usize {
         .clamp(2, 6)
 }
 
-pub(super) fn copied_hls_flags(live: bool, browser: bool, fmp4_hls: bool) -> &'static str {
-    if browser || fmp4_hls {
+pub(super) fn copied_hls_flags(
+    live: bool,
+    independent_segments: bool,
+    fmp4_hls: bool,
+) -> &'static str {
+    if independent_segments || fmp4_hls {
         if live {
             "delete_segments+temp_file+independent_segments"
         } else {
@@ -26,8 +32,12 @@ pub(super) fn copied_hls_flags(live: bool, browser: bool, fmp4_hls: bool) -> &'s
     }
 }
 
-pub(super) fn copied_segmentation(browser: bool, live: bool, fmp4_hls: bool) -> &'static str {
-    if browser || live || fmp4_hls {
+pub(super) fn copied_segmentation(
+    independent_segments: bool,
+    live: bool,
+    fmp4_hls: bool,
+) -> &'static str {
+    if independent_segments || live || fmp4_hls {
         "keyframes"
     } else {
         "split"
@@ -254,12 +264,21 @@ impl PlaybackManager {
         }
         let header_block = header_block(&headers)?;
         let caps = capabilities.unwrap_or_default();
+        let receiver_hls_ts = caps.receiver_hls_ts();
+        let audio_only = (caps.stereo_aac || receiver_hls_ts) && reason == Some("audio-codec");
+        let receiver_audio_only = audio_only && caps.receiver.is_some();
+        if receiver_hls_ts
+            && caps.receiver.as_ref().is_some_and(|receiver| receiver.demuxed_audio)
+        {
+            return Err("MPEG-TS HLS cannot use demuxed fMP4 audio renditions".into());
+        }
         if caps.browser.as_ref().is_some_and(|b| !b.valid()) {
             return Err("Invalid browser capability report".into());
         }
         if !force_audio
             && !force_video
             && !caps.stereo_aac
+            && !receiver_hls_ts
             && scope.is_none()
             && caps.direct_play
             && caps.browser.as_ref().is_some_and(|b| b.inspect_original)
@@ -462,15 +481,23 @@ impl PlaybackManager {
         // delivery is decided below from the client's declared decoders, so an
         // HDR, wide-gamut or otherwise unusual source is still playable whenever
         // the client can demux and decode it.
-        let selected_input = probe.select_audio(&selection)?;
-        if caps.stereo_aac && reason == Some("audio-codec") && selected_input.is_none() {
-            return Err("Source has no audio track to convert".into());
+        let selected_input = match probe.select_audio(&selection) {
+            Err(error) if receiver_audio_only => return Ok(PreparedPlayback::unsupported(error)),
+            result => result?,
+        };
+        if audio_only && selected_input.is_none() {
+            return Ok(PreparedPlayback::unsupported("Source has no audio track to convert"));
         }
-        if caps.stereo_aac
+        if (caps.stereo_aac || audio_only)
             && !live
             && position > 0.0
             && selected_input.is_some_and(|audio| probe.audio_ends_before(audio, position))
         {
+            if audio_only {
+                return Ok(PreparedPlayback::unsupported(
+                    "Playback position is past the selected audio track",
+                ));
+            }
             return Err("Playback position is past the selected audio track".into());
         }
         let caption_index = selection
@@ -726,8 +753,15 @@ impl PlaybackManager {
         // Managed output re-encodes into the envelope the browser declared, so the
         // inspected source must be inside it. Original delivery above is exempt:
         // there the client's own decoders, not this policy, decide.
-        probe.ensure_supported()?;
-        let browser_fmp4 = caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
+        if let Err(error) = probe.ensure_supported() {
+            return if receiver_audio_only {
+                Ok(PreparedPlayback::unsupported(error))
+            } else {
+                Err(error)
+            };
+        }
+        let browser_fmp4 = !receiver_hls_ts
+            && caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
         let streaming_fmp4 = !caps.direct_play && selected_subtitle.is_none() && browser_fmp4;
         let continuous = streaming_fmp4 && !caps.stereo_aac;
         let video_bit_rate = probe.video_bit_rate();
@@ -740,6 +774,7 @@ impl PlaybackManager {
                 .iter()
                 .any(|stream| stream.codec_type.as_deref() == Some("subtitle"));
         let receiver_fmp4 = caps.receiver.is_some()
+            && !receiver_hls_ts
             && !(live && selected_subtitle.is_some())
             && !shared_caption_ingest;
         let declared_video = caps.direct_video_codecs.as_deref().unwrap_or_default();
@@ -759,10 +794,7 @@ impl PlaybackManager {
                 .is_some_and(|receiver| {
                     probe.receiver_video(receiver, declared_video, cap_width, cap_height)
                 });
-        let h264_copy = match &caps.receiver {
-            Some(receiver) => probe.receiver_h264(receiver, cap_width, cap_height),
-            None => probe.compatible_video(cap_width, cap_height, H264_COPY_LEVEL),
-        };
+        let h264_copy = probe.h264_copy_allowed(&caps, cap_width, cap_height);
         // The bounded encoders advertise H.264 level 4.0 at up to 30 fps.
         // Keep receiver and high-rate fallback encodes inside that envelope.
         let (width, height) = if let Some(receiver) = &caps.receiver {
@@ -778,17 +810,125 @@ impl PlaybackManager {
         let width = width.min(hls::display_width(video).unwrap_or(width)) / 2 * 2;
         let height = height.min(video.height.unwrap_or(height)) / 2 * 2;
         let hdr_kind = probe.hdr_kind()?;
-        if !receiver_copy && hdr_kind == HdrKind::DolbyVisionOnly {
-            return Err(
-                "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
-                    .into(),
-            );
-        }
         let hdr_transfer = probe.hdr_transfer()?;
         let hdr = hdr_transfer.is_some();
         let interlaced = probe.interlaced();
         let automatic_deinterlace = probe.frame_interlace_detection_needed();
         let deinterlace_needed = interlaced || automatic_deinterlace;
+        let duration = if live { None } else { probe.duration() };
+        if duration.is_some_and(|duration| position >= duration) {
+            if audio_only {
+                return Ok(PreparedPlayback::unsupported("Playback position is past the end of this source"));
+            }
+            return Err("Playback position is past the end of this source".into());
+        }
+        // Sharing replaces original HLS transport, not the native decoder gate.
+        // Preserve previously compatible native HEVC instead of forcing H264.
+        let native_hevc_copy = shared_scope.is_some()
+            && video.codec_name.as_deref() == Some("hevc")
+            && direct_format(&probe, &caps, selected_input, &selection) == Some("hls");
+        let hevc_copy = native_hevc_copy
+            || (continuous || live && browser_fmp4)
+                && hdr_kind == HdrKind::Sdr
+                && !interlaced
+                && video.codec_name.as_deref() == Some("hevc")
+                && matches!(video.profile.as_deref(), Some("Main" | "Main 10"))
+                && matches!(video.pix_fmt.as_deref(), Some("yuv420p" | "yuv420p10le"))
+                && conservative_frame_rate(video.avg_frame_rate.as_deref())
+                && caps.browser.as_ref().is_some_and(|b| {
+                    b.engines.iter().any(|e| {
+                        e.codec == "hevc"
+                            && e.evidence != "unknown"
+                            && matches!(e.engine.as_str(), "native" | "mse")
+                            && video.level.is_some_and(|level| {
+                                level > 0 && level <= e.max_level.unwrap_or(150)
+                            })
+                            && e.bit_depth.unwrap_or(8)
+                                >= if video.pix_fmt.as_deref() == Some("yuv420p10le") {
+                                    10
+                                } else {
+                                    8
+                                }
+                            && compat::frame_rate_within(
+                                video.avg_frame_rate.as_deref(),
+                                e.max_frame_rate.unwrap_or(30),
+                            )
+                            && video.width.zip(e.max_width).is_some_and(|(v, m)| v <= m)
+                            && video.height.zip(e.max_height).is_some_and(|(v, m)| v <= m)
+                    })
+                });
+        let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
+        let compatible_video = h264_copy || hevc_copy || receiver_copy;
+        if audio_only && (!compatible_video || rate_limited) {
+            return Ok(PreparedPlayback::unsupported(
+                "Audio-only conversion requires copyable video at this position",
+            ));
+        }
+        // A disguised HLS source is read through one loopback sanitizer per
+        // output job: the seek probe and the job's FFmpeg input share it, and
+        // it closes with the session. A shared replay owns its own instead.
+        let sanitizer = if shared_scope.is_none() {
+            sanitize::for_reader(
+                &probe,
+                validated.as_str(),
+                &header_block,
+                Some(permits.clone()),
+            )
+            .await?
+        } else {
+            None
+        };
+        // Copied delivery reports the measured keyframe origin.
+        let requested_position = position;
+        let seek_origin = if !force_video
+            && !rate_limited
+            && (streaming_fmp4 || caps.receiver.is_some() || force_audio)
+            && compatible_video
+        {
+            self.copy_seek_position(
+                validated.as_str(),
+                &header_block,
+                requested_position,
+                probe.format["start_time"]
+                    .as_str()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0),
+                permits.clone(),
+                sanitizer.as_deref(),
+            )
+            .await
+            .filter(|origin| {
+                !receiver_hls_ts || requested_position - origin <= f64::from(HLS_COPIED_VOD_TARGET_DURATION)
+            })
+        } else {
+            None
+        };
+        let position = seek_origin.unwrap_or(requested_position);
+        let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
+        let copy_video = copy_eligible && !rate_limited;
+        if audio_only && !copy_video {
+            return Ok(PreparedPlayback::unsupported(
+                "Audio-only conversion requires copyable video at this position",
+            ));
+        }
+        if !copy_video
+            && caps.requires_verified_receiver_video()
+            && caps.receiver.as_ref().is_some_and(|receiver| {
+                receiver
+                    .video_limit("h264", cap_width, cap_height)
+                    .is_none_or(|limit| limit.max_level.is_some_and(|level| level < H264_ENCODE_LEVEL))
+            })
+        {
+            return Ok(PreparedPlayback::unsupported(
+                "Receiver does not support the H.264 encode profile",
+            ));
+        }
+        if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {
+            return Err(
+                "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
+                    .into(),
+            );
+        }
         let mut transforms = Vec::new();
         // A GPU tone mapper replaces only the HDR step; deinterlacing stays on the CPU.
         let mut deinterlace = None;
@@ -831,103 +971,6 @@ impl PlaybackManager {
         if !hdr {
             transforms.push(hls::scale_filter_for(video, width, height));
         }
-        let duration = if live { None } else { probe.duration() };
-        if duration.is_some_and(|duration| position >= duration) {
-            return Err("Playback position is past the end of this source".into());
-        }
-        // Qualified browser copy delivery reports the preceding keyframe origin;
-        // the client consumes preroll instead of requiring video encoding for seek.
-        let video = probe.video()?;
-        // Sharing replaces original HLS transport, not the native decoder gate.
-        // Preserve previously compatible native HEVC instead of forcing H264.
-        let native_hevc_copy = shared_scope.is_some()
-            && video.codec_name.as_deref() == Some("hevc")
-            && direct_format(&probe, &caps, selected_input, &selection) == Some("hls");
-        let hevc_copy = native_hevc_copy
-            || (continuous || live && caps.browser.as_ref().is_some_and(|b| b.fmp4))
-                && hdr_kind == HdrKind::Sdr
-                && !interlaced
-                && video.codec_name.as_deref() == Some("hevc")
-                && matches!(video.profile.as_deref(), Some("Main" | "Main 10"))
-                && matches!(video.pix_fmt.as_deref(), Some("yuv420p" | "yuv420p10le"))
-                && conservative_frame_rate(video.avg_frame_rate.as_deref())
-                && caps.browser.as_ref().is_some_and(|b| {
-                    b.engines.iter().any(|e| {
-                        e.codec == "hevc"
-                            && e.evidence != "unknown"
-                            && matches!(e.engine.as_str(), "native" | "mse")
-                            && video.level.is_some_and(|level| {
-                                level > 0 && level <= e.max_level.unwrap_or(150)
-                            })
-                            && e.bit_depth.unwrap_or(8)
-                                >= if video.pix_fmt.as_deref() == Some("yuv420p10le") {
-                                    10
-                                } else {
-                                    8
-                                }
-                            && compat::frame_rate_within(
-                                video.avg_frame_rate.as_deref(),
-                                e.max_frame_rate.unwrap_or(30),
-                            )
-                            && video.width.zip(e.max_width).is_some_and(|(v, m)| v <= m)
-                            && video.height.zip(e.max_height).is_some_and(|(v, m)| v <= m)
-                    })
-                });
-        let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
-        let compatible_video = h264_copy || hevc_copy || receiver_copy;
-        let stereo_audio_only = caps.stereo_aac && reason == Some("audio-codec");
-        if stereo_audio_only && (!compatible_video || rate_limited) {
-            return Ok(PreparedPlayback::new(None, async {
-                Err("Audio-only conversion requires copyable video at this position".into())
-            }));
-        }
-        // A disguised HLS source is read through one loopback sanitizer per
-        // output job: the seek probe and the job's FFmpeg input share it, and
-        // it closes with the session. A shared replay owns its own instead.
-        let sanitizer = if shared_scope.is_none() {
-            sanitize::for_reader(
-                &probe,
-                validated.as_str(),
-                &header_block,
-                Some(permits.clone()),
-            )
-            .await?
-        } else {
-            None
-        };
-        let requested_position = position;
-        let seek_origin = if !force_video
-            && !rate_limited
-            && (streaming_fmp4 || caps.receiver.is_some() || force_audio)
-            && compatible_video
-        {
-            self.copy_seek_position(
-                validated.as_str(),
-                &header_block,
-                requested_position,
-                probe.format["start_time"]
-                    .as_str()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(0.0),
-                permits.clone(),
-                sanitizer.as_deref(),
-            )
-            .await
-        } else {
-            None
-        };
-        let position = seek_origin.unwrap_or(requested_position);
-        let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
-        let copy_video = copy_eligible && !rate_limited;
-        if stereo_audio_only && !copy_video {
-            return Err("Audio-only conversion requires copyable video at this position".into());
-        }
-        if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {
-            return Err(
-                "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
-                    .into(),
-            );
-        }
         if rate_limited {
             tracing::info!(video_bit_rate, limit = hls::HLS_VOD_COPY_MAX_BIT_RATE,
                 "High-rate VOD uses bounded encoding to fit the HLS cache");
@@ -962,6 +1005,7 @@ impl PlaybackManager {
                 .as_ref()
                 .is_some_and(|receiver| receiver.demuxed_audio);
         let require_audio_packets = caps.stereo_aac && has_audio;
+        let independent_segments = caps.browser.is_some() || (receiver_hls_ts && !live);
         let demuxed_audio_meta = demuxed_fmp4_hls.then(|| {
             let audio_lang = selected_audio
                 .as_ref()
@@ -1054,7 +1098,7 @@ impl PlaybackManager {
                     "mpegts"
                 },
                 if copy_video {
-                    copied_segmentation(caps.browser.is_some(), live, fmp4_hls)
+                    copied_segmentation(independent_segments, live, fmp4_hls)
                 } else {
                     "keyframes"
                 },
@@ -1296,7 +1340,7 @@ impl PlaybackManager {
                 } else {
                     cmd.arg(&network_input);
                 }
-                cmd.args(["-map", "0:v:0"]);
+                cmd.args(["-map", "0:V:0"]);
                 if shared_captions && !fmp4_hls {
                     cmd.args(["-hls_segment_options", "mpegts_copyts=1"]);
                 }
@@ -1607,7 +1651,7 @@ impl PlaybackManager {
                     &initial_segment_seconds,
                 ]);
                 let hls_flags = if copy_video {
-                    copied_hls_flags(live, caps.browser.is_some(), fmp4_hls)
+                    copied_hls_flags(live, independent_segments, fmp4_hls)
                 } else if live {
                     "delete_segments+temp_file"
                 } else {

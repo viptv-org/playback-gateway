@@ -542,6 +542,16 @@ impl Probe {
             .min(H264_COPY_LEVEL);
         self.compatible_video(limit.max_width, limit.max_height, max_level)
     }
+    pub(super) fn h264_copy_allowed(&self, caps: &Capabilities, width: u32, height: u32) -> bool {
+        match &caps.receiver {
+            Some(receiver) => {
+                (!caps.requires_verified_receiver_video()
+                    || self.video().is_ok_and(|video| video.level.is_some_and(|level| level > 0)))
+                    && self.receiver_h264(receiver, width, height)
+            }
+            None => self.compatible_video(width, height, H264_COPY_LEVEL),
+        }
+    }
     pub(super) fn receiver_video(
         &self,
         receiver: &Receiver,
@@ -574,6 +584,7 @@ impl Probe {
         };
         let level_ok = match video.level {
             Some(level) if level > 0 => limit.max_level.is_none_or(|max_level| level <= max_level),
+            _ if receiver.hls_ts_only && limit.max_level.is_some() => false,
             _ if codec == "hevc" => {
                 video.width.is_some_and(|w| w <= 1920)
                     && video.height.is_some_and(|h| h <= 1080)

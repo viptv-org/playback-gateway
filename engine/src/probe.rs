@@ -395,7 +395,7 @@ impl PlaybackManager {
             "-i",
             &input,
             "-map",
-            "0:v:0",
+            "0:V:0",
             "-c:v",
             "copy",
             "-frames:v",

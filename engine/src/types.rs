@@ -45,6 +45,8 @@ pub struct Receiver {
     /// Required by receivers (such as Roku) that cannot decode muxed audio inside fMP4 segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub demuxed_audio: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hls_ts_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eac3_channels: Option<u32>,
 }
@@ -147,6 +149,16 @@ impl Receiver {
         (width.min(1920), height.min(1080))
     }
 }
+impl Capabilities {
+    pub(super) fn receiver_hls_ts(&self) -> bool {
+        self.receiver.as_ref().is_some_and(|receiver| receiver.hls_ts_only)
+    }
+
+    pub(super) fn requires_verified_receiver_video(&self) -> bool {
+        self.receiver.is_some() && (self.stereo_aac || self.receiver_hls_ts())
+    }
+}
+
 impl Default for Capabilities {
     fn default() -> Self {
         Self {

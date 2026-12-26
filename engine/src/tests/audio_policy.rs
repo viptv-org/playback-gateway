@@ -38,6 +38,8 @@ async fn tone_source(
     codec: &str,
     channels: &str,
     audio_duration: &str,
+    level: &str,
+    gop: u32,
 ) {
     let output = timeout(
         Duration::from_secs(30),
@@ -68,11 +70,13 @@ async fn tone_source(
                 "-profile:v",
                 "main",
                 "-level:v",
-                "3.0",
+                level,
                 "-pix_fmt",
                 "yuv420p",
                 "-g",
-                "24",
+                &gop.to_string(),
+                "-sc_threshold",
+                "0",
                 "-c:a",
                 codec,
                 "-ac",
@@ -157,6 +161,22 @@ fn stereo_caps() -> Capabilities {
             ..Receiver::default()
         }),
         ..Capabilities::default()
+    }
+}
+
+fn stereo_ts_receiver() -> Receiver {
+    Receiver {
+        hls_ts_only: true,
+        video: vec![ReceiverVideo {
+            codec: "h264".into(),
+            max_width: Some(1920),
+            max_height: 1080,
+            max_level: Some(41),
+            ten_bit: false,
+            hdr: false,
+            hdr_formats: vec![],
+        }],
+        ..Receiver::default()
     }
 }
 
@@ -252,11 +272,145 @@ async fn decoded_tone(ffmpeg: &std::path::Path, path: &std::path::Path, frequenc
 
 #[tokio::test]
 #[ignore = "requires real FFmpeg/libx264/eac3 and ffprobe; loopback fixtures only"]
+async fn stereo_ts_receiver_preserves_copy_and_converts_above_its_video_level() {
+    let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
+    let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    for (file, codec, channels, level, gop) in [
+        ("fit.mp4", "aac", "2", "4.1", 24),
+        ("high.mp4", "aac", "2", "5.1", 24),
+        ("surround.mp4", "eac3", "6", "4.1", 24),
+        ("long-gop.mp4", "eac3", "6", "4.1", 240),
+    ] {
+        tone_source(&ffmpeg, &root.path().join(file), codec, channels, "8", level, gop).await;
+    }
+    let (base, server) = fixture_server(root.path()).await;
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe: ffprobe.clone(),
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let caps = Capabilities {
+        receiver: Some(stereo_ts_receiver()),
+        ..stereo_caps()
+    };
+    let original = manager
+        .start(
+            format!("{base}/fit.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(caps.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(original.format, "mp4");
+    assert_eq!(original.mode, "direct");
+    assert!(manager.stop(&original.id).await);
+
+    for (file, position, video_mode, audio_mode, level) in [
+        ("high.mp4", 0.0, "encode", "copy", 40),
+        ("surround.mp4", 4.25, "copy", "encode", 41),
+    ] {
+        let output = manager
+            .start(
+                format!("{base}/{file}"),
+                HashMap::new(),
+                position,
+                Some(caps.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.format, "hls");
+        assert_eq!(output.video_mode, video_mode);
+        assert_eq!(output.audio_mode, audio_mode);
+        if position > 0.0 {
+            assert!((3.95..=4.05).contains(&output.position));
+        }
+        let playlist = String::from_utf8(served(&manager, &output, "index.m3u8").await).unwrap();
+        assert!(!playlist.contains("#EXT-X-MAP:"));
+        if video_mode == "copy" {
+            assert!(playlist.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
+        }
+        let segment = playlist.lines().find(|line| line.ends_with(".ts")).unwrap();
+        let sample = root.path().join("output.ts");
+        tokio::fs::write(&sample, served(&manager, &output, segment).await)
+            .await
+            .unwrap();
+        let probe = Command::new(&ffprobe)
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&sample)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success());
+        let inspected: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let streams = inspected["streams"].as_array().unwrap();
+        let video = streams.iter().find(|stream| stream["codec_type"] == "video").unwrap();
+        let audio = streams.iter().find(|stream| stream["codec_type"] == "audio").unwrap();
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["level"], level);
+        assert_eq!(audio["codec_name"], "aac");
+        assert_eq!(audio["profile"], "LC");
+        assert_eq!(audio["channels"], 2);
+        decoded_tone(&ffmpeg, &sample, 880.0).await;
+        assert!(manager.stop(&output.id).await);
+    }
+
+    let audio_only = TrackSelection {
+        conversion_reason: Some("audio-codec".into()),
+        ..TrackSelection::default()
+    };
+    let long_seek = manager
+        .prepare_with_selection(
+            format!("{base}/long-gop.mp4"),
+            HashMap::new(),
+            6.75,
+            Some(caps.clone()),
+            true,
+            false,
+            None,
+            audio_only,
+        )
+        .await
+        .unwrap();
+    assert!(long_seek.plan.is_none());
+    drop(long_seek);
+
+    let mut receiver = stereo_ts_receiver();
+    receiver.video[0].max_level = Some(31);
+    let refused = manager
+        .prepare_with_selection(
+            format!("{base}/fit.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                receiver: Some(receiver),
+                ..caps
+            }),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert!(refused.plan.is_none());
+    drop(refused);
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264/eac3 and ffprobe; loopback fixtures only"]
 async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
     let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
     let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
     let root = tempfile::tempdir().unwrap();
-    tone_source(&ffmpeg, &root.path().join("tone.mp4"), "eac3", "6", "8").await;
+    tone_source(&ffmpeg, &root.path().join("tone.mp4"), "eac3", "6", "8", "3.0", 24).await;
     let (base, server) = fixture_server(root.path()).await;
     let manager = PlaybackManager::new(Config {
         ffmpeg: ffmpeg.clone(),
@@ -320,6 +474,8 @@ async fn stereo_policy_rejects_hls_with_no_audio_packets_after_seek() {
         "aac",
         "2",
         "1",
+        "3.0",
+        24,
     )
     .await;
     let (base, server) = fixture_server(root.path()).await;
@@ -473,13 +629,15 @@ async fn stereo_policy_publishes_the_delayed_selected_track_across_hls_paths() {
         ttl: Duration::from_secs(60),
     });
     let url = format!("{base}/two-tracks.mp4");
-    for (live, video_failure, playlist, extension) in [
-        (true, false, "index.m3u8", "ts"),
-        (false, false, "audio.m3u8", "mp4"),
-        (false, true, "audio.m3u8", "mp4"),
+    for (receiver, live, video_failure, playlist, extension) in [
+        (None, true, false, "index.m3u8", "ts"),
+        (Some(stereo_ts_receiver()), true, false, "index.m3u8", "ts"),
+        (Some(stereo_ts_receiver()), false, false, "index.m3u8", "ts"),
+        (stereo_caps().receiver, false, false, "audio.m3u8", "mp4"),
+        (stereo_caps().receiver, false, true, "audio.m3u8", "mp4"),
     ] {
         let caps = Capabilities {
-            receiver: if live { None } else { stereo_caps().receiver },
+            receiver,
             ..stereo_caps()
         };
         let response = manager
@@ -511,7 +669,7 @@ async fn stereo_policy_publishes_the_delayed_selected_track_across_hls_paths() {
         let sample = root.path().join(format!("output.{extension}"));
         tokio::fs::write(
             &sample,
-            rendition(&manager, &response, playlist, if live { 5 } else { 1 }).await,
+            rendition(&manager, &response, playlist, if extension == "ts" { 5 } else { 1 }).await,
         )
         .await
         .unwrap();
@@ -565,7 +723,7 @@ async fn stereo_policy_preserves_inspected_original_aac_and_video_only_hls() {
     let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
     let root = tempfile::tempdir().unwrap();
     let tone = root.path().join("stereo.mp4");
-    tone_source(&ffmpeg, &tone, "aac", "2", "8").await;
+    tone_source(&ffmpeg, &tone, "aac", "2", "8", "3.0", 24).await;
     let alternate = Command::new(&ffmpeg)
         .kill_on_drop(true)
         .args(["-v", "error", "-nostdin", "-i"])
@@ -819,30 +977,34 @@ async fn stereo_policy_preserves_inspected_original_aac_and_video_only_hls() {
         "an audio-only retry requires a selected audio track"
     );
 
-    let video_only = manager
-        .start_with_selection(
-            no_audio,
-            HashMap::new(),
-            0.0,
-            Some(Capabilities {
-                direct_mp4: Some(false),
-                ..stereo_caps()
-            }),
-            false,
-            false,
-            None,
-            TrackSelection::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(video_only.format, "hls");
-    assert_eq!(video_only.video_mode, "copy");
-    assert_eq!(video_only.audio_mode, "none");
-    assert!(video_only.selected_audio.is_none());
-    assert!(video_only.url.ends_with("/index.m3u8"));
-    assert!(!rendition(&manager, &video_only, "index.m3u8", 1)
-        .await
-        .is_empty());
+    for receiver in [stereo_caps().receiver, Some(stereo_ts_receiver())] {
+        let video_only = manager
+            .start_with_selection(
+                no_audio.clone(),
+                HashMap::new(),
+                0.0,
+                Some(Capabilities {
+                    receiver,
+                    direct_mp4: Some(false),
+                    ..stereo_caps()
+                }),
+                false,
+                false,
+                None,
+                TrackSelection::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(video_only.format, "hls");
+        assert_eq!(video_only.video_mode, "copy");
+        assert_eq!(video_only.audio_mode, "none");
+        assert!(video_only.selected_audio.is_none());
+        assert!(video_only.url.ends_with("/index.m3u8"));
+        assert!(!rendition(&manager, &video_only, "index.m3u8", 1)
+            .await
+            .is_empty());
+        assert!(manager.stop(&video_only.id).await);
+    }
     manager.shutdown().await;
     server.abort();
 }

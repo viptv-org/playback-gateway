@@ -36,6 +36,11 @@ pub struct PreparedPlayback<'a> {
     run: Pin<Box<dyn Future<Output = Result<PlaybackResponse, String>> + Send + 'a>>,
 }
 impl<'a> PreparedPlayback<'a> {
+    pub(crate) fn unsupported(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self::new(None, async move { Err(reason) })
+    }
+
     pub(crate) fn new(
         plan: Option<OutputPlan>,
         run: impl Future<Output = Result<PlaybackResponse, String>> + Send + 'a,

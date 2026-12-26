@@ -209,6 +209,8 @@ pub struct Receiver {
     pub video: Vec<ReceiverVideo>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub demuxed_audio: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hls_ts_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eac3_channels: Option<u32>,
 }
@@ -248,7 +250,10 @@ fn canonical_video_codec(codec: &str) -> String {
 
 impl Receiver {
     fn validate(&self) -> Result<(), &'static str> {
-        if (self.hdr && !self.ten_bit) || self.video.len() > 16 {
+        if (self.hdr && !self.ten_bit)
+            || (self.demuxed_audio && self.hls_ts_only)
+            || self.video.len() > 16
+        {
             return Err("invalid_output");
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -547,6 +552,7 @@ mod tests {
         assert!(flat_receiver.validate().is_ok());
         assert!(!serde_json::to_string(&flat_receiver).unwrap().contains("\"video\""));
         assert!(!serde_json::to_string(&flat_receiver).unwrap().contains("demuxed_audio"));
+        assert!(!serde_json::to_string(&flat_receiver).unwrap().contains("hls_ts_only"));
 
         let mut demuxed = base.clone();
         demuxed["receiver"] = serde_json::json!({"ten_bit": true, "hdr": true, "demuxed_audio": true});

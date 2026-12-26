@@ -489,6 +489,7 @@ impl Workers {
                         })
                         .collect(),
                     demuxed_audio: receiver.demuxed_audio,
+                    hls_ts_only: receiver.hls_ts_only,
                     eac3_channels: receiver.eac3_channels,
                 }
             }),
@@ -4350,6 +4351,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
                 max_level: Some(153),
             }],
             demuxed_audio: false,
+            hls_ts_only: false,
             eac3_channels: None,
         });
 

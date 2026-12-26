@@ -332,7 +332,7 @@ async fn capabilities(
         .available(&principal, now()?)
         .map_err(ApiError)?;
     Ok(Json(
-        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "stereo_aac":true, "demuxed_receiver_audio":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
+        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "stereo_aac":true, "demuxed_receiver_audio":true, "receiver_hls_ts":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
     ))
 }
 async fn caption(
@@ -638,7 +638,7 @@ mod tests {
         crate::scripts::install_script(
             &root.path().join("probe"),
             r#"#!/bin/sh
-printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":640,"height":360,"pix_fmt":"yuv420p","profile":"Main","level":90,"avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6}],"format":{"format_name":"mp4","duration":"10"}}'
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":640,"height":360,"pix_fmt":"yuv420p10le","profile":"Main 10","level":90,"avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive","side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5,"dv_bl_signal_compatibility_id":0}]},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6}],"format":{"format_name":"mp4","duration":"10"}}'
 "#,
         );
         let mut spec = principal.key.spec.clone();
@@ -668,11 +668,17 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         input.input.live = false;
         input.output.audio_policy = Some(crate::protocol::AudioPolicy::StereoAac);
         input.output.conversion = crate::protocol::Conversion::Audio;
-        for (idempotency, required_audio_index, expected) in [
-            ("uncopyable-video", None, "unsupported_output"),
-            ("unavailable-audio", Some(1), "source_preparation_failed"),
+        for (idempotency, required_audio_index, hls_ts_only, expected) in [
+            ("uncopyable-video", None, false, "unsupported_output"),
+            ("unavailable-audio", Some(1), false, "source_preparation_failed"),
+            ("ts-uncopyable-video", None, true, "unsupported_output"),
+            ("ts-unavailable-audio", Some(1), true, "unsupported_output"),
         ] {
             input.output.required_audio_index = required_audio_index;
+            input.output.receiver = hls_ts_only.then_some(crate::protocol::Receiver {
+                hls_ts_only,
+                ..crate::protocol::Receiver::default()
+            });
             let (status, _, body) = call(
                 &app,
                 "POST",
@@ -721,6 +727,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         let capabilities: Value = serde_json::from_slice(&capabilities).unwrap();
         assert_eq!(capabilities["required_audio_index"], true);
         assert_eq!(capabilities["stereo_aac"], true);
+        assert_eq!(capabilities["receiver_hls_ts"], true);
         assert_eq!(capabilities["subtitle_mode"], true);
         for scope in ["capabilities", "create", "read", "renew", "release"] {
             assert!(capabilities["scopes"]
@@ -1225,6 +1232,109 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         workers.reap(now().unwrap() + 16).await.unwrap();
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_mp4_ts_receiver_keeps_compatible_video_in_the_hls_fallback() {
+        let (root, workers, principal) = fixture(false).await;
+        crate::scripts::install_script(
+            &root.path().join("encoder"),
+            r#"#!/bin/sh
+ext=ts
+for last do
+    if [ "$last" = fmp4 ]; then ext=m4s; fi
+done
+dir=${last%/*}
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
+if [ "$ext" = m4s ]; then
+    printf 'fixture' > "$dir/init.mp4"
+    printf '#EXT-X-MAP:URI="init.mp4"\n' >> "$last.tmp"
+fi
+for n in 000000000 000000001 000000002; do
+    printf 'fixture' > "$dir/segment-$n.$ext"
+    printf '#EXTINF:2,\nsegment-%s.%s\n' "$n" "$ext" >> "$last.tmp"
+done
+mv "$last.tmp" "$last"
+exec sleep 30
+"#,
+        );
+        let app = router(Api {
+            media_origins: Arc::from([]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
+        });
+        let (status, _, issued) = call(
+            &app,
+            "POST",
+            "/v1/keys",
+            BOOTSTRAP,
+            None,
+            serde_json::to_string(&principal.key.spec).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let issued: Value = serde_json::from_slice(&issued).unwrap();
+        let key = issued["secret"].as_str().unwrap();
+        let mut body = serde_json::to_value(request(1920)).unwrap();
+        body["input"]["live"] = json!(false);
+        body["output"]["protocol"] = json!("native_mp4");
+        body["output"]["receiver"] = json!({
+            "video": [{"codec": "h264", "max_height": 1080, "max_level": 41}]
+        });
+        for (case, ts_only, extension) in [("fmp4-receiver", false, ".m4s"), ("ts-receiver", true, ".ts")] {
+            if ts_only {
+                body["output"]["receiver"]["hls_ts_only"] = json!(true);
+            }
+            let (status, _, created) = call(
+                &app,
+                "POST",
+                "/v1/sessions",
+                key,
+                Some(case),
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{case}");
+            let created: Value = serde_json::from_slice(&created).unwrap();
+            let playback = &created["playback"];
+            assert_eq!(playback["format"], "hls");
+            assert_eq!(playback["video_mode"], "copy");
+            let (status, _, playlist) = call(
+                &app,
+                "GET",
+                playback["url"].as_str().unwrap(),
+                key,
+                None,
+                String::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let playlist = std::str::from_utf8(&playlist).unwrap();
+            assert!(playlist.lines().any(|line| line.ends_with(extension)));
+            assert_eq!(playlist.contains("#EXT-X-MAP:"), !ts_only);
+
+            let id = created["id"].as_str().unwrap();
+            let path = format!("/v1/sessions/{id}");
+            assert_eq!(
+                call(&app, "DELETE", &path, key, None, String::new()).await.0,
+                StatusCode::NO_CONTENT,
+            );
+            workers.reap(now().unwrap() + 16).await.unwrap();
+        }
+
+        body["output"]["receiver"]["demuxed_audio"] = json!(true);
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            "/v1/sessions",
+            key,
+            Some("contradictory-receiver"),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         workers.shutdown().await;
     }
 
