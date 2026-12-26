@@ -1277,11 +1277,7 @@ impl PlaybackManager {
                 cmd.args(["-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
                 if let Some(audio) = &selected_audio {
                     cmd.arg("-metadata:s:a:0")
-                        .arg(if audio.language_status == "tagged_english" {
-                            "language=eng"
-                        } else {
-                            "language=und"
-                        });
+                        .arg(format!("language={}", normalize_audio_language(audio.language.as_deref().unwrap_or("und"))));
                 }
                 if copy_video {
                     cmd.args(["-c:v", "copy"]);

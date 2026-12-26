@@ -51,6 +51,38 @@ fn stereo_caps() -> Capabilities {
     }
 }
 
+async fn served(manager: &PlaybackManager, response: &PlaybackResponse, file: &str) -> Vec<u8> {
+    let token = response.url.split('/').nth(3).unwrap();
+    axum::body::to_bytes(manager.serve(&response.id, token, file).await.unwrap().into_body(), 32 * 1024 * 1024)
+        .await.unwrap().to_vec()
+}
+
+async fn rendition(manager: &PlaybackManager, response: &PlaybackResponse, playlist: &str) -> Vec<u8> {
+    let playlist = String::from_utf8(served(manager, response, playlist).await).unwrap();
+    let mut bytes = Vec::new();
+    if let Some(init) = playlist.lines().find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\"").and_then(|s| s.split('"').next())) {
+        bytes.extend(served(manager, response, init).await);
+    }
+    let segment = playlist.lines().find(|line| !line.is_empty() && !line.starts_with('#')).unwrap();
+    bytes.extend(served(manager, response, segment).await);
+    bytes
+}
+
+async fn decoded_tone(ffmpeg: &std::path::Path, path: &std::path::Path, frequency: f64) {
+    let output = timeout(Duration::from_secs(10), Command::new(ffmpeg).kill_on_drop(true)
+        .args(["-v", "error", "-nostdin", "-i"]).arg(path)
+        .args(["-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+        .output()).await.unwrap().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let samples: Vec<_> = output.stdout.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s)).collect();
+    assert!(samples.len() > 4000, "audio must contain decoded samples");
+    let rms = (samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / samples.len() as f64).sqrt();
+    assert!(rms > 100.0, "decoded audio must be audible, RMS={rms}");
+    let crossings = samples.windows(2).filter(|s| s[0] <= 0 && s[1] > 0).count();
+    let actual = crossings as f64 * 8000.0 / samples.len() as f64;
+    assert!((actual - frequency).abs() < 30.0, "selected tone must be {frequency} Hz, got {actual}");
+}
+
 #[tokio::test]
 #[ignore = "requires real FFmpeg/libx264/eac3 and ffprobe; loopback fixtures only"]
 async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
@@ -60,7 +92,7 @@ async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
     tone_source(&ffmpeg, &root.path().join("tone.mp4"), "eac3", "6").await;
     let (base, server) = fixture_server(root.path()).await;
     let manager = PlaybackManager::new(Config {
-        ffmpeg, ffprobe, root: root.path().join("media"), max_sessions: 1, ttl: Duration::from_secs(60),
+        ffmpeg: ffmpeg.clone(), ffprobe: ffprobe.clone(), root: root.path().join("media"), max_sessions: 1, ttl: Duration::from_secs(60),
     });
     let response = manager.start_with_selection(format!("{base}/tone.mp4"), HashMap::new(),
         0.0, Some(stereo_caps()), false, false, None, TrackSelection::default()).await.unwrap();
@@ -68,6 +100,19 @@ async fn stereo_policy_inspects_original_mp4_before_receiver_passthrough() {
     assert_eq!(response.audio_mode, "encode");
     assert_eq!(response.mode, "transcode");
     assert!(response.url.ends_with("/master.m3u8"));
+    let audio = root.path().join("decoded-audio.mp4");
+    tokio::fs::write(&audio, rendition(&manager, &response, "audio.m3u8").await).await.unwrap();
+    let inspected = Command::new(&ffprobe).args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&audio).output().await.unwrap();
+    assert!(inspected.status.success());
+    let facts: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    let stream = &facts["streams"][0];
+    assert_eq!(stream["codec_name"], "aac");
+    assert_eq!(stream["profile"], "LC");
+    assert_eq!(stream["channels"], 2);
+    assert_eq!(stream["sample_rate"], "48000");
+    assert_eq!(stream["tags"]["language"], "ita");
+    decoded_tone(&ffmpeg, &audio, 880.0).await;
     manager.shutdown().await;
     server.abort();
 }
