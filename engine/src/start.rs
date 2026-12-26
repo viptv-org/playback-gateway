@@ -258,6 +258,7 @@ impl PlaybackManager {
             return Err("Invalid browser capability report".into());
         }
         if !force
+            && !caps.stereo_aac
             && scope.is_none()
             && caps.direct_play
             && caps.browser.as_ref().is_some_and(|b| b.inspect_original)
@@ -901,6 +902,7 @@ impl PlaybackManager {
         // Copy audio independently at zero offset. After input-side seeking,
         // decoded audio is required to keep MPEGTS/WebVTT on the same clock.
         let copy_audio = !force_audio
+            && probe.audio_policy_allows_copy(selected_input, &caps)
             && (position == 0.0 || seek_origin.is_some())
             && (probe.compatible_audio_stream(selected_input)
                 || receiver_fmp4

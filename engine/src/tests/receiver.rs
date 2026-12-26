@@ -1,5 +1,29 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stereo_audio_policy_encodes_surround_without_encoding_compatible_video() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = scripted_probe(root.path(), r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"24/1","r_frame_rate":"24/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"sample_rate":"48000"}],"format":{"format_name":"matroska","duration":"10"}}'"#);
+    let mut caps = serde_json::to_value(Capabilities {
+        receiver: Some(Receiver::default()),
+        direct_audio_codecs: Some(names(&["aac", "eac3"])),
+        ..Capabilities::default()
+    }).unwrap();
+    caps["stereo_aac"] = true.into();
+    let prepared = manager.prepare_with_selection(
+        "https://fixture.invalid/source".into(), HashMap::new(), 0.0,
+        Some(serde_json::from_value(caps).unwrap()), false, false, None,
+        TrackSelection::default(),
+    ).await.unwrap();
+    let plan = prepared.plan.as_ref().unwrap();
+    assert_eq!(plan.video_mode, "copy");
+    assert_eq!(plan.audio_mode, "encode");
+    assert_eq!(plan.audio_codec.as_deref(), Some("aac"));
+    drop(prepared);
+    manager.shutdown().await;
+}
+
 fn probe(video: serde_json::Value, audio: serde_json::Value) -> Probe {
     serde_json::from_value(serde_json::json!({
         "streams": [video, audio],

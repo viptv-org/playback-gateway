@@ -47,6 +47,7 @@ pub(super) struct ProbeStream {
     #[serde(default, deserialize_with = "probe_level")]
     pub(super) level: Option<u32>,
     pub(super) channels: Option<u32>,
+    pub(super) sample_rate: Option<String>,
     pub(super) avg_frame_rate: Option<String>,
     pub(super) r_frame_rate: Option<String>,
     pub(super) color_transfer: Option<String>,
@@ -628,5 +629,16 @@ impl Probe {
                     .channels
                     .is_some_and(|channels| channels > 0 && channels <= 2)
         })
+    }
+    pub(super) fn audio_policy_allows_copy(
+        &self,
+        audio: Option<&ProbeStream>,
+        caps: &Capabilities,
+    ) -> bool {
+        !caps.stereo_aac
+            || self.compatible_audio_stream(audio)
+                && audio.is_none_or(|stream| {
+                    matches!(stream.sample_rate.as_deref(), Some("32000" | "44100" | "48000"))
+                })
     }
 }
