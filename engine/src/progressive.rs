@@ -57,6 +57,7 @@ pub(super) fn container(
     live: bool,
 ) -> Option<Container> {
     if !live
+        || !probe.audio_policy_allows_copy(audio, caps)
         || selection.subtitle_track_index.is_some()
         || selection.preferred_subtitle_language.is_some()
         || ingest::replay_indices(probe).is_none()

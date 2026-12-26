@@ -89,6 +89,9 @@ pub(super) fn direct_format(
     audio: Option<&ProbeStream>,
     selection: &TrackSelection,
 ) -> Option<&'static str> {
+    if !probe.audio_policy_allows_copy(audio, caps) {
+        return None;
+    }
     // NativeMp4 hands over the file untouched and would drop embedded text subtitles.
     if selection.required_audio_index.is_some()
         || selection.subtitle_track_index.is_some()
