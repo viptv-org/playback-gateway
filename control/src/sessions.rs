@@ -64,7 +64,6 @@ struct Job {
     idle_since: Option<u64>,
     viewers: BTreeSet<String>,
     reservations: BTreeSet<String>,
-    initial_request: [u8; 32],
     plan: ExecutionPlan,
     live: bool,
 }
@@ -112,6 +111,7 @@ pub enum Failure {
     SourceUnavailable,
     SourceConnectionLimit,
     UnsupportedMedia,
+    InputCapacity,
     OutputCapacity,
     ProcessingFailed,
     StartupTimeout,
@@ -122,6 +122,7 @@ impl Failure {
             Self::SourceUnavailable => "source_unavailable",
             Self::SourceConnectionLimit => "source_connection_limit",
             Self::UnsupportedMedia => "unsupported_media",
+            Self::InputCapacity => "input_capacity",
             Self::OutputCapacity => "output_capacity",
             Self::ProcessingFailed => "processing_failed",
             Self::StartupTimeout => "startup_timeout",
@@ -132,6 +133,7 @@ impl Failure {
             Self::SourceUnavailable,
             Self::SourceConnectionLimit,
             Self::UnsupportedMedia,
+            Self::InputCapacity,
             Self::OutputCapacity,
             Self::ProcessingFailed,
             Self::StartupTimeout,
@@ -375,10 +377,19 @@ impl Sessions {
         request: &CreateSession,
         now: u64,
     ) -> bool {
-        matches!(
-            self.check_source_admission(principal, request, now),
-            Err("input_capacity" | "output_capacity")
-        ) && self.stop_idle_vod(principal, true, false)
+        !self.reclaim_for_source(principal, request, now).is_empty()
+    }
+
+    pub(crate) fn reclaim_for_source(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        now: u64,
+    ) -> Vec<String> {
+        match self.check_source_admission(principal, request, now) {
+            Err("input_capacity" | "output_capacity") => self.stop_idle_vod(principal, true, false),
+            _ => Vec::new(),
+        }
     }
 
     pub(crate) fn reclaim_for_output(
@@ -389,9 +400,9 @@ impl Sessions {
         now: u64,
         pending_id: Option<&str>,
         activating: bool,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Vec<String>, &'static str> {
         if !self.jobs.values().any(Job::idle_vod) {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         // A pending inspection already holds the slot that this viewer will take.
         let pending = pending_id.and_then(|id| self.preparing.remove_entry(id));
@@ -400,15 +411,22 @@ impl Sessions {
             self.preparing.insert(id, record);
         }
         let admission = admission?;
-        Ok(admission.refusal().is_some()
-            && self.stop_idle_vod(
-                principal,
-                admission.key_refusal.is_some(),
-                admission.encoder_full,
-            ))
+        if admission.refusal().is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self.stop_idle_vod(
+            principal,
+            admission.key_refusal.is_some(),
+            admission.encoder_full,
+        ))
     }
 
-    fn stop_idle_vod(&mut self, principal: &Principal, key_full: bool, encoder_full: bool) -> bool {
+    fn stop_idle_vod(
+        &mut self,
+        principal: &Principal,
+        key_full: bool,
+        encoder_full: bool,
+    ) -> Vec<String> {
         let owned = |job: &Job| job.reservations.contains(&principal.key.id);
         let mut idle: Vec<_> = self
             .jobs
@@ -420,16 +438,19 @@ impl Sessions {
             .iter()
             .position(|job| !encoder_full || job.encodes_video())
         else {
-            return false;
+            return Vec::new();
         };
+        let mut retired = Vec::new();
         if key_full && !owned(idle[index]) {
             let Some(own) = idle.iter_mut().find(|job| owned(job)) else {
-                return false;
+                return Vec::new();
             };
             own.state = JobState::Stopping;
+            retired.push(own.id.clone());
         }
         idle[index].state = JobState::Stopping;
-        true
+        retired.push(idle[index].id.clone());
+        retired
     }
     /// Resolve idempotent retries before performing any source network I/O.
     pub fn replay(
@@ -483,14 +504,19 @@ impl Sessions {
             return Ok(None);
         }
         let digest = request_digest(request)?;
-        let Some(job) = self.jobs.values().find(|job| {
-            job.state == JobState::Ready
-                && job.initial_request == digest
-                && job.reservations.contains(&principal.key.id)
-                && job
-                    .idle_since
-                    .is_none_or(|at| now.saturating_sub(at) < self.idle_grace)
-        }) else {
+        let Some(job) = self
+            .viewers
+            .values()
+            .filter(|viewer| viewer.owner == principal.key.id && viewer.request_hash == digest)
+            .filter_map(|viewer| self.jobs.get(&viewer.view.job_id))
+            .find(|job| {
+                job.state == JobState::Ready
+                    && job.reservations.contains(&principal.key.id)
+                    && job
+                        .idle_since
+                        .is_none_or(|at| now.saturating_sub(at) < self.idle_grace)
+            })
+        else {
             return Ok(None);
         };
         let plan = job.plan.clone();
@@ -736,7 +762,6 @@ impl Sessions {
             idle_since: None,
             viewers: BTreeSet::new(),
             reservations: BTreeSet::new(),
-            initial_request: request_hash,
             plan: plan.clone(),
             live: request.input.live,
         });
@@ -2350,14 +2375,16 @@ mod tests {
             .unwrap();
         assert!(sessions.ready(&encoder.viewer.job_id, 1));
         vod.input.url.push_str("/new");
-        assert!(!sessions
+        assert!(sessions
             .reclaim_for_output(&owner, &vod, &encoding, 2, None, false)
-            .unwrap());
+            .unwrap()
+            .is_empty());
         assert!(sessions.stopping_jobs().is_empty());
         sessions.release(&other, &encoder.viewer.id, 3).unwrap();
-        assert!(sessions
+        assert!(!sessions
             .reclaim_for_output(&owner, &vod, &encoding, 4, None, false)
-            .unwrap());
+            .unwrap()
+            .is_empty());
         assert_eq!(
             sessions.stopping_jobs(),
             vec![encoder.viewer.job_id.clone()]
@@ -2390,16 +2417,18 @@ mod tests {
                 .unwrap_err(),
             "output_capacity"
         );
-        assert!(!sessions
+        assert!(sessions
             .reclaim_for_output(&owner, &req, &plan(), 0, None, false)
-            .unwrap());
+            .unwrap()
+            .is_empty());
         assert!(sessions.ready(&first.viewer.job_id, 0));
         assert!(sessions.ready(&second.viewer.job_id, 0));
         sessions.release(&other, &first.viewer.id, 1).unwrap();
         sessions.release(&owner, &second.viewer.id, 2).unwrap();
-        assert!(sessions
+        assert!(!sessions
             .reclaim_for_output(&owner, &req, &plan(), 3, None, false)
-            .unwrap());
+            .unwrap()
+            .is_empty());
         assert_eq!(sessions.stopping_jobs(), vec![second.viewer.job_id.clone()]);
         assert_eq!(
             sessions
@@ -2414,9 +2443,10 @@ mod tests {
         assert!(replacement.start_job);
         assert_eq!(sessions.job_count(), 2);
         req.input.url.push_str("/another");
-        assert!(sessions
+        assert!(!sessions
             .reclaim_for_output(&owner, &req, &plan(), 5, None, false)
-            .unwrap());
+            .unwrap()
+            .is_empty());
         assert_eq!(sessions.stopping_jobs(), vec![first.viewer.job_id]);
     }
 
@@ -2429,9 +2459,10 @@ mod tests {
         assert!(sessions.ready(&live.viewer.job_id, 0));
         sessions.release(&owner, &live.viewer.id, 1).unwrap();
         req.input.live = false;
-        assert!(!sessions
+        assert!(sessions
             .reclaim_for_output(&owner, &req, &plan(), 2, None, false)
-            .unwrap());
+            .unwrap()
+            .is_empty());
         assert!(sessions.stopping_jobs().is_empty());
     }
 

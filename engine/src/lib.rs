@@ -143,11 +143,10 @@ use url::Url;
 #[cfg(feature = "media")]
 use uuid::Uuid;
 
-/// Session-capacity message that controls wire behavior: the server maps it to
-/// a 503 so clients do not retry a full ladder. Defined here because the
-/// engine's error type is a plain string.
 #[cfg(feature = "media")]
 pub const MSG_PLAYBACK_CAPACITY: &str = "Playback capacity reached";
+#[cfg(feature = "media")]
+pub const MSG_INGEST_CAPACITY: &str = "Live ingest capacity reached";
 /// Copied-HLS GOP growth message that controls wire behavior: the control plane
 /// maps it to HTTP 406 so clients escalate seamlessly to compatible delivery
 /// at the current playback position instead of failing with 502.

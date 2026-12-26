@@ -362,11 +362,16 @@ impl Workers {
         {
             return Err("source_preparation_cancelled");
         }
-        let cached = self
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_unavailable")?
-            .rejoin_vod(principal, request, idempotency, now, adopt.as_deref())?;
+        let cached = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_unavailable")?;
+            if adopt.is_none() && sessions.available(principal, now).viewers == 0 {
+                return Err("viewer_capacity");
+            }
+            sessions.rejoin_vod(principal, request, idempotency, now, adopt.as_deref())?
+        };
         if let Some(reservation) = cached {
             return Ok(self.joined(reservation, now).await);
         }
@@ -429,10 +434,8 @@ impl Workers {
                 .sessions
                 .lock()
                 .map_err(|_| "session_store_unavailable")?
-                .reclaim_idle_vod_for_capacity(principal, request, now);
-            if reclaimed {
-                let _ = self.reap(now).await;
-            }
+                .reclaim_for_source(principal, request, now);
+            self.release_reclaimed(reclaimed).await;
             let id = self
                 .sessions
                 .lock()
@@ -581,7 +584,7 @@ impl Workers {
         .await
         .map_err(|_| "startup_timeout")?
         .map_err(|error| {
-            if error == playback_engine::MSG_PLAYBACK_CAPACITY {
+            if error == playback_engine::MSG_PLAYBACK_CAPACITY || error == playback_engine::MSG_INGEST_CAPACITY {
                 return "input_capacity";
             }
             tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
@@ -622,10 +625,8 @@ impl Workers {
                 pending.as_ref().map(|pending| pending.id.as_str()),
                 adopt.is_some(),
             )?;
-        if reclaimed {
-            if let Err(error) = self.reap(timestamp).await {
-                tracing::warn!(error, "Output cleanup still pending");
-            }
+        if !reclaimed.is_empty() {
+            self.release_reclaimed(reclaimed).await;
             self.require_active(principal, timestamp).await?;
         }
         let reservation = {
@@ -721,11 +722,18 @@ impl Workers {
                 operation.finish(service_telemetry::Outcome::Success);
                 response
             }
-            Ok(Err(reason)) if reason == playback_engine::MSG_PLAYBACK_CAPACITY => {
+            Ok(Err(reason))
+                if reason == playback_engine::MSG_PLAYBACK_CAPACITY
+                    || reason == playback_engine::MSG_INGEST_CAPACITY =>
+            {
                 operation.finish(service_telemetry::Outcome::Failed(
                     service_telemetry::Failure::Capacity,
                 ));
-                guard.failure = Failure::OutputCapacity;
+                guard.failure = if reason == playback_engine::MSG_INGEST_CAPACITY {
+                    Failure::InputCapacity
+                } else {
+                    Failure::OutputCapacity
+                };
                 return Err(guard.failure.code());
             }
             Ok(Err(_)) => {
@@ -1081,6 +1089,26 @@ impl Workers {
             sessions.reap(now, &in_flight);
             sessions.stopping_jobs()
         };
+        let outputs = self.finish_stops(jobs, &in_flight).await;
+        let sources = self.sources.reap().await;
+        outputs.and(sources)
+    }
+
+    async fn release_reclaimed(&self, jobs: Vec<String>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let _reaper = self.reaper.lock().await;
+        if let Err(error) = self.finish_stops(jobs, &BTreeSet::new()).await {
+            tracing::warn!(error, "Output cleanup still pending");
+        }
+    }
+
+    async fn finish_stops(
+        &self,
+        jobs: Vec<String>,
+        in_flight: &BTreeSet<String>,
+    ) -> Result<(), &'static str> {
         let mut first_error: Option<&'static str> = None;
         for job in jobs {
             if in_flight.contains(&job) {
@@ -1157,9 +1185,6 @@ impl Workers {
                 .lock()
                 .map_err(|_| "session_store_unavailable")?
                 .remove(&job);
-        }
-        if let Err(error) = self.sources.reap().await {
-            first_error.get_or_insert(error);
         }
         match first_error {
             Some(error) => Err(error),
@@ -3376,6 +3401,43 @@ pub(crate) mod tests {
             std::fs::read(root.path().join("encoder.probes")).unwrap(),
             b"x"
         );
+        vod.position_seconds = 4.4;
+        let nearby = workers.create(&p, &vod, "nearby", 9).await.unwrap();
+        assert_eq!(nearby.job_id, sought.job_id);
+        let repeat = workers.create(&p, &vod, "nearby-again", 10).await.unwrap();
+        assert_eq!(repeat.job_id, sought.job_id);
+        assert_eq!(
+            std::fs::read(root.path().join("encoder.probes")).unwrap(),
+            b"xx"
+        );
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn global_output_pressure_rejects_a_live_viewer_before_reclaiming_vod() {
+        let (_root, workers, mut p) = fixture_with_outputs(false, 2).await;
+        p.key.spec.quotas.inputs = 2;
+        p.key.spec.quotas.viewers = 1;
+        let mut vod = request(640);
+        vod.input.live = false;
+        let idle = workers.create(&p, &vod, "idle", 0).await.unwrap();
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .release(&p, &idle.id, 1)
+            .unwrap();
+        vod.input.url.push_str("/active");
+        let playing = workers.create(&p, &vod, "playing", 2).await.unwrap();
+        assert_eq!(
+            workers
+                .create(&p, &request(640), "live", 3)
+                .await
+                .unwrap_err(),
+            "viewer_capacity"
+        );
+        assert_eq!(workers.sessions.lock().unwrap().job_count(), 2);
+        assert_ne!(idle.job_id, playing.job_id);
         workers.shutdown().await;
     }
 
@@ -4086,6 +4148,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
 
     struct FakeEngine {
         stop_hang: Arc<Mutex<std::collections::HashSet<String>>>,
+        engine: Arc<PlaybackManager>,
     }
 
     impl super::EngineTeardown for FakeEngine {
@@ -4094,11 +4157,12 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             id: &str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
             let hang = self.stop_hang.lock().unwrap().contains(id);
+            let id = id.to_owned();
             Box::pin(async move {
                 if hang {
                     std::future::pending::<()>().await;
                 }
-                true
+                self.engine.stop(&id).await
             })
         }
         fn settle_cancelled_inputs(
@@ -4171,6 +4235,7 @@ exec sleep 30
         let stop_hang = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let teardown = Arc::new(FakeEngine {
             stop_hang: stop_hang.clone(),
+            engine: engine.clone(),
         });
         let workers = Arc::new(
             Workers::new_with_teardown(engine, teardown, credentials, NetworkPolicy::default())
@@ -4178,6 +4243,37 @@ exec sleep 30
                 .unwrap(),
         );
         (root, workers, principal, stop_hang)
+    }
+
+    #[tokio::test]
+    async fn global_output_pressure_leaves_an_unrelated_stuck_stop_to_the_reaper() {
+        let (_root, workers, mut principal, hang) = fixture_with_fake_teardown(2).await;
+        principal.key.spec.quotas.inputs = 4;
+        principal.key.spec.quotas.outputs = 4;
+        let mut vod = request(640);
+        vod.input.live = false;
+        let stuck = workers.create(&principal, &vod, "stuck", 0).await.unwrap();
+        vod.input.url.push_str("/idle");
+        let idle = workers.create(&principal, &vod, "idle", 0).await.unwrap();
+        hang.lock()
+            .unwrap()
+            .insert(workers.active.lock().unwrap()[&stuck.job_id].id.clone());
+        {
+            let mut sessions = workers.sessions.lock().unwrap();
+            sessions.fail(&stuck.job_id, Failure::ProcessingFailed, 1);
+            sessions.release(&principal, &idle.id, 1).unwrap();
+        }
+        workers.limit_start_budget(Duration::from_secs(3));
+        vod.input.url.push_str("/replacement");
+        let started = tokio::time::timeout(
+            Duration::from_secs(3),
+            workers.create(&principal, &vod, "replacement", 2),
+        )
+        .await;
+        hang.lock().unwrap().clear();
+        assert_eq!(started.unwrap().unwrap().status, Status::Ready);
+        assert_eq!(workers.pending_teardowns(), 1);
+        workers.shutdown().await;
     }
 
     #[tokio::test]
