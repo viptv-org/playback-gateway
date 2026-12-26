@@ -64,8 +64,20 @@ struct Job {
     idle_since: Option<u64>,
     viewers: BTreeSet<String>,
     reservations: BTreeSet<String>,
-    encodes_video: bool,
+    plan: ExecutionPlan,
     live: bool,
+}
+impl Job {
+    fn encodes_video(&self) -> bool {
+        self.plan.video_mode == "encode"
+    }
+
+    fn idle_vod(&self) -> bool {
+        !self.live
+            && self.state == JobState::Ready
+            && self.viewers.is_empty()
+            && self.idle_since.is_some()
+    }
 }
 struct OwnedViewer {
     view: Viewer,
@@ -99,6 +111,8 @@ pub enum Failure {
     SourceUnavailable,
     SourceConnectionLimit,
     UnsupportedMedia,
+    InputCapacity,
+    OutputCapacity,
     ProcessingFailed,
     StartupTimeout,
 }
@@ -108,6 +122,8 @@ impl Failure {
             Self::SourceUnavailable => "source_unavailable",
             Self::SourceConnectionLimit => "source_connection_limit",
             Self::UnsupportedMedia => "unsupported_media",
+            Self::InputCapacity => "input_capacity",
+            Self::OutputCapacity => "output_capacity",
             Self::ProcessingFailed => "processing_failed",
             Self::StartupTimeout => "startup_timeout",
         }
@@ -117,11 +133,30 @@ impl Failure {
             Self::SourceUnavailable,
             Self::SourceConnectionLimit,
             Self::UnsupportedMedia,
+            Self::InputCapacity,
+            Self::OutputCapacity,
             Self::ProcessingFailed,
             Self::StartupTimeout,
         ]
         .into_iter()
         .find(|failure| failure.code() == code)
+    }
+}
+
+struct OutputAdmission {
+    input: String,
+    fingerprint: String,
+    request_hash: [u8; 32],
+    key_refusal: Option<&'static str>,
+    full: bool,
+    encoder_full: bool,
+}
+
+impl OutputAdmission {
+    fn refusal(&self) -> Option<&'static str> {
+        self.key_refusal
+            .or(self.encoder_full.then_some("encoder_capacity"))
+            .or(self.full.then_some("output_capacity"))
     }
 }
 
@@ -131,6 +166,7 @@ pub struct Sessions {
     preparing: BTreeMap<String, PendingSource>,
     idle_grace: u64,
     max_records: usize,
+    max_outputs: usize,
     max_video_encodes: Option<usize>,
 }
 struct PendingSource {
@@ -146,17 +182,25 @@ impl Default for Sessions {
             preparing: BTreeMap::new(),
             idle_grace: IDLE_GRACE_SECONDS,
             max_records: 16384,
+            max_outputs: usize::MAX,
             max_video_encodes: None,
         }
     }
 }
 impl Sessions {
+    pub(crate) fn with_output_limit(max_outputs: usize) -> Self {
+        Self {
+            max_outputs,
+            ..Self::default()
+        }
+    }
+
     pub fn limit_video_encodes(&mut self, limit: Option<usize>) {
         self.max_video_encodes = limit;
     }
     fn encoders_full(&self) -> bool {
         self.max_video_encodes.is_some_and(|limit| {
-            self.jobs.values().filter(|job| job.encodes_video).count() >= limit
+            self.jobs.values().filter(|job| job.encodes_video()).count() >= limit
         })
     }
     /// Reject a new opt-in transport before it allocates cache or contacts peers.
@@ -202,10 +246,7 @@ impl Sessions {
             PendingSource {
                 owner: principal.key.id.clone(),
                 source: source_identity(request),
-                request: hash(
-                    &serde_json::to_string(&(request, request.client_frame_ack))
-                        .map_err(|_| "invalid_request")?,
-                ),
+                request: request_digest(request)?,
             },
         );
         Ok(id)
@@ -330,99 +371,86 @@ impl Sessions {
         }
         reclaimed
     }
-    /// Reclaim the oldest 0-viewer idle-grace VOD job(s) when per-key input or
-    /// output capacity is exhausted, preserving normal idle-grace rejoin whenever
-    /// capacity is available.
     pub fn reclaim_idle_vod_for_capacity(
         &mut self,
         principal: &Principal,
         request: &CreateSession,
         now: u64,
     ) -> bool {
-        self.reclaim_idle_vod_for_capacity_excluding(principal, request, now, None)
+        !self.reclaim_for_source(principal, request, now).is_empty()
     }
-    pub(crate) fn reclaim_idle_vod_for_capacity_excluding(
+
+    pub(crate) fn reclaim_for_source(
         &mut self,
         principal: &Principal,
         request: &CreateSession,
         now: u64,
-        exclude_pending: Option<&str>,
-    ) -> bool {
-        let excluded = exclude_pending.and_then(|id| self.preparing.remove_entry(id));
-        let available = self.available(principal, now);
-        let (pending_inputs, pending_outputs, _) = self.pending_counts(principal);
-        if let Some((id, pending)) = excluded {
-            self.preparing.insert(id, pending);
+    ) -> Vec<String> {
+        match self.check_source_admission(principal, request, now) {
+            Err("input_capacity" | "output_capacity") => self.stop_idle_vod(principal, true, false),
+            _ => Vec::new(),
         }
-        if available.inputs > 0 && available.outputs > 0 {
-            return false;
+    }
+
+    pub(crate) fn reclaim_for_output(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+        now: u64,
+        pending_id: Option<&str>,
+        activating: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        if !self.jobs.values().any(Job::idle_vod) {
+            return Ok(Vec::new());
         }
-        let request_source = source_identity(request);
-        let mut candidates: Vec<(bool, u64, u64, String)> = self
+        // A pending inspection already holds the slot that this viewer will take.
+        let pending = pending_id.and_then(|id| self.preparing.remove_entry(id));
+        let admission = self.output_admission(principal, request, plan, now, activating);
+        if let Some((id, record)) = pending {
+            self.preparing.insert(id, record);
+        }
+        let admission = admission?;
+        if admission.refusal().is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self.stop_idle_vod(
+            principal,
+            admission.key_refusal.is_some(),
+            admission.encoder_full,
+        ))
+    }
+
+    fn stop_idle_vod(
+        &mut self,
+        principal: &Principal,
+        key_full: bool,
+        encoder_full: bool,
+    ) -> Vec<String> {
+        let owned = |job: &Job| job.reservations.contains(&principal.key.id);
+        let mut idle: Vec<_> = self
             .jobs
-            .values()
-            .filter(|job| {
-                !job.live
-                    && job.viewers.is_empty()
-                    && job.idle_since.is_some()
-                    && job.state == JobState::Ready
-                    && job.source != request_source
-            })
-            .map(|job| {
-                (
-                    !job.reservations.contains(&principal.key.id),
-                    job.idle_since.unwrap_or(u64::MAX),
-                    job.created,
-                    job.id.clone(),
-                )
-            })
+            .values_mut()
+            .filter(|job| job.idle_vod())
             .collect();
-        candidates.sort();
-        let mut reclaimed_ids = BTreeSet::new();
-        for (other_owner, _, _, id) in candidates {
-            let remaining: Vec<_> = self
-                .jobs
-                .values()
-                .filter(|job| {
-                    !reclaimed_ids.contains(&job.id) && job.reservations.contains(&principal.key.id)
-                })
-                .collect();
-            let used_inputs = remaining
-                .iter()
-                .map(|job| job.input.as_str())
-                .collect::<BTreeSet<_>>()
-                .len() as u32;
-            let used_outputs = remaining.len() as u32;
-            let proj_inputs = principal
-                .key
-                .spec
-                .quotas
-                .inputs
-                .saturating_sub(used_inputs.saturating_add(pending_inputs));
-            let proj_outputs = principal
-                .key
-                .spec
-                .quotas
-                .outputs
-                .saturating_sub(used_outputs.saturating_add(pending_outputs));
-            if proj_inputs > 0 && proj_outputs > 0 {
-                break;
-            }
-            if other_owner {
-                if reclaimed_ids.is_empty() {
-                    if let Some(job) = self.jobs.get_mut(&id) {
-                        job.state = JobState::Stopping;
-                        reclaimed_ids.insert(id);
-                    }
-                }
-                break;
-            }
-            if let Some(job) = self.jobs.get_mut(&id) {
-                job.state = JobState::Stopping;
-                reclaimed_ids.insert(id);
-            }
+        idle.sort_by_key(|job| (!owned(job), job.idle_since, job.created));
+        let Some(index) = idle
+            .iter()
+            .position(|job| !encoder_full || job.encodes_video())
+        else {
+            return Vec::new();
+        };
+        let mut retired = Vec::new();
+        if key_full && !owned(idle[index]) {
+            let Some(own) = idle.iter_mut().find(|job| owned(job)) else {
+                return Vec::new();
+            };
+            own.state = JobState::Stopping;
+            retired.push(own.id.clone());
         }
-        !reclaimed_ids.is_empty()
+        idle[index].state = JobState::Stopping;
+        retired.push(idle[index].id.clone());
+        retired
     }
     /// Resolve idempotent retries before performing any source network I/O.
     pub fn replay(
@@ -442,10 +470,7 @@ impl Sessions {
         {
             return Err("invalid_idempotency_key");
         }
-        let request_hash = hash(
-            &serde_json::to_string(&(request, request.client_frame_ack))
-                .map_err(|_| "invalid_request")?,
-        );
+        let request_hash = request_digest(request)?;
         let Some(existing) = self
             .viewers
             .values()
@@ -467,6 +492,41 @@ impl Sessions {
         }
         Ok(Some(view))
     }
+    pub(crate) fn rejoin_vod(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        idempotency: &str,
+        now: u64,
+        adopt: Option<&str>,
+    ) -> Result<Option<Reservation>, &'static str> {
+        if request.input.live || request.input.torrent() || request.input.archive() {
+            return Ok(None);
+        }
+        let digest = request_digest(request)?;
+        let Some(job) = self
+            .viewers
+            .values()
+            .filter(|viewer| viewer.owner == principal.key.id && viewer.request_hash == digest)
+            .filter_map(|viewer| self.jobs.get(&viewer.view.job_id))
+            .find(|job| {
+                job.state == JobState::Ready
+                    && job.reservations.contains(&principal.key.id)
+                    && job
+                        .idle_since
+                        .is_none_or(|at| now.saturating_sub(at) < self.idle_grace)
+            })
+        else {
+            return Ok(None);
+        };
+        let plan = job.plan.clone();
+        match adopt {
+            Some(id) => self.activate(principal, id, &plan, None, now),
+            None => self.reserve(principal, request, &plan, idempotency, now),
+        }
+        .map(Some)
+    }
+
     pub fn reserve(
         &mut self,
         principal: &Principal,
@@ -507,8 +567,7 @@ impl Sessions {
         {
             return Err("viewer_capacity");
         }
-        let body = serde_json::to_string(&(request, request.client_frame_ack))
-            .map_err(|_| "invalid_request")?;
+        let request_hash = request_digest(request)?;
         let id = format!("viewer_{}", random_hex(16));
         let view = Viewer {
             id: id.clone(),
@@ -523,7 +582,7 @@ impl Sessions {
                 view: view.clone(),
                 owner: principal.key.id.clone(),
                 request: Some(request.clone()),
-                request_hash: hash(&body),
+                request_hash,
                 client_frame_ack: request.client_frame_ack,
                 namespace: request.namespace.clone(),
                 idempotency: idempotency.into(),
@@ -588,43 +647,28 @@ impl Sessions {
         }
         principal.require(&viewer.namespace, Scope::Create)
     }
-    fn reserve_new(
-        &mut self,
+    fn output_admission(
+        &self,
         principal: &Principal,
         request: &CreateSession,
         plan: &ExecutionPlan,
-        idempotency: &str,
         now: u64,
-        adopt: Option<String>,
-    ) -> Result<Reservation, &'static str> {
+        activating: bool,
+    ) -> Result<OutputAdmission, &'static str> {
         let single = single_consumer(plan);
         if !plan.shareable && !(single && request.input.live) {
             return Err("unsupported_output");
         }
-        let body = serde_json::to_string(&(request, request.client_frame_ack))
-            .map_err(|_| "invalid_request")?;
-        let request_hash = hash(&body);
-        let id = match &adopt {
-            Some(id) => id.clone(),
-            None => {
-                if self.viewers.len() >= self.max_records {
-                    return Err("session_capacity");
-                }
-                let own = self
-                    .viewers
-                    .values()
-                    .filter(|v| {
-                        v.owner == principal.key.id && alive(v.view.status, v.view.expires_at, now)
-                    })
-                    .count();
-                if own + self.pending_counts(principal).2 as usize
-                    >= principal.key.spec.quotas.viewers as usize
-                {
-                    return Err("viewer_capacity");
-                }
-                format!("viewer_{}", random_hex(16))
+        let request_hash = request_digest(request)?;
+        let available = self.available(principal, now);
+        if !activating {
+            if self.viewers.len() >= self.max_records {
+                return Err("session_capacity");
             }
-        };
+            if available.viewers == 0 {
+                return Err("viewer_capacity");
+            }
+        }
         let (input, shared_fingerprint) = job_identity(request, plan)?;
         // A single-consumer output is a distinct job for each viewer; only its
         // input identity (and so the input quota) is shared.
@@ -654,22 +698,56 @@ impl Sessions {
             .preparing
             .values()
             .any(|pending| pending.owner == principal.key.id && pending.request == request_hash);
-        if !own_inputs.contains(input.as_str())
+        let key_refusal = if !own_inputs.contains(input.as_str())
             && (own_inputs.len() >= principal.key.spec.quotas.inputs as usize
-                || (self.available(principal, now).inputs == 0 && !pending_source))
+                || (available.inputs == 0 && !pending_source))
         {
-            return Err("input_capacity");
-        }
-        if !existing.is_some_and(|job| own_jobs.contains(job.id.as_str()))
+            Some("input_capacity")
+        } else if !existing.is_some_and(|job| own_jobs.contains(job.id.as_str()))
             && (own_jobs.len() >= principal.key.spec.quotas.outputs as usize
-                || (self.available(principal, now).outputs == 0 && !pending_output))
+                || (available.outputs == 0 && !pending_output))
         {
-            return Err("output_capacity");
+            Some("output_capacity")
+        } else {
+            None
+        };
+        let full = existing.is_none() && self.jobs.len() >= self.max_outputs;
+        let encoder_full =
+            existing.is_none() && plan.video_mode == "encode" && self.encoders_full();
+        Ok(OutputAdmission {
+            input,
+            fingerprint,
+            request_hash,
+            key_refusal,
+            full,
+            encoder_full,
+        })
+    }
+
+    fn reserve_new(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+        idempotency: &str,
+        now: u64,
+        adopt: Option<String>,
+    ) -> Result<Reservation, &'static str> {
+        let admission = self.output_admission(principal, request, plan, now, adopt.is_some())?;
+        if let Some(code) = admission.refusal() {
+            return Err(code);
         }
-        let encodes_video = plan.video_mode == "encode";
-        if existing.is_none() && encodes_video && self.encoders_full() {
-            return Err("encoder_capacity");
-        }
+        let OutputAdmission {
+            input,
+            fingerprint,
+            request_hash,
+            ..
+        } = admission;
+        let id = adopt.unwrap_or_else(|| format!("viewer_{}", random_hex(16)));
+        let existing = self
+            .jobs
+            .values()
+            .find(|job| job.fingerprint == fingerprint);
         let (job_id, start_job) = existing
             .map(|job| (job.id.clone(), false))
             .unwrap_or_else(|| (format!("job_{}", random_hex(16)), true));
@@ -684,7 +762,7 @@ impl Sessions {
             idle_since: None,
             viewers: BTreeSet::new(),
             reservations: BTreeSet::new(),
-            encodes_video,
+            plan: plan.clone(),
             live: request.input.live,
         });
         let view = Viewer {
@@ -701,7 +779,8 @@ impl Sessions {
         job.viewers.insert(id.clone());
         job.reservations.insert(principal.key.id.clone());
         job.idle_since = None;
-        let keep_fingerprint = (!request.input.live && encodes_video).then(|| job.fingerprint.clone());
+        let keep_fingerprint =
+            (!request.input.live && job.encodes_video()).then(|| job.fingerprint.clone());
         self.viewers.insert(
             id,
             OwnedViewer {
@@ -1003,7 +1082,7 @@ impl Sessions {
             job.viewers.remove(id);
             if job.viewers.is_empty() {
                 job.idle_since = Some(now);
-                stop_detached = !job.live && job.encodes_video && job.state == JobState::Ready;
+                stop_detached = !job.live && job.encodes_video() && job.state == JobState::Ready;
             } else if !job
                 .viewers
                 .iter()
@@ -1016,7 +1095,7 @@ impl Sessions {
             let owner_has_other_vod_encode = self.jobs.values().any(|other| {
                 other.id != job_id
                     && !other.live
-                    && other.encodes_video
+                    && other.encodes_video()
                     && other.state != JobState::Stopping
                     && !other.viewers.is_empty()
                     && other.reservations.contains(&owner)
@@ -1135,7 +1214,7 @@ impl Sessions {
         let mut stopped = false;
         for job in self.jobs.values_mut() {
             if !job.live
-                && job.encodes_video
+                && job.encodes_video()
                 && job.viewers.is_empty()
                 && job.idle_since.is_some()
                 && job.state == JobState::Ready
@@ -1184,6 +1263,12 @@ impl Sessions {
             .into_iter()
             .collect()
     }
+}
+
+fn request_digest(request: &CreateSession) -> Result<[u8; 32], &'static str> {
+    serde_json::to_string(&(request, request.client_frame_ack))
+        .map(|body| hash(&body))
+        .map_err(|_| "invalid_request")
 }
 
 fn job_identity(
@@ -2237,6 +2322,173 @@ mod tests {
             .unwrap();
         assert!(!rejoin_other.start_job);
         assert_eq!(rejoin_other.viewer.job_id, other_encode.viewer.job_id);
+    }
+
+    #[test]
+    fn global_output_pressure_does_not_evict_on_a_viewer_refusal() {
+        let mut owner = principal("owner", "family");
+        owner.key.spec.quotas.viewers = 1;
+        let other = principal("other", "family");
+        let mut sessions = Sessions::with_output_limit(2);
+        let mut vod = request("family");
+        vod.input.live = false;
+        let current = sessions
+            .reserve(&owner, &vod, &plan(), "watching", 0)
+            .unwrap();
+        assert!(sessions.ready(&current.viewer.job_id, 0));
+        vod.input.url.push_str("/other");
+        let idle = sessions.reserve(&other, &vod, &plan(), "idle", 0).unwrap();
+        assert!(sessions.ready(&idle.viewer.job_id, 0));
+        sessions.release(&other, &idle.viewer.id, 1).unwrap();
+        vod.input.url.push_str("/unavailable");
+        assert_eq!(
+            sessions.reclaim_for_output(&owner, &vod, &plan(), 2, None, false),
+            Err("viewer_capacity")
+        );
+        assert_eq!(
+            sessions
+                .reserve(&owner, &vod, &plan(), "another", 2)
+                .unwrap_err(),
+            "viewer_capacity"
+        );
+        assert!(sessions.stopping_jobs().is_empty());
+    }
+
+    #[test]
+    fn global_output_pressure_reclaims_an_encoder_only_when_it_can_make_room() {
+        let owner = principal("owner", "family");
+        let other = principal("other", "family");
+        let mut sessions = Sessions::with_output_limit(2);
+        sessions.limit_video_encodes(Some(1));
+        let mut vod = request("family");
+        vod.input.live = false;
+        let encoding = ExecutionPlan {
+            video_mode: "encode".into(),
+            ..plan()
+        };
+        let copy = sessions.reserve(&owner, &vod, &plan(), "copy", 0).unwrap();
+        assert!(sessions.ready(&copy.viewer.job_id, 0));
+        sessions.release(&owner, &copy.viewer.id, 1).unwrap();
+        vod.input.url.push_str("/other");
+        let encoder = sessions
+            .reserve(&other, &vod, &encoding, "encoder", 1)
+            .unwrap();
+        assert!(sessions.ready(&encoder.viewer.job_id, 1));
+        vod.input.url.push_str("/new");
+        assert!(sessions
+            .reclaim_for_output(&owner, &vod, &encoding, 2, None, false)
+            .unwrap()
+            .is_empty());
+        assert!(sessions.stopping_jobs().is_empty());
+        sessions.release(&other, &encoder.viewer.id, 3).unwrap();
+        assert!(!sessions
+            .reclaim_for_output(&owner, &vod, &encoding, 4, None, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            sessions.stopping_jobs(),
+            vec![encoder.viewer.job_id.clone()]
+        );
+        assert!(sessions.finish_stop(&encoder.viewer.job_id));
+        assert!(
+            sessions
+                .reserve(&owner, &vod, &encoding, "new", 5)
+                .unwrap()
+                .start_job
+        );
+    }
+
+    #[test]
+    fn global_output_pressure_reclaims_one_idle_vod_and_waits_for_teardown() {
+        let owner = principal("owner", "family");
+        let other = principal("other", "family");
+        let mut sessions = Sessions::with_output_limit(2);
+        let mut req = request("family");
+        req.input.live = false;
+        let first = sessions.reserve(&other, &req, &plan(), "first", 0).unwrap();
+        req.input.url.push_str("/second");
+        let second = sessions
+            .reserve(&owner, &req, &plan(), "second", 0)
+            .unwrap();
+        req.input.url.push_str("/different");
+        assert_eq!(
+            sessions
+                .reserve(&owner, &req, &plan(), "different", 0)
+                .unwrap_err(),
+            "output_capacity"
+        );
+        assert!(sessions
+            .reclaim_for_output(&owner, &req, &plan(), 0, None, false)
+            .unwrap()
+            .is_empty());
+        assert!(sessions.ready(&first.viewer.job_id, 0));
+        assert!(sessions.ready(&second.viewer.job_id, 0));
+        sessions.release(&other, &first.viewer.id, 1).unwrap();
+        sessions.release(&owner, &second.viewer.id, 2).unwrap();
+        assert!(!sessions
+            .reclaim_for_output(&owner, &req, &plan(), 3, None, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(sessions.stopping_jobs(), vec![second.viewer.job_id.clone()]);
+        assert_eq!(
+            sessions
+                .reserve(&owner, &req, &plan(), "different", 3)
+                .unwrap_err(),
+            "output_capacity"
+        );
+        assert!(sessions.finish_stop(&second.viewer.job_id));
+        let replacement = sessions
+            .reserve(&owner, &req, &plan(), "different", 4)
+            .unwrap();
+        assert!(replacement.start_job);
+        assert_eq!(sessions.job_count(), 2);
+        req.input.url.push_str("/another");
+        assert!(!sessions
+            .reclaim_for_output(&owner, &req, &plan(), 5, None, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(sessions.stopping_jobs(), vec![first.viewer.job_id]);
+    }
+
+    #[test]
+    fn global_output_pressure_never_reclaims_a_live_output_for_vod() {
+        let owner = principal("owner", "family");
+        let mut sessions = Sessions::with_output_limit(1);
+        let mut req = request("family");
+        let live = sessions.reserve(&owner, &req, &plan(), "live", 0).unwrap();
+        assert!(sessions.ready(&live.viewer.job_id, 0));
+        sessions.release(&owner, &live.viewer.id, 1).unwrap();
+        req.input.live = false;
+        assert!(sessions
+            .reclaim_for_output(&owner, &req, &plan(), 2, None, false)
+            .unwrap()
+            .is_empty());
+        assert!(sessions.stopping_jobs().is_empty());
+    }
+
+    #[test]
+    fn a_keys_input_quota_cannot_evict_another_keys_idle_output() {
+        let mut sessions = Sessions::default();
+        let mut viewer = principal("viewer", "family");
+        viewer.key.spec.quotas.inputs = 1;
+        let other = principal("other", "family");
+        let mut vod = request("family");
+        vod.input.live = false;
+        let playing = sessions
+            .reserve(&viewer, &vod, &plan(), "playing", 0)
+            .unwrap();
+        assert!(sessions.ready(&playing.viewer.job_id, 1));
+        vod.input.url.push_str("/other");
+        let idle = sessions.reserve(&other, &vod, &plan(), "idle", 1).unwrap();
+        assert!(sessions.ready(&idle.viewer.job_id, 2));
+        sessions.release(&other, &idle.viewer.id, 3).unwrap();
+        vod.input.url.push_str("/new");
+        assert!(!sessions.reclaim_idle_vod_for_capacity(&viewer, &vod, 4));
+        assert_eq!(
+            sessions.check_source_admission(&viewer, &vod, 4),
+            Err("input_capacity")
+        );
+        assert!(sessions.stopping_jobs().is_empty());
     }
 
     #[test]

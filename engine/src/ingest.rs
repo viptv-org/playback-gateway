@@ -1082,7 +1082,7 @@ impl PlaybackManager {
             .ingest_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| MSG_PLAYBACK_CAPACITY)?;
+            .map_err(|_| MSG_INGEST_CAPACITY)?;
         let permits = Arc::new(InputPermits {
             _playback: permit.into(),
             _provider: None,
@@ -1411,7 +1411,7 @@ impl PlaybackManager {
             .ingest_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| MSG_PLAYBACK_CAPACITY)?;
+            .map_err(|_| MSG_INGEST_CAPACITY)?;
         let permits = Arc::new(InputPermits {
             _playback: permit.into(),
             _provider: None,

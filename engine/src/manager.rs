@@ -64,6 +64,9 @@ impl PlaybackManager {
     pub fn available_output_slots(&self) -> usize {
         self.slots.available_permits()
     }
+    pub fn output_limit(&self) -> usize {
+        self.config.max_sessions
+    }
     /// Existing capacity/readiness projection, not a reservation or hard bound.
     pub fn media_storage_available(&self) -> bool {
         #[cfg(unix)]
