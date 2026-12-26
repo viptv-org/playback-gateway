@@ -1,9 +1,14 @@
 use super::*;
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use std::{fs::Metadata, future::Future, io::ErrorKind, path::Path};
+use tokio::{fs::File, io::AsyncWriteExt, process::ChildStdin};
 
 pub const MAX_AUDIO_SECONDS: usize = 120;
-const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PLAYLIST_BYTES: usize = 256 * 1024;
+const TS_PACKET_BYTES: u64 = 188;
+const MAX_TRAILING_AUDIO_GAP_US: i64 = 1_000_000;
 
 impl PlaybackManager {
     pub async fn retained_subtitle_activity(
@@ -40,35 +45,7 @@ impl PlaybackManager {
         {
             return Ok(observation_json(frames));
         }
-        let playlist = tokio::fs::read_to_string(dir.join("index.m3u8"))
-            .await
-            .map_err(|_| "retained_vod_audio_unavailable")?;
-        let names = segment_names(&playlist)?;
-        let mut bytes = Vec::new();
-        for name in names {
-            let path = dir.join(name);
-            let meta = tokio::fs::symlink_metadata(&path)
-                .await
-                .map_err(|_| "analysis_gap")?;
-            if !meta.is_file()
-                || meta.len() > 8 * 1024 * 1024
-                || bytes.len() + meta.len() as usize > MAX_INPUT_BYTES
-            {
-                return Err("analysis_byte_budget".into());
-            }
-            let file = tokio::fs::File::open(path)
-                .await
-                .map_err(|_| "analysis_gap")?;
-            let mut segment = Vec::new();
-            file.take(8 * 1024 * 1024 + 1)
-                .read_to_end(&mut segment)
-                .await
-                .map_err(|_| "analysis_gap")?;
-            if segment.len() > 8 * 1024 * 1024 || bytes.len() + segment.len() > MAX_INPUT_BYTES {
-                return Err("analysis_byte_budget".into());
-            }
-            bytes.extend_from_slice(&segment);
-        }
+        let (snapshot, duration_us) = retained_snapshot(&dir).await?;
         let mut probe = Command::new(&self.config.ffprobe);
         probe.args([
             "-v",
@@ -86,7 +63,13 @@ impl PlaybackManager {
             "-i",
             "pipe:0",
         ]);
-        let info = run(probe, &bytes, 16 * 1024, 16 * 1024).await?;
+        let info = run_with_input(
+            probe,
+            |stdin| feed_segments(&snapshot, stdin, true),
+            16 * 1024,
+            16 * 1024,
+        )
+        .await?;
         let info: Value = serde_json::from_slice(&info.0).map_err(|_| "analysis_timestamps")?;
         let origin: f64 = info["format"]["start_time"]
             .as_str()
@@ -94,12 +77,27 @@ impl PlaybackManager {
             .filter(|v: &f64| v.is_finite())
             .ok_or("analysis_timestamps")?;
         let mut decode = Command::new(&self.config.ffmpeg);
-        decode.args(["-hide_banner","-loglevel","info","-nostdin","-threads","1","-filter_threads","1","-protocol_whitelist","pipe","-f","mpegts","-copyts","-i","pipe:0","-map","0:a:0","-vn","-sn","-dn","-af","aformat=sample_fmts=s16:sample_rates=16000:channel_layouts=mono,atrim=duration=120,asetnsamples=n=320:p=0,ashowinfo","-f","s16le","pipe:1"]);
-        let (decisions, log, forwarded) = decode_activity(decode, vad, &bytes).await?;
-        drop(bytes);
+        decode.args(["-hide_banner","-loglevel","info","-xerror","-nostdin","-threads","1","-filter_threads","1","-protocol_whitelist","pipe","-f","mpegts","-copyts","-i","pipe:0","-map","0:a:0","-vn","-sn","-dn","-af","aformat=sample_fmts=s16:sample_rates=16000:channel_layouts=mono,atrim=duration=120,asetnsamples=n=320:p=0,ashowinfo","-f","s16le","pipe:1"]);
+        let (decisions, log, forwarded) =
+            decode_activity(decode, vad, |stdin| feed_segments(&snapshot, stdin, false)).await?;
+        for segment in &snapshot {
+            let current = tokio::fs::symlink_metadata(&segment.path)
+                .await
+                .map_err(|_| "analysis_gap")?;
+            if !same_file(&segment.metadata, &current) {
+                return Err("analysis_gap".into());
+            }
+        }
         let frames = String::from_utf8(log).map_err(|_| "analysis_timestamps")?;
         let times = frame_times(&frames, origin)?;
-        if times.len() != decisions.len() || times.len() < 1000 || times.len() != forwarded {
+        let covers_end = times
+            .last()
+            .is_some_and(|time| *time >= duration_us - MAX_TRAILING_AUDIO_GAP_US - 20_000);
+        if times.len() != decisions.len()
+            || times.len() < 1000
+            || times.len() != forwarded
+            || !covers_end
+        {
             return Err("analysis_incomplete".into());
         }
         let frames = times
@@ -118,11 +116,128 @@ impl PlaybackManager {
     }
 }
 
+struct RetainedSegment {
+    path: PathBuf,
+    metadata: Metadata,
+}
+
+fn same_file(expected: &Metadata, current: &Metadata) -> bool {
+    if !current.is_file() || current.len() != expected.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        expected.dev() == current.dev()
+            && expected.ino() == current.ino()
+            && expected.mtime() == current.mtime()
+            && expected.mtime_nsec() == current.mtime_nsec()
+            && expected.ctime() == current.ctime()
+            && expected.ctime_nsec() == current.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        expected
+            .modified()
+            .ok()
+            .zip(expected.created().ok())
+            .is_some_and(|(modified, created)| {
+                current.modified().ok() == Some(modified) && current.created().ok() == Some(created)
+            })
+    }
+}
+
+async fn open_retained_file(path: &Path, expected: &Metadata) -> Result<File, &'static str> {
+    if !expected.is_file() {
+        return Err("analysis_gap");
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path).await.map_err(|_| "analysis_gap")?;
+    let current = file.metadata().await.map_err(|_| "analysis_gap")?;
+    if !same_file(expected, &current) {
+        return Err("analysis_gap");
+    }
+    Ok(file)
+}
+
+async fn retained_snapshot(dir: &Path) -> Result<(Vec<RetainedSegment>, i64), String> {
+    let path = dir.join("index.m3u8");
+    let metadata = tokio::fs::symlink_metadata(&path)
+        .await
+        .map_err(|_| "retained_vod_audio_unavailable")?;
+    let mut file = open_retained_file(&path, &metadata).await?;
+    let playlist = probe_output(&mut file, MAX_PLAYLIST_BYTES)
+        .await
+        .map_err(|_| "analysis_timeline_unavailable")?;
+    let current = file.metadata().await.map_err(|_| "analysis_gap")?;
+    if playlist.len() as u64 != metadata.len() || !same_file(&metadata, &current) {
+        return Err("analysis_gap".into());
+    }
+    let playlist = std::str::from_utf8(&playlist).map_err(|_| "analysis_timeline_unavailable")?;
+    let (names, duration) = segment_window(playlist)?;
+    let mut total = 0;
+    let mut snapshot = Vec::with_capacity(names.len());
+    for name in names {
+        let path = dir.join(name);
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| "analysis_gap")?;
+        if !metadata.is_file() {
+            return Err("analysis_gap".into());
+        }
+        if metadata.len() > MAX_SEGMENT_BYTES || total + metadata.len() > MAX_INPUT_BYTES {
+            return Err("analysis_byte_budget".into());
+        }
+        if metadata.len() == 0 || metadata.len() % TS_PACKET_BYTES != 0 {
+            return Err("analysis_gap".into());
+        }
+        total += metadata.len();
+        snapshot.push(RetainedSegment { path, metadata });
+    }
+    Ok((snapshot, (duration * 1_000_000.0).round() as i64))
+}
+
+async fn feed_segments(
+    snapshot: &[RetainedSegment],
+    mut stdin: ChildStdin,
+    allow_early_close: bool,
+) -> Result<(), String> {
+    let mut buffer = [0u8; 32 * 1024];
+    for segment in snapshot {
+        let mut file = open_retained_file(&segment.path, &segment.metadata).await?;
+        let mut remaining = segment.metadata.len() as usize;
+        while remaining > 0 {
+            let count = remaining.min(buffer.len());
+            file.read_exact(&mut buffer[..count])
+                .await
+                .map_err(|_| "analysis_gap")?;
+            if let Err(error) = stdin.write_all(&buffer[..count]).await {
+                return if error.kind() == ErrorKind::BrokenPipe && allow_early_close {
+                    Ok(())
+                } else {
+                    Err("analysis_incomplete".into())
+                };
+            }
+            remaining -= count;
+        }
+        if !same_file(
+            &segment.metadata,
+            &file.metadata().await.map_err(|_| "analysis_gap")?,
+        ) {
+            return Err("analysis_gap".into());
+        }
+    }
+    Ok(())
+}
+
 fn observation_json(frames: &[(i64, bool)]) -> Value {
     json!(frames.iter().map(|(time, speech)| json!({"startUs":time,"endUs":time + 20_000,"activity":if *speech {"speech"} else {"silence"}})).collect::<Vec<_>>())
 }
-fn segment_names(playlist: &str) -> Result<Vec<&str>, String> {
-    if playlist.len() > 256 * 1024
+fn segment_window(playlist: &str) -> Result<(Vec<&str>, f64), String> {
+    if playlist.len() > MAX_PLAYLIST_BYTES
         || playlist.contains("#EXT-X-DISCONTINUITY")
         || playlist.contains("#EXT-X-MAP")
         || playlist.contains("#EXT-X-KEY")
@@ -144,17 +259,18 @@ fn segment_names(playlist: &str) -> Result<Vec<&str>, String> {
             if index != Some(names.len() as u64) {
                 return Err("analysis_gap".into());
             }
-            duration += pending.take().ok_or("analysis_timestamps")?;
-            if duration > MAX_AUDIO_SECONDS as f64 {
+            let next = pending.take().ok_or("analysis_timestamps")?;
+            if duration + next > MAX_AUDIO_SECONDS as f64 {
                 break;
             }
+            duration += next;
             names.push(line);
         }
     }
     if duration < 62.0 || names.is_empty() || names.len() > 120 {
         return Err("analysis_observing".into());
     }
-    Ok(names)
+    Ok((names, duration))
 }
 fn frame_times(log: &str, origin: f64) -> Result<Vec<i64>, String> {
     let mut times = Vec::new();
@@ -186,10 +302,10 @@ fn frame_times(log: &str, origin: f64) -> Result<Vec<i64>, String> {
     }
     Ok(times)
 }
-async fn decode_activity(
+async fn decode_activity<F: Future<Output = Result<(), String>>>(
     mut command: Command,
-    vad: &std::path::Path,
-    input: &[u8],
+    vad: &Path,
+    write_input: impl FnOnce(ChildStdin) -> F,
 ) -> Result<(Vec<u8>, Vec<u8>, usize), String> {
     contain_media_process(&mut command);
     let mut decoder = command
@@ -215,7 +331,7 @@ async fn decode_activity(
             return Err("analysis_worker_unavailable".into());
         }
     };
-    let mut source = decoder.stdin.take().unwrap();
+    let source = decoder.stdin.take().unwrap();
     let mut pcm = decoder.stdout.take().unwrap();
     let decode_log = decoder.stderr.take().unwrap();
     let mut feed = classifier.stdin.take().unwrap();
@@ -238,7 +354,7 @@ async fn decode_activity(
                 let complete = available / 640 * 640;
                 frames += complete / 640;
                 if frames > 6000 {
-                    return Err("analysis_frame_budget");
+                    return Err("analysis_frame_budget".into());
                 }
                 feed.write_all(&buffer[..complete])
                     .await
@@ -247,30 +363,18 @@ async fn decode_activity(
                 retained = available - complete;
             }
             drop(feed);
-            Ok::<_, &str>(frames)
+            Ok::<_, String>(frames)
         };
-        let (_, forwarded, log, out, err, decoded, classified) = tokio::join!(
-            async {
-                let _ = source.write_all(input).await;
-                drop(source);
-            },
+        let ((), frames, log, decisions, _, (), ()) = tokio::try_join!(
+            write_input(source),
             forward,
-            probe_output(decode_log, 2 * 1024 * 1024),
-            probe_output(decisions, 8192),
-            probe_output(errors, 16 * 1024),
-            decoder.wait(),
-            classifier.wait()
-        );
-        if !decoded.is_ok_and(|s| s.success()) || !classified.is_ok_and(|s| s.success()) {
-            return Err("analysis_worker_failed".into());
-        }
-        let frames = forwarded.map_err(str::to_owned)?;
-        let _ = err.map_err(|_| "analysis_output_budget")?;
-        Ok((
-            out.map_err(|_| "analysis_output_budget")?,
-            log.map_err(|_| "analysis_output_budget")?,
-            frames,
-        ))
+            worker_output(decode_log, 2 * 1024 * 1024),
+            worker_output(decisions, 8192),
+            worker_output(errors, 16 * 1024),
+            worker_status(&mut decoder),
+            worker_status(&mut classifier)
+        )?;
+        Ok((decisions, log, frames))
     })
     .await
     .unwrap_or_else(|_| Err("analysis_timeout".into()));
@@ -284,8 +388,43 @@ async fn decode_activity(
 }
 
 pub async fn run(
-    mut command: Command,
+    command: Command,
     input: &[u8],
+    max_out: usize,
+    max_error: usize,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    run_with_input(
+        command,
+        |mut stdin| async move {
+            let _ = stdin.write_all(input).await;
+            Ok(())
+        },
+        max_out,
+        max_error,
+    )
+    .await
+}
+
+async fn worker_output(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    probe_output(reader, limit)
+        .await
+        .map_err(|_| "analysis_output_budget".into())
+}
+
+async fn worker_status(child: &mut tokio::process::Child) -> Result<(), String> {
+    if child.wait().await.is_ok_and(|status| status.success()) {
+        Ok(())
+    } else {
+        Err("analysis_worker_failed".into())
+    }
+}
+
+async fn run_with_input<F: Future<Output = Result<(), String>>>(
+    mut command: Command,
+    write_input: impl FnOnce(ChildStdin) -> F,
     max_out: usize,
     max_error: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -297,27 +436,17 @@ pub async fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "analysis_worker_unavailable")?;
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let result = timeout(Duration::from_secs(15), async {
-        let (write, out, err, status) = tokio::join!(
-            async {
-                let _ = stdin.write_all(input).await;
-                drop(stdin);
-            },
-            probe_output(stdout, max_out),
-            probe_output(stderr, max_error),
-            child.wait()
-        );
-        let _ = write;
-        if !status.is_ok_and(|s| s.success()) {
-            return Err("analysis_worker_failed".into());
-        }
-        Ok((
-            out.map_err(|_| "analysis_output_budget")?,
-            err.map_err(|_| "analysis_output_budget")?,
-        ))
+        let ((), out, err, ()) = tokio::try_join!(
+            write_input(stdin),
+            worker_output(stdout, max_out),
+            worker_output(stderr, max_error),
+            worker_status(&mut child)
+        )?;
+        Ok((out, err))
     })
     .await
     .unwrap_or_else(|_| Err("analysis_timeout".into()));
@@ -338,12 +467,14 @@ mod tests {
             "#EXTM3U\n#EXT-X-DISCONTINUITY\n",
             "#EXTM3U\n#EXTINF:2,\nsegment-000000000.ts",
         ] {
-            assert!(segment_names(value).is_err());
+            assert!(segment_window(value).is_err());
         }
         let list = (0..31)
             .map(|i| format!("#EXTINF:2,\nsegment-{i:09}.ts\n"))
             .collect::<String>();
-        assert_eq!(segment_names(&list).unwrap().len(), 31);
+        let (names, duration) = segment_window(&list).unwrap();
+        assert_eq!(names.len(), 31);
+        assert_eq!(duration, 62.0);
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -364,7 +495,9 @@ sys.stdout.buffer.write(bytes((0, 1)))
             "-c",
             "import sys;sys.stdout.buffer.write((bytes(range(256))*6)[:1313])",
         ]);
-        let (decisions, log, frames) = decode_activity(decode, &vad, &[]).await.unwrap();
+        let (decisions, log, frames) = decode_activity(decode, &vad, |_| async { Ok(()) })
+            .await
+            .unwrap();
         assert_eq!(frames, 2);
         assert_eq!(decisions, vec![0, 1]);
         assert!(log.is_empty());
@@ -380,6 +513,309 @@ sys.stdout.buffer.write(bytes((0, 1)))
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
+
+    async fn retain_fixture(manager: &PlaybackManager, dir: PathBuf) {
+        manager.sessions.lock().await.insert(
+            "fixture".into(),
+            Session {
+                caption_track: None,
+                ingest: None,
+                stream: None,
+                _source_probe: None,
+                sanitizer: None,
+                direct: None,
+                capability: "private".into(),
+                dir,
+                child: None,
+                diagnostics: None,
+                touched: Instant::now(),
+                stable_target_duration: false,
+                target_duration: None,
+                audio_target_duration: None,
+                fmp4_hls: false,
+                vtt_target_duration: None,
+                supervised_live: false,
+                throttle: Throttle::on_demand(),
+                permits: Arc::new(InputPermits {
+                    _playback: manager.slots.clone().try_acquire_owned().unwrap().into(),
+                    _provider: None,
+                }),
+                cleanup_tasks: manager.cleanup_tasks.clone(),
+                upstream: None,
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    fn synthetic_playlist(dir: &Path, segment_bytes: u64) {
+        std::fs::create_dir(dir).unwrap();
+        let mut playlist = String::from("#EXTM3U\n");
+        for index in 0..31 {
+            let name = format!("segment-{index:09}.ts");
+            let file = std::fs::File::create(dir.join(&name)).unwrap();
+            file.set_len(segment_bytes).unwrap();
+            playlist.push_str(&format!("#EXTINF:2,\n{name}\n"));
+        }
+        std::fs::write(dir.join("index.m3u8"), playlist).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn synthetic_decoder(
+        root: &Path,
+        probe_input: &str,
+        decoder_input: &str,
+    ) -> (Arc<PlaybackManager>, PathBuf) {
+        let ffprobe = root.join("ffprobe");
+        crate::scripts::install_script(
+            &ffprobe,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, pathlib, sys
+sys.stdin.buffer.read(1)
+{probe_input}
+print('{{"format":{{"start_time":"0"}}}}')
+"#
+            ),
+        );
+        let ffmpeg = root.join("ffmpeg");
+        crate::scripts::install_script(
+            &ffmpeg,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, sys
+frames = 3100
+gap = 0.0
+{decoder_input}
+for i in range(frames):
+    time = i / 50 + (gap if i >= 1500 else 0)
+    print(f'Parsed_ashowinfo pts_time:{{time:.2f}} nb_samples:320', file=sys.stderr)
+sys.stdout.buffer.write(bytes(640 * frames))
+"#
+            ),
+        );
+        let vad = root.join("vad");
+        crate::scripts::install_script(
+            &vad,
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys
+pathlib.Path(sys.argv[0]).with_name('vad-pid').write_text(str(os.getpid()))
+sys.stdout.buffer.write(bytes(len(sys.stdin.buffer.read()) // 640))
+"#,
+        );
+        let manager = PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe,
+            root: root.join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(120),
+        });
+        manager.initialize().await.unwrap();
+        retain_fixture(&manager, root.join("retained")).await;
+        (manager, vad)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_activity_rejects_a_segment_replaced_after_origin_probe() {
+        let root = tempfile::tempdir().unwrap();
+        synthetic_playlist(&root.path().join("retained"), 188);
+        std::fs::write(root.path().join("replacement"), [0x48; 188]).unwrap();
+        let (manager, vad) = synthetic_decoder(
+            root.path(),
+            r#"root = pathlib.Path(sys.argv[0]).parent
+(root / 'replacement').replace(root / 'retained' / 'segment-000000030.ts')"#,
+            "sys.stdin.buffer.read()",
+        )
+        .await;
+        let result = manager.retained_subtitle_activity("fixture", &vad).await;
+        assert_eq!(result.err().as_deref(), Some("analysis_gap"));
+        assert_eq!(manager.active_count().await, 1);
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_activity_requires_complete_delivery_to_the_decoder() {
+        let root = tempfile::tempdir().unwrap();
+        synthetic_playlist(&root.path().join("retained"), 188 * 2048);
+        let (manager, vad) = synthetic_decoder(
+            root.path(),
+            "os.close(0)",
+            "sys.stdin.buffer.read(1)\nos.close(0)",
+        )
+        .await;
+        let result = manager.retained_subtitle_activity("fixture", &vad).await;
+        assert_eq!(result.err().as_deref(), Some("analysis_incomplete"));
+        assert_eq!(manager.active_count().await, 1);
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_activity_checks_timeline_end_while_preserving_interior_gaps() {
+        let root = tempfile::tempdir().unwrap();
+        synthetic_playlist(&root.path().join("retained"), 188 * 2048);
+        let (manager, vad) = synthetic_decoder(
+            root.path(),
+            "os.close(0)",
+            r#"import pathlib
+sys.stdin.buffer.read()
+mark = pathlib.Path(sys.argv[0]).with_name('decoded-prefix')
+if mark.exists():
+    frames = 2850
+    gap = 5.0
+else:
+    frames = 1000
+    mark.touch()"#,
+        )
+        .await;
+        let result = manager.retained_subtitle_activity("fixture", &vad).await;
+        assert_eq!(result.err().as_deref(), Some("analysis_incomplete"));
+        let observations = manager
+            .retained_subtitle_activity("fixture", &vad)
+            .await
+            .unwrap();
+        let frames = observations.as_array().unwrap();
+        assert_eq!(frames[1499]["endUs"], 30_000_000);
+        assert_eq!(frames[1500]["startUs"], 35_000_000);
+        assert_eq!(frames.last().unwrap()["endUs"], 62_000_000);
+        manager.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_activity_rejects_missing_unsafe_truncated_and_oversized_segments() {
+        for (damage, expected) in [
+            ("missing", "analysis_gap"),
+            ("symlink", "analysis_gap"),
+            ("partial_packet", "analysis_gap"),
+            ("file_budget", "analysis_byte_budget"),
+            ("window_budget", "analysis_byte_budget"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("retained");
+            let segment_bytes = if damage == "window_budget" {
+                188 * 6000
+            } else {
+                188
+            };
+            synthetic_playlist(&dir, segment_bytes);
+            let segment = dir.join("segment-000000030.ts");
+            match damage {
+                "missing" => std::fs::remove_file(&segment).unwrap(),
+                "symlink" => {
+                    std::fs::remove_file(&segment).unwrap();
+                    std::os::unix::fs::symlink(dir.join("segment-000000029.ts"), &segment).unwrap();
+                }
+                "partial_packet" => std::fs::write(&segment, [0x47; 187]).unwrap(),
+                "file_budget" => std::fs::File::create(&segment)
+                    .unwrap()
+                    .set_len(8 * 1024 * 1024 + 188)
+                    .unwrap(),
+                "window_budget" => {}
+                _ => unreachable!(),
+            }
+            let manager = PlaybackManager::new(Config {
+                ffmpeg: root.path().join("missing-ffmpeg"),
+                ffprobe: root.path().join("missing-ffprobe"),
+                root: root.path().join("media"),
+                max_sessions: 1,
+                ttl: Duration::from_secs(120),
+            });
+            manager.initialize().await.unwrap();
+            retain_fixture(&manager, dir).await;
+            let result = manager
+                .retained_subtitle_activity("fixture", Path::new("missing-vad"))
+                .await;
+            assert_eq!(result.err().as_deref(), Some(expected), "{damage}");
+            assert_eq!(manager.active_count().await, 1);
+            manager.shutdown().await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_blocked_retained_input_reaps_workers_and_releases_the_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("retained");
+        synthetic_playlist(&dir, 188 * 2048);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("segment-000000000.ts"))
+            .unwrap()
+            .set_len(188 * 12_000)
+            .unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let (manager, vad) = synthetic_decoder(
+            root.path(),
+            "os.close(0)",
+            r#"import pathlib, time
+marker = pathlib.Path(sys.argv[0]).with_name('decoder-pid')
+if not marker.exists():
+    sys.stdin.buffer.read(4096)
+    marker.write_text(str(os.getpid()))
+    time.sleep(60)
+sys.stdin.buffer.read()"#,
+        )
+        .await;
+        let work = tokio::spawn({
+            let manager = manager.clone();
+            let vad = vad.clone();
+            async move { manager.retained_subtitle_activity("fixture", &vad).await }
+        });
+        let read_pid = |name| -> Option<u32> {
+            std::fs::read_to_string(root.path().join(name))
+                .ok()?
+                .parse()
+                .ok()
+        };
+        let (decoder, classifier) = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pids) = read_pid("decoder-pid").zip(read_pid("vad-pid")) {
+                    break pids;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let has_readers = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    std::fs::read_link(entry.path()).is_ok_and(|path| path.starts_with(&dir))
+                })
+        };
+        assert!(has_readers());
+        assert_eq!(
+            manager
+                .retained_subtitle_activity("fixture", &vad)
+                .await
+                .unwrap_err(),
+            "analysis_busy",
+        );
+        work.abort();
+        assert!(work.await.unwrap_err().is_cancelled());
+        timeout(Duration::from_secs(5), async {
+            while Path::new("/proc").join(decoder.to_string()).exists()
+                || Path::new("/proc").join(classifier.to_string()).exists()
+                || has_readers()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observations = manager
+            .retained_subtitle_activity("fixture", &vad)
+            .await
+            .unwrap();
+        assert_eq!(observations.as_array().unwrap().len(), 3100);
+        assert_eq!(manager.active_count().await, 1);
+        manager.shutdown().await;
+    }
+
     #[tokio::test]
     #[ignore = "requires owned HLS fixture and pinned real FFmpeg/ffprobe/VAD binaries"]
     async fn real_retained_audio_is_local_bounded_and_reuses_activity() {
@@ -406,35 +842,7 @@ mod fixture_tests {
             }
         }
         let id = "fixture";
-        manager.sessions.lock().await.insert(
-            id.into(),
-            Session {
-                caption_track: None,
-                ingest: None,
-                stream: None,
-                _source_probe: None,
-                sanitizer: None,
-                direct: None,
-                capability: "private".into(),
-                dir: dir.clone(),
-                child: None,
-                diagnostics: None,
-                touched: Instant::now(),
-                stable_target_duration: false,
-                target_duration: None,
-                audio_target_duration: None,
-                fmp4_hls: false,
-                vtt_target_duration: None,
-                supervised_live: false,
-                throttle: Throttle::on_demand(),
-                permits: Arc::new(InputPermits {
-                    _playback: manager.slots.clone().try_acquire_owned().unwrap().into(),
-                    _provider: None,
-                }),
-                cleanup_tasks: manager.cleanup_tasks.clone(),
-                upstream: None,
-            },
-        );
+        retain_fixture(&manager, dir).await;
         let observations = manager.retained_subtitle_activity(id, &vad).await.unwrap();
         let frames = observations.as_array().unwrap();
         assert!((2900..=6000).contains(&frames.len()));
