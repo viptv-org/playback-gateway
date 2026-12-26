@@ -321,47 +321,6 @@ impl Sessions {
                 .saturating_sub(viewers.saturating_add(pending_viewers)),
         }
     }
-    /// Engine slots are shared by all keys. An idle output for the same input
-    /// can still block a seek or an audio-only conversion of that input.
-    /// Only consider eviction after inspection rules out joining the job.
-    pub(crate) fn reclaim_for_output_limit(
-        &mut self,
-        principal: &Principal,
-        request: &CreateSession,
-        plan: &ExecutionPlan,
-    ) -> Result<bool, &'static str> {
-        if self.jobs.len() < self.max_outputs {
-            return Ok(false);
-        }
-        if plan.shareable {
-            let (_, fingerprint) = job_identity(request, plan)?;
-            if self.jobs.values().any(|job| job.fingerprint == fingerprint) {
-                return Ok(false);
-            }
-        }
-        let oldest = self
-            .jobs
-            .values_mut()
-            .filter(|job| {
-                !job.live
-                    && job.viewers.is_empty()
-                    && job.idle_since.is_some()
-                    && job.state == JobState::Ready
-            })
-            .min_by_key(|job| {
-                (
-                    !job.reservations.contains(&principal.key.id),
-                    job.idle_since,
-                    job.created,
-                )
-            });
-        if let Some(job) = oldest {
-            job.state = JobState::Stopping;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     /// Cache reuse must not prevent the next explicit seek/track replacement.
     /// Reclaim only this key's fully released jobs under admission pressure;
     /// stopping jobs remain charged until the worker confirms physical teardown.
@@ -383,99 +342,72 @@ impl Sessions {
         }
         reclaimed
     }
-    /// Reclaim the oldest 0-viewer idle-grace VOD job(s) when per-key input or
-    /// output capacity is exhausted, preserving normal idle-grace rejoin whenever
-    /// capacity is available.
+    /// A source preparation does not know the final output yet. Free an
+    /// input for a different source only if this key actually needs one.
     pub fn reclaim_idle_vod_for_capacity(
         &mut self,
         principal: &Principal,
         request: &CreateSession,
         now: u64,
     ) -> bool {
-        self.reclaim_idle_vod_for_capacity_excluding(principal, request, now, None)
+        matches!(
+            self.check_source_admission(principal, request, now),
+            Err("input_capacity" | "output_capacity")
+        ) && self.stop_oldest_idle_vod(principal, true)
     }
-    pub(crate) fn reclaim_idle_vod_for_capacity_excluding(
+
+    /// Inspection distinguishes a join from a new output on the same source.
+    /// Exclude the pending reservation that this output is about to replace.
+    pub(crate) fn reclaim_for_output(
         &mut self,
         principal: &Principal,
         request: &CreateSession,
+        plan: &ExecutionPlan,
         now: u64,
-        exclude_pending: Option<&str>,
-    ) -> bool {
-        let excluded = exclude_pending.and_then(|id| self.preparing.remove_entry(id));
+        pending_id: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        let pending = pending_id.and_then(|id| self.preparing.remove_entry(id));
         let available = self.available(principal, now);
-        let (pending_inputs, pending_outputs, _) = self.pending_counts(principal);
-        if let Some((id, pending)) = excluded {
-            self.preparing.insert(id, pending);
+        if let Some((id, record)) = pending {
+            self.preparing.insert(id, record);
         }
-        if available.inputs > 0 && available.outputs > 0 {
-            return false;
+        let key_full = available.inputs == 0 || available.outputs == 0;
+        if !key_full && self.jobs.len() < self.max_outputs {
+            return Ok(false);
         }
-        let request_source = source_identity(request);
-        let mut candidates: Vec<(bool, u64, u64, String)> = self
+        if plan.shareable {
+            let (_, fingerprint) = job_identity(request, plan)?;
+            if let Some(job) = self.jobs.values().find(|job| job.fingerprint == fingerprint) {
+                // An existing owner can always rejoin without consuming a slot.
+                // A new owner still needs room under its own quota.
+                if !key_full || job.reservations.contains(&principal.key.id) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(self.stop_oldest_idle_vod(principal, key_full))
+    }
+
+    // One VOD output accounts for one physical input. Evicting a different
+    // key's idle output is useful only for the shared engine limit.
+    fn stop_oldest_idle_vod(&mut self, principal: &Principal, owner_only: bool) -> bool {
+        let owned = |job: &Job| job.reservations.contains(&principal.key.id);
+        let candidate = self
             .jobs
-            .values()
+            .values_mut()
             .filter(|job| {
                 !job.live
+                    && job.state == JobState::Ready
                     && job.viewers.is_empty()
                     && job.idle_since.is_some()
-                    && job.state == JobState::Ready
-                    && job.source != request_source
+                    && (!owner_only || owned(job))
             })
-            .map(|job| {
-                (
-                    !job.reservations.contains(&principal.key.id),
-                    job.idle_since.unwrap_or(u64::MAX),
-                    job.created,
-                    job.id.clone(),
-                )
-            })
-            .collect();
-        candidates.sort();
-        let mut reclaimed_ids = BTreeSet::new();
-        for (other_owner, _, _, id) in candidates {
-            let remaining: Vec<_> = self
-                .jobs
-                .values()
-                .filter(|job| {
-                    !reclaimed_ids.contains(&job.id) && job.reservations.contains(&principal.key.id)
-                })
-                .collect();
-            let used_inputs = remaining
-                .iter()
-                .map(|job| job.input.as_str())
-                .collect::<BTreeSet<_>>()
-                .len() as u32;
-            let used_outputs = remaining.len() as u32;
-            let proj_inputs = principal
-                .key
-                .spec
-                .quotas
-                .inputs
-                .saturating_sub(used_inputs.saturating_add(pending_inputs));
-            let proj_outputs = principal
-                .key
-                .spec
-                .quotas
-                .outputs
-                .saturating_sub(used_outputs.saturating_add(pending_outputs));
-            if proj_inputs > 0 && proj_outputs > 0 {
-                break;
-            }
-            if other_owner {
-                if reclaimed_ids.is_empty() {
-                    if let Some(job) = self.jobs.get_mut(&id) {
-                        job.state = JobState::Stopping;
-                        reclaimed_ids.insert(id);
-                    }
-                }
-                break;
-            }
-            if let Some(job) = self.jobs.get_mut(&id) {
-                job.state = JobState::Stopping;
-                reclaimed_ids.insert(id);
-            }
-        }
-        !reclaimed_ids.is_empty()
+            .min_by_key(|job| (!owned(job), job.idle_since, job.created));
+        let Some(job) = candidate else {
+            return false;
+        };
+        job.state = JobState::Stopping;
+        true
     }
     /// Resolve idempotent retries before performing any source network I/O.
     pub fn replay(
@@ -2295,6 +2227,77 @@ mod tests {
             .unwrap();
         assert!(!rejoin_other.start_job);
         assert_eq!(rejoin_other.viewer.job_id, other_encode.viewer.job_id);
+    }
+
+    #[test]
+    fn global_output_pressure_reclaims_one_idle_vod_and_waits_for_teardown() {
+        let owner = principal("owner", "family");
+        let other = principal("other", "family");
+        let mut sessions = Sessions::with_output_limit(2);
+        let mut req = request("family");
+        req.input.live = false;
+        let first = sessions.reserve(&other, &req, &plan(), "first", 0).unwrap();
+        req.input.url.push_str("/second");
+        let second = sessions.reserve(&owner, &req, &plan(), "second", 0).unwrap();
+        req.input.url.push_str("/different");
+        // Starting outputs count even while the engine is preparing them.
+        assert_eq!(
+            sessions.reserve(&owner, &req, &plan(), "different", 0).unwrap_err(),
+            "output_capacity"
+        );
+        assert!(!sessions.reclaim_for_output(&owner, &req, &plan(), 0, None).unwrap());
+        assert!(sessions.ready(&first.viewer.job_id, 0));
+        assert!(sessions.ready(&second.viewer.job_id, 0));
+        sessions.release(&other, &first.viewer.id, 1).unwrap();
+        sessions.release(&owner, &second.viewer.id, 2).unwrap();
+        assert!(sessions.reclaim_for_output(&owner, &req, &plan(), 3, None).unwrap());
+        assert_eq!(sessions.stopping_jobs(), vec![second.viewer.job_id.clone()]);
+        assert_eq!(
+            sessions.reserve(&owner, &req, &plan(), "different", 3).unwrap_err(),
+            "output_capacity"
+        );
+        assert!(sessions.finish_stop(&second.viewer.job_id));
+        let replacement = sessions.reserve(&owner, &req, &plan(), "different", 4).unwrap();
+        assert!(replacement.start_job);
+        assert_eq!(sessions.job_count(), 2);
+        // A new global request can recycle a released foreign job when the
+        // requester has quota and its own job is in use.
+        req.input.url.push_str("/another");
+        assert!(sessions.reclaim_for_output(&owner, &req, &plan(), 5, None).unwrap());
+        assert_eq!(sessions.stopping_jobs(), vec![first.viewer.job_id]);
+    }
+
+    #[test]
+    fn global_output_pressure_never_reclaims_a_live_output_for_vod() {
+        let owner = principal("owner", "family");
+        let mut sessions = Sessions::with_output_limit(1);
+        let mut req = request("family");
+        let live = sessions.reserve(&owner, &req, &plan(), "live", 0).unwrap();
+        assert!(sessions.ready(&live.viewer.job_id, 0));
+        sessions.release(&owner, &live.viewer.id, 1).unwrap();
+        req.input.live = false;
+        assert!(!sessions.reclaim_for_output(&owner, &req, &plan(), 2, None).unwrap());
+        assert!(sessions.stopping_jobs().is_empty());
+    }
+
+    #[test]
+    fn a_keys_input_quota_cannot_evict_another_keys_idle_output() {
+        let mut sessions = Sessions::default();
+        let mut viewer = principal("viewer", "family");
+        viewer.key.spec.quotas.inputs = 1;
+        let other = principal("other", "family");
+        let mut vod = request("family");
+        vod.input.live = false;
+        let playing = sessions.reserve(&viewer, &vod, &plan(), "playing", 0).unwrap();
+        assert!(sessions.ready(&playing.viewer.job_id, 1));
+        vod.input.url.push_str("/other");
+        let idle = sessions.reserve(&other, &vod, &plan(), "idle", 1).unwrap();
+        assert!(sessions.ready(&idle.viewer.job_id, 2));
+        sessions.release(&other, &idle.viewer.id, 3).unwrap();
+        vod.input.url.push_str("/new");
+        assert!(!sessions.reclaim_idle_vod_for_capacity(&viewer, &vod, 4));
+        assert_eq!(sessions.check_source_admission(&viewer, &vod, 4), Err("input_capacity"));
+        assert!(sessions.stopping_jobs().is_empty());
     }
 
     #[test]

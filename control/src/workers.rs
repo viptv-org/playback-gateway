@@ -348,8 +348,8 @@ impl Workers {
         {
             return Err("source_preparation_cancelled");
         }
-        self.reclaim_idle_for_admission(principal, now).await?;
         if request.input.live {
+            self.reclaim_idle_for_admission(principal, now).await?;
             let stopped = self
                 .sessions
                 .lock()
@@ -607,21 +607,14 @@ impl Workers {
             .sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
-            .reclaim_idle_vod_for_capacity_excluding(
+            .reclaim_for_output(
                 principal,
                 request,
+                plan,
                 timestamp,
                 pending.as_ref().map(|pending| pending.id.as_str()),
-            );
+            )?;
         if reclaimed {
-            let _ = self.reap(timestamp).await;
-        }
-        let release_slot = self
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_unavailable")?
-            .reclaim_for_output_limit(principal, request, plan)?;
-        if release_slot {
             self.reap(timestamp).await?;
         }
         let reservation = {
@@ -843,7 +836,7 @@ impl Workers {
         request.validate()?;
         principal.require(&request.namespace, Scope::Create)?;
         self.require_active(principal, now).await?;
-        self.reclaim_idle_for_admission(principal, now).await?;
+        // A prepared viewer does not consume an input or output until activation.
         self.sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
@@ -3352,6 +3345,22 @@ pub(crate) mod tests {
         assert_eq!(recovered.status, Status::Ready);
         assert_eq!(workers.sessions.lock().unwrap().job_count(), 1);
         assert_eq!(workers.engine.active_count().await, 1);
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn global_output_pressure_does_not_restart_a_matching_vod_at_the_key_limit() {
+        let (_root, workers, p) = fixture(false).await;
+        let mut vod = request(640);
+        vod.input.live = false;
+        let first = workers.create(&p, &vod, "first", 0).await.unwrap();
+        workers.sessions.lock().unwrap().release(&p, &first.id, 1).unwrap();
+        let resumed = workers.create(&p, &vod, "resume", 2).await.unwrap();
+        assert_eq!(first.job_id, resumed.job_id);
+        workers.sessions.lock().unwrap().release(&p, &resumed.id, 3).unwrap();
+        vod.position_seconds = 4.3;
+        let sought = workers.create(&p, &vod, "seek", 4).await.unwrap();
+        assert_ne!(resumed.job_id, sought.job_id);
         workers.shutdown().await;
     }
 
