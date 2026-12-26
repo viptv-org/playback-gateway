@@ -30,9 +30,8 @@ pub struct OutputPlan {
 }
 
 pub struct PreparedPlayback<'a> {
-    /// None for the legacy client-inspection path, whose output is not yet
-    /// known, and for a scoped progressive request outside the supported
-    /// subset. A gateway coordinator reports None as an unsupported output.
+    /// None for legacy client inspection or an inspected request without a
+    /// supported output. A gateway coordinator reports None as an unsupported output.
     pub plan: Option<OutputPlan>,
     run: Pin<Box<dyn Future<Output = Result<PlaybackResponse, String>> + Send + 'a>>,
 }

@@ -875,6 +875,12 @@ impl PlaybackManager {
                 });
         let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
         let compatible_video = h264_copy || hevc_copy || receiver_copy;
+        let stereo_audio_only = caps.stereo_aac && reason == Some("audio-codec");
+        if stereo_audio_only && (!compatible_video || rate_limited) {
+            return Ok(PreparedPlayback::new(None, async {
+                Err("Audio-only conversion requires copyable video at this position".into())
+            }));
+        }
         // A disguised HLS source is read through one loopback sanitizer per
         // output job: the seek probe and the job's FFmpeg input share it, and
         // it closes with the session. A shared replay owns its own instead.
@@ -913,7 +919,7 @@ impl PlaybackManager {
         let position = seek_origin.unwrap_or(requested_position);
         let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
         let copy_video = copy_eligible && !rate_limited;
-        if caps.stereo_aac && reason == Some("audio-codec") && !copy_video {
+        if stereo_audio_only && !copy_video {
             return Err("Audio-only conversion requires copyable video at this position".into());
         }
         if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {

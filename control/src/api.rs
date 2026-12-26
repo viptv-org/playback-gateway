@@ -633,6 +633,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incompatible_audio_only_recovery_reports_unsupported_output_without_charging_quota() {
+        let (root, workers, principal) = fixture(false).await;
+        crate::scripts::install_script(
+            &root.path().join("probe"),
+            r#"#!/bin/sh
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":640,"height":360,"pix_fmt":"yuv420p","profile":"Main","level":90,"avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6}],"format":{"format_name":"mp4","duration":"10"}}'
+"#,
+        );
+        let mut spec = principal.key.spec.clone();
+        spec.scopes.push(Scope::Capabilities);
+        let key = workers.credentials.issue(BOOTSTRAP, spec, 0).unwrap();
+        let app = router(Api {
+            media_origins: Arc::from([]),
+            workers: workers.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+            media_healthy: true,
+        });
+        let capabilities = || async {
+            let (status, _, body) = call(
+                &app,
+                "GET",
+                "/v1/capabilities",
+                &key.secret,
+                None,
+                String::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<Value>(&body).unwrap()["available"].clone()
+        };
+        let before = capabilities().await;
+        let mut input = request(1920);
+        input.input.live = false;
+        input.output.audio_policy = Some(crate::protocol::AudioPolicy::StereoAac);
+        input.output.conversion = crate::protocol::Conversion::Audio;
+        for (idempotency, required_audio_index, expected) in [
+            ("uncopyable-video", None, "unsupported_output"),
+            ("unavailable-audio", Some(1), "source_preparation_failed"),
+        ] {
+            input.output.required_audio_index = required_audio_index;
+            let (status, _, body) = call(
+                &app,
+                "POST",
+                "/v1/sessions",
+                &key.secret,
+                Some(idempotency),
+                serde_json::to_string(&input).unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+                expected,
+            );
+            assert_eq!(capabilities().await, before);
+        }
+        assert!(!root.path().join("encoder.count").exists());
+        workers.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn http_session_lifecycle_keeps_media_credentials_scoped_and_stable() {
         let (root, workers, p) = fixture(false).await;
         let app = router(Api {
