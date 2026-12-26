@@ -106,12 +106,12 @@ Original delivery also requires a decoded audio frame from the existing source
 inspection. For an original MP4 candidate, the frame sample is bounded to the
 first 48 demuxed packets. Managed HLS checks up to eight of the published startup
 segments for audio packets. MPEG-TS reads at most 32 MiB across those segments.
-A track starting within this window preserves its original timestamps; if no
-audio arrives within the window and startup deadline, startup fails. Explicit
+A track starting within this window preserves its original timestamps. Startup
+fails if no audio arrives within the window and startup deadline. Explicit
 audio-only conversion requires copyable video at the requested position and a
 selected audio track. Video-only inputs remain video-only. Inspection and
 required-track failures fail preparation. Progressive delivery only accepts
-automatic conversion without an audio policy; use HLS for `stereo_aac`.
+automatic conversion without an audio policy. Use HLS for `stereo_aac`.
 Omitting the policy preserves codec-based planning. Clients check
 `/v1/capabilities` for `"stereo_aac": true` before sending the policy. On older
 gateways, request HLS with AAC and `conversion: "audio"` (or `"audio_video"` when
