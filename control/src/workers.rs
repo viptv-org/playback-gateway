@@ -1960,23 +1960,28 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let text = std::str::from_utf8(&playlist).unwrap();
-        let segment = text.lines().find(|line| line.ends_with(".ts")).unwrap();
-        let bytes = workers
-            .media(
-                &resized.id,
-                token,
-                segment,
-                26,
-                axum::http::Method::GET,
-                axum::http::HeaderMap::new(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(bytes.into_body(), 4 * 1024 * 1024)
-            .await
-            .unwrap();
+        let mut startup = Vec::new();
+        let segment_limit = if stereo_aac { 8 } else { 1 };
+        for segment in text.lines().filter(|line| line.ends_with(".ts")).take(segment_limit) {
+            let media = workers
+                .media(
+                    &resized.id,
+                    token,
+                    segment,
+                    26,
+                    axum::http::Method::GET,
+                    axum::http::HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(media.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            startup.extend_from_slice(&bytes);
+        }
+        assert!(!startup.is_empty());
         let decoded = root.path().join("resized.ts");
-        std::fs::write(&decoded, bytes).unwrap();
+        std::fs::write(&decoded, startup).unwrap();
         let mut decode = tokio::process::Command::new(&ffmpeg);
         decode.kill_on_drop(true).args(["-v", "error", "-i"]).arg(&decoded);
         if stereo_aac {
@@ -1991,7 +1996,8 @@ pub(crate) mod tests {
         .unwrap();
         assert!(
             decode.status.success(),
-            "late replay output must decode after first-output teardown"
+            "late replay output must decode after first-output teardown: {}",
+            String::from_utf8_lossy(&decode.stderr)
         );
         input.namespace = "separate".into();
         let separate = workers
