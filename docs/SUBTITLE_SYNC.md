@@ -18,9 +18,14 @@ One global worker slot covers snapshot acquisition, VAD and estimation; overload
 abstains without a pending-work queue. One analysis slot consumes a 60–120 second snapshot, at most 32 MiB input and
 6000 mono 16 kHz/20 ms frames. Decoded PCM streams directly into VAD through a
 20 KiB framing buffer; final partial frames are dropped and no minute-long PCM
-array is retained. FFmpeg receives TS bytes through stdin with only
-the `pipe` protocol permitted. Decoded frame PTS are normalized against the
-retained output origin; gaps remain gaps. The native WebRTC VAD emits one byte
+array is retained. Completed TS segments are checked against the snapshot's
+file identity and length, with an 8 MiB limit per segment. FFmpeg reads them
+through a 32 KiB transfer buffer over stdin with only the `pipe` protocol
+permitted. The origin probe may close its pipe early. The decoder must receive
+the complete snapshot. Missing or changed files and decoding errors invalidate
+the observation. Decoded frame PTS are normalized against the retained output
+origin and gaps remain gaps. The last full audio frame must reach within one
+second of the included playlist window's end. The native WebRTC VAD emits one byte
 per complete frame. The core estimator receives batches of at most 3000 frames.
 Each child has a 15-second deadline, bounded output and kill-on-drop ownership.
 Decoder/filter threads are capped at one. Cache holds one job's activity spans,
@@ -87,7 +92,7 @@ playback-impact evidence. Set `PLAYBACK_SYNC_ESTIMATOR`,
 `PLAYBACK_SYNC_CAPTIONS` and optional `PLAYBACK_SYNC_RECORD` to exercise it.
 
 
-## Executed mechanism evidence
+## Prior mechanism evidence
 
 [Validation manifest](SUBTITLE_SYNC_VALIDATION.json) records exact source/binary
 hashes. The owned 120-second retained fixture yields 6000 timestamped frames;
