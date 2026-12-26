@@ -298,6 +298,11 @@ impl Probe {
             .filter(|stream| stream.index.is_some_and(|index| index <= 65535))
             .take(32)
             .collect();
+        if audio.is_empty()
+            && self.streams.iter().any(|stream| stream.codec_type.as_deref() == Some("audio"))
+        {
+            return Err("Source audio track could not be inspected safely".into());
+        }
         if let Some(index) = selection.audio_track_index {
             return audio
                 .iter()
