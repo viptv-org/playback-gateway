@@ -37,6 +37,9 @@ pub(super) struct ProbeStream {
     pub(super) codec_type: Option<String>,
     pub(super) codec_name: Option<String>,
     pub(super) start_time: Option<String>,
+    pub(super) duration: Option<String>,
+    #[serde(skip)]
+    pub(super) audio_frame_decoded: bool,
     #[serde(default)]
     pub(super) bit_rate: serde_json::Value,
     pub(super) width: Option<u32>,
@@ -47,6 +50,7 @@ pub(super) struct ProbeStream {
     #[serde(default, deserialize_with = "probe_level")]
     pub(super) level: Option<u32>,
     pub(super) channels: Option<u32>,
+    pub(super) sample_rate: Option<String>,
     pub(super) avg_frame_rate: Option<String>,
     pub(super) r_frame_rate: Option<String>,
     pub(super) color_transfer: Option<String>,
@@ -290,39 +294,33 @@ impl Probe {
         &self,
         selection: &TrackSelection,
     ) -> Result<Option<&ProbeStream>, String> {
-        let audio: Vec<_> = self
+        let audio = self
             .streams
             .iter()
-            .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
-            .filter(|stream| stream.index.is_some_and(|index| index <= 65535))
-            .take(32)
-            .collect();
+            .filter(|stream| stream.codec_type.as_deref() == Some("audio"));
+        let indexed = |stream: &&ProbeStream| stream.index.is_some_and(|index| index <= 65535);
         if let Some(index) = selection.audio_track_index {
             return audio
-                .iter()
+                .filter(indexed)
+                .take(32)
                 .find(|stream| stream.index == Some(index))
-                .copied()
                 .map(Some)
                 .ok_or_else(|| "Requested input audio track is unavailable".into());
         }
         if let Some(index) = selection.required_audio_index {
             // Count every input audio stream before checking whether it is usable.
             // Filtering first would shift the provider's ordinal to another language.
-            return self
-                .streams
-                .iter()
-                .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
+            return audio
                 .take(32)
                 .nth(index as usize)
-                .filter(|stream| stream.index.is_some_and(|index| index <= 65535))
+                .filter(indexed)
                 .map(Some)
                 .ok_or_else(|| "Required source audio track is unavailable".into());
         }
         if let Some(language) = selection.audio_language.as_deref() {
             let language = normalize_audio_language(language);
             let chosen = audio
-                .iter()
-                .copied()
+                .take(32)
                 .filter(|stream| {
                     stream
                         .language()
@@ -338,11 +336,11 @@ impl Probe {
                         stream.index,
                     )
                 });
-            return chosen.map(Some).ok_or_else(|| {
+            return chosen.filter(indexed).map(Some).ok_or_else(|| {
                 "Preferred audio language is unavailable; choose a source or audio track".into()
             });
         }
-        Ok(audio.into_iter().min_by_key(|stream| {
+        let selected = audio.take(32).min_by_key(|stream| {
             let disposition = stream.disposition.as_ref();
             let alternate = disposition.is_some_and(|value| {
                 value.comment == 1 || value.visual_impaired == 1 || value.hearing_impaired == 1
@@ -361,7 +359,11 @@ impl Probe {
                 !disposition.is_some_and(|value| value.default == 1),
                 stream.index.unwrap_or(u32::MAX),
             )
-        }))
+        });
+        if selected.is_some_and(|stream| !indexed(&stream)) {
+            return Err("Source audio track could not be inspected safely".into());
+        }
+        Ok(selected)
     }
     /// An HLS source whose every stream is a still-image codec and which has
     /// no audio: a segment with an image disguise prefix that FFmpeg
@@ -628,5 +630,27 @@ impl Probe {
                     .channels
                     .is_some_and(|channels| channels > 0 && channels <= 2)
         })
+    }
+    pub(super) fn audio_policy_allows_copy(
+        &self,
+        audio: Option<&ProbeStream>,
+        caps: &Capabilities,
+    ) -> bool {
+        !caps.stereo_aac
+            || self.compatible_audio_stream(audio)
+                && audio.is_none_or(|stream| {
+                    matches!(stream.sample_rate.as_deref(), Some("32000" | "44100" | "48000"))
+                })
+    }
+
+    pub(super) fn audio_ends_before(&self, audio: &ProbeStream, position: f64) -> bool {
+        let parse_time =
+            |seconds: Option<&str>| seconds?.parse::<f64>().ok().filter(|n| n.is_finite());
+        let Some(duration) = parse_time(audio.duration.as_deref()).filter(|n| *n > 0.0) else {
+            return false;
+        };
+        let audio_start = parse_time(audio.start_time.as_deref()).unwrap_or(0.0);
+        let origin = parse_time(self.format["start_time"].as_str()).unwrap_or(0.0);
+        position + origin >= audio_start + duration
     }
 }

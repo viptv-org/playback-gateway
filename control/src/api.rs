@@ -332,7 +332,7 @@ async fn capabilities(
         .available(&principal, now()?)
         .map_err(ApiError)?;
     Ok(Json(
-        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "demuxed_receiver_audio":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
+        serde_json::json!({"version":API_VERSION, "ready":state.ready.load(Ordering::Acquire) && state.media_healthy && state.workers.media_storage_available(), "protocols":["hls","progressive","native_mp4"],"external_captions":["srt"], "required_audio_index":true, "stereo_aac":true, "demuxed_receiver_audio":true, "subtitle_mode":true, "prepared_viewer":true, "torrent":state.workers.torrent_enabled(), "viewer_lease_seconds":VIEWER_LEASE_SECONDS, "renew_after_seconds":RENEW_AFTER_SECONDS, "namespaces":principal.key.spec.namespaces, "scopes":principal.key.spec.scopes,"limits":principal.key.spec.quotas,"available":available}),
     ))
 }
 async fn caption(
@@ -659,6 +659,7 @@ mod tests {
             call(&app, "GET", "/v1/capabilities", key, None, String::new()).await;
         let capabilities: Value = serde_json::from_slice(&capabilities).unwrap();
         assert_eq!(capabilities["required_audio_index"], true);
+        assert_eq!(capabilities["stereo_aac"], true);
         assert_eq!(capabilities["subtitle_mode"], true);
         for scope in ["capabilities", "create", "read", "renew", "release"] {
             assert!(capabilities["scopes"]

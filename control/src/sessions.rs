@@ -1408,6 +1408,7 @@ mod tests {
                 trackers: Vec::new(),
             },
             output: Output {
+                audio_policy: None,
                 conversion: crate::protocol::Conversion::Auto,
                 audio_language: None,
                 preferred_audio_language: None,

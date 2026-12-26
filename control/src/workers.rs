@@ -458,6 +458,7 @@ impl Workers {
         let progressive = request.output.protocol == OutputProtocol::Progressive;
         let native_mp4 = request.output.protocol == OutputProtocol::NativeMp4;
         let caps = Capabilities {
+            stereo_aac: request.output.audio_policy == Some(crate::protocol::AudioPolicy::StereoAac),
             h264: has(&request.output.video_codecs, "h264"),
             aac: has(&request.output.audio_codecs, "aac"),
             hevc: has(&request.output.video_codecs, "hevc"),
@@ -1784,25 +1785,36 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires real FFmpeg/ffprobe; isolated plain-HTTP live fixture"]
     async fn real_http_live_five_viewers_share_one_upstream_and_scopes_remain_isolated() {
+        live_viewers_reuse_output_and_ingest(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real FFmpeg/ffprobe; isolated plain-HTTP live fixture"]
+    async fn real_stereo_aac_live_viewers_reuse_output_and_ingest() {
+        live_viewers_reuse_output_and_ingest(true).await;
+    }
+
+    async fn live_viewers_reuse_output_and_ingest(stereo_aac: bool) {
         let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
         let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input.ts");
+        let mut generate = tokio::process::Command::new(&ffmpeg);
+        generate.kill_on_drop(true).args([
+            "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+        ]);
+        if stereo_aac {
+            generate.args([
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+                "-c:a", "eac3", "-ac", "6",
+            ]);
+        }
         let output = tokio::time::timeout(
             Duration::from_secs(20),
-            tokio::process::Command::new(&ffmpeg)
-                .kill_on_drop(true)
+            generate
                 .args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=320x180:rate=25",
                     "-t",
                     "12",
-                    "-an",
                     "-c:v",
                     "libx264",
                     "-threads",
@@ -1854,6 +1866,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut input = request(1920);
         input.input.url = source.url.clone();
+        input.output.audio_policy = stereo_aac.then_some(crate::protocol::AudioPolicy::StereoAac);
         let first = workers
             .create(&principal, &input, "first", 0)
             .await
@@ -1884,6 +1897,8 @@ pub(crate) mod tests {
             .delivery(&principal, &viewers[1], 5)
             .unwrap()
             .unwrap();
+        assert_eq!(media.video_mode, "copy");
+        assert_eq!(media.audio_mode, if stereo_aac { "encode" } else { "none" });
         let token = media.url.split('/').nth(3).unwrap();
         let playlist = workers
             .media(
@@ -1945,38 +1960,44 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let text = std::str::from_utf8(&playlist).unwrap();
-        let segment = text.lines().find(|line| line.ends_with(".ts")).unwrap();
-        let bytes = workers
-            .media(
-                &resized.id,
-                token,
-                segment,
-                26,
-                axum::http::Method::GET,
-                axum::http::HeaderMap::new(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(bytes.into_body(), 4 * 1024 * 1024)
-            .await
-            .unwrap();
+        let mut startup = Vec::new();
+        let segment_limit = if stereo_aac { 8 } else { 1 };
+        for segment in text.lines().filter(|line| line.ends_with(".ts")).take(segment_limit) {
+            let media = workers
+                .media(
+                    &resized.id,
+                    token,
+                    segment,
+                    26,
+                    axum::http::Method::GET,
+                    axum::http::HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(media.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            startup.extend_from_slice(&bytes);
+        }
+        assert!(!startup.is_empty());
         let decoded = root.path().join("resized.ts");
-        std::fs::write(&decoded, bytes).unwrap();
+        std::fs::write(&decoded, startup).unwrap();
+        let mut decode = tokio::process::Command::new(&ffmpeg);
+        decode.kill_on_drop(true).args(["-v", "error", "-i"]).arg(&decoded);
+        if stereo_aac {
+            decode.args(["-map", "0:v:0", "-map", "0:a:0"]);
+        }
         let decode = tokio::time::timeout(
             Duration::from_secs(10),
-            tokio::process::Command::new(&ffmpeg)
-                .kill_on_drop(true)
-                .args(["-v", "error", "-i"])
-                .arg(&decoded)
-                .args(["-f", "null", "-"])
-                .output(),
+            decode.args(["-f", "null", "-"]).output(),
         )
         .await
         .unwrap()
         .unwrap();
         assert!(
             decode.status.success(),
-            "late replay output must decode after first-output teardown"
+            "late replay output must decode after first-output teardown: {}",
+            String::from_utf8_lossy(&decode.stderr)
         );
         input.namespace = "separate".into();
         let separate = workers
@@ -3437,6 +3458,7 @@ exec sleep 30
                 trackers: Vec::new(),
             },
             output: Output {
+                audio_policy: None,
                 conversion: crate::protocol::Conversion::Auto,
                 audio_language: None,
                 preferred_audio_language: None,

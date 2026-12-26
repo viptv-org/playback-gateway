@@ -1,6 +1,7 @@
 use super::*;
 
 mod browser;
+mod audio_policy;
 mod compat;
 mod disguised;
 mod hdr;

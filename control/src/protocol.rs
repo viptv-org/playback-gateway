@@ -164,9 +164,17 @@ pub enum Conversion {
     AudioVideo,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioPolicy {
+    StereoAac,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_policy: Option<AudioPolicy>,
     #[serde(default)]
     pub conversion: Conversion,
     pub protocol: OutputProtocol,
@@ -275,6 +283,10 @@ impl Receiver {
 impl Output {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(2..=16384).contains(&self.max_width)
+            || (self.audio_policy == Some(AudioPolicy::StereoAac)
+                && !self.audio_codecs.iter().any(|codec| codec == "aac"))
+            || (self.protocol == OutputProtocol::Progressive
+                && (self.audio_policy.is_some() || self.conversion != Conversion::Auto))
             || self.audio_track.is_some_and(|index| index > 65535)
             || self.required_audio_index.is_some_and(|index| index > 65535)
             || self.subtitle_track.is_some_and(|index| index > 65535)
@@ -460,6 +472,29 @@ mod tests {
             assert!(serde_json::from_value::<Input>(invalid).unwrap().validate().is_err());
         }
     }
+    #[test]
+    fn stereo_aac_policy_is_opt_in_and_requires_aac_support() {
+        let base = serde_json::json!({"protocol":"hls","video_codecs":["h264"],"audio_codecs":["aac","eac3"],"max_width":1920,"max_height":1080});
+        let legacy: Output = serde_json::from_value(base.clone()).unwrap();
+        assert!(serde_json::to_value(legacy).unwrap().get("audio_policy").is_none());
+        let mut safe = base.clone();
+        safe["audio_policy"] = "stereo_aac".into();
+        let parsed: Output = serde_json::from_value(safe.clone()).unwrap();
+        assert!(parsed.validate().is_ok());
+        assert_eq!(serde_json::to_value(parsed).unwrap()["audio_policy"], "stereo_aac");
+        let mut progressive = safe.clone();
+        progressive["protocol"] = "progressive".into();
+        assert_eq!(serde_json::from_value::<Output>(progressive.clone()).unwrap().validate(), Err("invalid_output"));
+        progressive["audio_policy"] = serde_json::Value::Null;
+        progressive["conversion"] = "audio".into();
+        assert_eq!(serde_json::from_value::<Output>(progressive).unwrap().validate(), Err("invalid_output"));
+        safe["audio_codecs"] = serde_json::json!(["eac3"]);
+        assert_eq!(serde_json::from_value::<Output>(safe).unwrap().validate(), Err("invalid_output"));
+        let mut unknown = base;
+        unknown["audio_policy"] = "surround".into();
+        assert!(serde_json::from_value::<Output>(unknown).is_err());
+    }
+
     #[test]
     fn output_conversion_and_track_policy_is_explicit_and_bounded() {
         let base = serde_json::json!({"protocol":"hls","video_codecs":["h264"],"audio_codecs":["aac"],"max_width":3840,"max_height":2160,"audio_track":null,"subtitle_track":null});

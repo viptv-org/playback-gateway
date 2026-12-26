@@ -96,6 +96,27 @@ selection and language preferences are passed to the inspected engine planner.
 `subtitles_off` cannot be combined with a subtitle index or preferred subtitle
 language.
 
+`audio_policy` is optional. `"stereo_aac"` requires inspection of the selected
+source track before original delivery or audio copy: AAC-LC, one or two channels,
+and a known 32, 44.1 or 48 kHz sample rate. Other selected audio is encoded to
+AAC-LC stereo at 48 kHz while compatible video is copied. AC-3/E-AC-3 are converted
+because this output has no simultaneous AAC fallback. Sources with multiple
+audio tracks use managed delivery so the receiver gets the selected stream.
+Original delivery also requires a decoded audio frame from the existing source
+inspection. For an original MP4 candidate, the frame sample is bounded to the
+first 48 demuxed packets. Managed HLS checks up to eight of the published startup
+segments for audio packets. MPEG-TS reads at most 32 MiB across those segments.
+A track starting within this window preserves its original timestamps. Startup
+fails if no audio arrives within the window and startup deadline. Explicit
+audio-only conversion requires copyable video at the requested position and a
+selected audio track. Video-only inputs remain video-only. Inspection and
+required-track failures fail preparation. Progressive delivery only accepts
+automatic conversion without an audio policy. Use HLS for `stereo_aac`.
+Omitting the policy preserves codec-based planning. Clients check
+`/v1/capabilities` for `"stereo_aac": true` before sending the policy. On older
+gateways, request HLS with AAC and `conversion: "audio"` (or `"audio_video"` when
+video conversion is also required).
+
 A preferred subtitle language picks a text track in that language, the default
 one first, skipping signs-only tracks (forced, or titled signs/songs/forced
 without full/dialogue). Optional `subtitle_mode` is `always` (default) or

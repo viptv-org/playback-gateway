@@ -257,7 +257,9 @@ impl PlaybackManager {
         if caps.browser.as_ref().is_some_and(|b| !b.valid()) {
             return Err("Invalid browser capability report".into());
         }
-        if !force
+        if !force_audio
+            && !force_video
+            && !caps.stereo_aac
             && scope.is_none()
             && caps.direct_play
             && caps.browser.as_ref().is_some_and(|b| b.inspect_original)
@@ -347,6 +349,9 @@ impl PlaybackManager {
             && live
             && caps.direct_files == Some(true)
             && caps.direct_hls == Some(false);
+        if progressive_request && (caps.stereo_aac || force_audio || force_video) {
+            return Err("Progressive delivery cannot apply a conversion policy".into());
+        }
         if !progressive_request && (!caps.h264 || !caps.aac) {
             return Err("H264 and AAC playback support is required".into());
         }
@@ -364,6 +369,12 @@ impl PlaybackManager {
         });
         self.initialize().await?;
         let probe_started = Instant::now();
+        let sample_original_audio = caps.stereo_aac
+            && caps.direct_play
+            && caps.direct_mp4 == Some(true)
+            && !live
+            && !force_audio
+            && !force_video;
         let (probe, preopened_ingest) = match scope.as_deref().filter(|_| live) {
             Some(scope_name)
                 if !progressive_request
@@ -387,6 +398,7 @@ impl PlaybackManager {
                                 live,
                                 Some(permits.clone()),
                                 scope.as_deref(),
+                                false,
                             )
                             .await
                             .ok_or_else(|| {
@@ -414,6 +426,7 @@ impl PlaybackManager {
                             live,
                             Some(permits.clone()),
                             scope.as_deref(),
+                            false,
                         )
                         .await
                         .ok_or_else(|| {
@@ -431,6 +444,7 @@ impl PlaybackManager {
                         live,
                         Some(permits.clone()),
                         scope.as_deref(),
+                        sample_original_audio,
                     )
                     .await
                     .ok_or_else(|| {
@@ -449,6 +463,16 @@ impl PlaybackManager {
         // HDR, wide-gamut or otherwise unusual source is still playable whenever
         // the client can demux and decode it.
         let selected_input = probe.select_audio(&selection)?;
+        if caps.stereo_aac && reason == Some("audio-codec") && selected_input.is_none() {
+            return Err("Source has no audio track to convert".into());
+        }
+        if caps.stereo_aac
+            && !live
+            && position > 0.0
+            && selected_input.is_some_and(|audio| probe.audio_ends_before(audio, position))
+        {
+            return Err("Playback position is past the selected audio track".into());
+        }
         let caption_index = selection
             .subtitle_track_index
             .or_else(|| probe.preferred_subtitle_index(&selection, selected_input));
@@ -560,7 +584,8 @@ impl PlaybackManager {
         // Original delivery is opt-in, uses inspected tracks, and keeps the
         // provider reservation owned by this session and in-flight reads.
         if shared_scope.is_none()
-            && !force
+            && !force_audio
+            && !force_video
             && direct_play_allowed(&caps, std::env::var("PLAYBACK_DIRECT_PLAY").ok().as_deref())
         {
             if let Some(format) = direct_format(&probe, &caps, selected_input, &selection) {
@@ -702,9 +727,9 @@ impl PlaybackManager {
         // inspected source must be inside it. Original delivery above is exempt:
         // there the client's own decoders, not this policy, decide.
         probe.ensure_supported()?;
-        let continuous = !caps.direct_play
-            && selected_subtitle.is_none()
-            && caps.browser.as_ref().is_some_and(|b| b.fmp4);
+        let browser_fmp4 = caps.browser.as_ref().is_some_and(|browser| browser.fmp4);
+        let streaming_fmp4 = !caps.direct_play && selected_subtitle.is_none() && browser_fmp4;
+        let continuous = streaming_fmp4 && !caps.stereo_aac;
         let video_bit_rate = probe.video_bit_rate();
         let rate_limited = !live && !continuous
             && video_bit_rate.is_some_and(|rate| rate > hls::HLS_VOD_COPY_MAX_BIT_RATE);
@@ -867,7 +892,7 @@ impl PlaybackManager {
         let requested_position = position;
         let seek_origin = if !force_video
             && !rate_limited
-            && (continuous || caps.receiver.is_some())
+            && (streaming_fmp4 || caps.receiver.is_some() || force_audio)
             && compatible_video
         {
             self.copy_seek_position(
@@ -888,6 +913,9 @@ impl PlaybackManager {
         let position = seek_origin.unwrap_or(requested_position);
         let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
         let copy_video = copy_eligible && !rate_limited;
+        if caps.stereo_aac && reason == Some("audio-codec") && !copy_video {
+            return Err("Audio-only conversion requires copyable video at this position".into());
+        }
         if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {
             return Err(
                 "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
@@ -901,6 +929,7 @@ impl PlaybackManager {
         // Copy audio independently at zero offset. After input-side seeking,
         // decoded audio is required to keep MPEGTS/WebVTT on the same clock.
         let copy_audio = !force_audio
+            && probe.audio_policy_allows_copy(selected_input, &caps)
             && (position == 0.0 || seek_origin.is_some())
             && (probe.compatible_audio_stream(selected_input)
                 || receiver_fmp4
@@ -916,9 +945,9 @@ impl PlaybackManager {
         let continuous_output = continuous && copy_video;
         let fmp4_hls = !shared_caption_ingest
             && (receiver_fmp4
-                || (!copy_video || hevc_copy)
+                || ((!copy_video || hevc_copy || caps.stereo_aac)
                     && selected_subtitle.is_none()
-                    && caps.browser.as_ref().is_some_and(|browser| browser.fmp4));
+                    && browser_fmp4));
         let demuxed_fmp4_hls = fmp4_hls
             && has_audio
             && !continuous_output
@@ -926,6 +955,7 @@ impl PlaybackManager {
                 .receiver
                 .as_ref()
                 .is_some_and(|receiver| receiver.demuxed_audio);
+        let require_audio_packets = caps.stereo_aac && has_audio;
         let demuxed_audio_meta = demuxed_fmp4_hls.then(|| {
             let audio_lang = selected_audio
                 .as_ref()
@@ -1007,7 +1037,7 @@ impl PlaybackManager {
             subtitle_track: selected_subtitle.as_ref().map(|s| s.input_index),
             position_micros: (position * 1_000_000.0).round() as u64,
             segmentation: format!(
-                "{}:{}",
+                "{}:{}{}",
                 if continuous_output {
                     "continuous"
                 } else if demuxed_fmp4_hls {
@@ -1021,7 +1051,12 @@ impl PlaybackManager {
                     copied_segmentation(caps.browser.is_some(), live, fmp4_hls)
                 } else {
                     "keyframes"
-                }
+                },
+                if require_audio_packets {
+                    ":audio_packets"
+                } else {
+                    ""
+                },
             ),
             shareable: !continuous_output,
             shared_ingest: shared_scope.is_some(),
@@ -1274,12 +1309,8 @@ impl PlaybackManager {
                 }
                 cmd.args(["-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
                 if let Some(audio) = &selected_audio {
-                    cmd.arg("-metadata:s:a:0")
-                        .arg(if audio.language_status == "tagged_english" {
-                            "language=eng"
-                        } else {
-                            "language=und"
-                        });
+                    let language = normalize_audio_language(audio.language.as_deref().unwrap_or("und"));
+                    cmd.arg("-metadata:s:a:0").arg(format!("language={language}"));
                 }
                 if copy_video {
                     cmd.args(["-c:v", "copy"]);
@@ -1436,7 +1467,9 @@ impl PlaybackManager {
                     if copy_audio {
                         cmd.args(["-c:a", "copy"]);
                     } else {
-                        cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]);
+                        cmd.args([
+                            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                        ]);
                     }
                 }
                 if continuous && copy_video {
@@ -1626,6 +1659,7 @@ impl PlaybackManager {
                     "Playback producer launched"
                 );
                 // Publish enough media for the reader's first playlist reload.
+                let mut audio_readiness = require_audio_packets.then(hls::AudioReadiness::default);
                 let ready = timeout(
                     Duration::from_secs(if pipeline.accelerated() { 12 } else { 30 }),
                     async {
@@ -1649,17 +1683,14 @@ impl PlaybackManager {
                                         );
                                         return false;
                                     }
-                                    return if shared_captions {
-                                        hls::shared_caption_ready(&dir, selected_subtitle.as_ref())
-                                            .await
-                                    } else {
-                                        hls::playback_ready_with_audio(
-                                            &dir,
-                                            selected_subtitle.as_ref(),
-                                            demuxed_audio_meta.as_ref(),
-                                        )
-                                        .await
-                                    };
+                                    return hls::output_ready(
+                                        &dir,
+                                        selected_subtitle.as_ref(),
+                                        demuxed_audio_meta.as_ref(),
+                                        shared_captions,
+                                        audio_readiness.as_mut(),
+                                    )
+                                    .await;
                                 }
                             }
                             if let Some(buffer) =
@@ -1675,17 +1706,14 @@ impl PlaybackManager {
                                     .await
                                     .is_some();
                                 let playable = audio_buffered
-                                    && if shared_captions {
-                                        hls::shared_caption_ready(&dir, selected_subtitle.as_ref())
-                                            .await
-                                    } else {
-                                        hls::playback_ready_with_audio(
-                                            &dir,
-                                            selected_subtitle.as_ref(),
-                                            demuxed_audio_meta.as_ref(),
-                                        )
-                                        .await
-                                    };
+                                    && hls::output_ready(
+                                        &dir,
+                                        selected_subtitle.as_ref(),
+                                        demuxed_audio_meta.as_ref(),
+                                        shared_captions,
+                                        audio_readiness.as_mut(),
+                                    )
+                                    .await;
                                 if playable {
                                     let epoch = std::time::UNIX_EPOCH;
                                     let published_wall_ns = buffer.published_at.and_then(|t| t.duration_since(epoch).ok()).map(|d| d.as_nanos() as u64);
@@ -1700,6 +1728,9 @@ impl PlaybackManager {
                 )
                 .await
                 .unwrap_or(false);
+                if let Some(audio_readiness) = &audio_readiness {
+                    audio_readiness.report(ready);
+                }
                 if ready {
                     break;
                 }

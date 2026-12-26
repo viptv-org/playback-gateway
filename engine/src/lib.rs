@@ -6,6 +6,8 @@
 //! and policy — the audit that motivated this crate confirmed zero database
 //! and no account dependencies beyond the three seams below.
 #[cfg(feature = "media")]
+mod audio_packets;
+#[cfg(feature = "media")]
 mod captions;
 #[cfg(feature = "media")]
 mod compat;

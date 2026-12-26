@@ -19,6 +19,7 @@ pub struct Capabilities {
     pub h264: bool,
     pub hevc: bool,
     pub aac: bool,
+    pub stereo_aac: bool,
     /// Opt-in only: old clients retain managed HLS.
     pub direct_play: bool,
     /// Omitted by legacy clients; runtime probes may disable either transport.
@@ -155,6 +156,7 @@ impl Default for Capabilities {
             h264: true,
             hevc: false,
             aac: true,
+            stereo_aac: false,
             direct_play: false,
             direct_mp4: None,
             direct_hls: None,
