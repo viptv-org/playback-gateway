@@ -11,9 +11,9 @@ pub(super) fn in_ts(path: &Path, budget: u64) -> io::Result<(bool, u64)> {
     if len > super::hls::HLS_MAX_SEGMENT_BYTES {
         return Ok((false, 0));
     }
-    let mut reader = BufReader::new(file);
     let mut packet = [0; TS_PACKET_BYTES];
     let packets = len.min(budget) / TS_PACKET_BYTES as u64;
+    let mut reader = BufReader::new(file.take(packets * TS_PACKET_BYTES as u64));
     for index in 1..=packets {
         reader.read_exact(&mut packet)?;
         if packet[0] != 0x47 || packet[1] & 0xc0 != 0x40 || packet[3] & 0x10 == 0 {
@@ -101,7 +101,6 @@ pub(super) fn in_fmp4(init: &Path, segment: &Path) -> io::Result<bool> {
     let len = file.metadata()?.len();
     let mut position = 0;
     let mut has_audio = false;
-    // Inspect fragment metadata and skip the encoded media payload.
     while position < MAX_MP4_METADATA_BYTES && len.saturating_sub(position) >= 8 {
         let mut header = [0u8; 8];
         file.read_exact(&mut header)?;

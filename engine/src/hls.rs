@@ -1018,16 +1018,24 @@ impl AudioReadiness {
 
     async fn ready(&mut self, dir: &std::path::Path, demuxed: bool) -> bool {
         let name = if demuxed { "audio.m3u8" } else { "index.m3u8" };
+        let segment_index: fn(&str) -> Option<u64> = if demuxed {
+            audio_segment_number
+        } else {
+            segment_number
+        };
         let Ok(playlist) = tokio::fs::read_to_string(dir.join(name)).await else {
             return false;
         };
         let mut map = None;
         for line in playlist.lines() {
-            if let Some(init) = line.strip_prefix("#EXT-X-MAP:URI=\"").and_then(|s| s.strip_suffix('"')) {
+            if let Some(init) = line
+                .strip_prefix("#EXT-X-MAP:URI=\"")
+                .and_then(|s| s.strip_suffix('"'))
+            {
                 map = Some(init);
                 continue;
             }
-            let Some(index) = (if demuxed { audio_segment_number(line) } else { segment_number(line) }) else {
+            let Some(index) = segment_index(line) else {
                 continue;
             };
             if self.audio_segment == Some(index) {
@@ -1049,7 +1057,10 @@ impl AudioReadiness {
                 tokio::task::spawn_blocking(move || crate::audio_packets::in_ts(&segment, budget)).await
             } else if let Some(init) = map.filter(|init| media_type(init) == Some("video/mp4")) {
                 let init = dir.join(init);
-                tokio::task::spawn_blocking(move || crate::audio_packets::in_fmp4(&init, &segment).map(|present| (present, 0))).await
+                tokio::task::spawn_blocking(move || {
+                    crate::audio_packets::in_fmp4(&init, &segment).map(|present| (present, 0))
+                })
+                .await
             } else {
                 return false;
             };

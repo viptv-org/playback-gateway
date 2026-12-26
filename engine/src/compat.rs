@@ -38,7 +38,6 @@ pub(super) struct ProbeStream {
     pub(super) codec_name: Option<String>,
     pub(super) start_time: Option<String>,
     pub(super) duration: Option<String>,
-    pub(super) nb_frames: Option<String>,
     #[serde(skip)]
     pub(super) audio_frame_decoded: bool,
     #[serde(default)]
@@ -295,15 +294,15 @@ impl Probe {
         &self,
         selection: &TrackSelection,
     ) -> Result<Option<&ProbeStream>, String> {
-        let mut audio = self
+        let audio = self
             .streams
             .iter()
-            .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
-            .take(32);
+            .filter(|stream| stream.codec_type.as_deref() == Some("audio"));
         let indexed = |stream: &&ProbeStream| stream.index.is_some_and(|index| index <= 65535);
         if let Some(index) = selection.audio_track_index {
             return audio
                 .filter(indexed)
+                .take(32)
                 .find(|stream| stream.index == Some(index))
                 .map(Some)
                 .ok_or_else(|| "Requested input audio track is unavailable".into());
@@ -312,6 +311,7 @@ impl Probe {
             // Count every input audio stream before checking whether it is usable.
             // Filtering first would shift the provider's ordinal to another language.
             return audio
+                .take(32)
                 .nth(index as usize)
                 .filter(indexed)
                 .map(Some)
@@ -320,6 +320,7 @@ impl Probe {
         if let Some(language) = selection.audio_language.as_deref() {
             let language = normalize_audio_language(language);
             let chosen = audio
+                .take(32)
                 .filter(|stream| {
                     stream
                         .language()
@@ -339,7 +340,7 @@ impl Probe {
                 "Preferred audio language is unavailable; choose a source or audio track".into()
             });
         }
-        let selected = audio.min_by_key(|stream| {
+        let selected = audio.take(32).min_by_key(|stream| {
             let disposition = stream.disposition.as_ref();
             let alternate = disposition.is_some_and(|value| {
                 value.comment == 1 || value.visual_impaired == 1 || value.hearing_impaired == 1
@@ -642,15 +643,9 @@ impl Probe {
                 })
     }
 
-    pub(super) fn original_audio_present(&self, audio: &ProbeStream) -> bool {
-        audio.audio_frame_decoded
-            || audio.nb_frames.as_deref().and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 0)
-    }
-
     pub(super) fn audio_ends_before(&self, audio: &ProbeStream, position: f64) -> bool {
-        let parse_time = |seconds: Option<&str>| {
-            seconds?.parse::<f64>().ok().filter(|n| n.is_finite())
-        };
+        let parse_time =
+            |seconds: Option<&str>| seconds?.parse::<f64>().ok().filter(|n| n.is_finite());
         let Some(duration) = parse_time(audio.duration.as_deref()).filter(|n| *n > 0.0) else {
             return false;
         };

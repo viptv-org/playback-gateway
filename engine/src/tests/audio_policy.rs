@@ -516,6 +516,40 @@ async fn stereo_policy_publishes_the_delayed_selected_track_across_hls_paths() {
         .await
         .unwrap();
         decoded_tone(&ffmpeg, &sample, 880.0).await;
+        if live {
+            let inspected = Command::new(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,start_time",
+                    "-of",
+                    "json",
+                ])
+                .arg(&sample)
+                .output()
+                .await
+                .unwrap();
+            assert!(inspected.status.success());
+            let facts: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+            let starts = |kind| {
+                facts["streams"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|stream| stream["codec_type"] == kind)
+                    .unwrap()["start_time"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            let delay = starts("audio") - starts("video");
+            assert!(
+                (3.1..=3.4).contains(&delay),
+                "startup media must preserve the source audio delay, got {delay}"
+            );
+        }
         assert!(manager.stop(&response.id).await);
         assert_eq!(manager.upstream_connections(), 0);
         assert_eq!(manager.available_output_slots(), 1);
@@ -532,6 +566,53 @@ async fn stereo_policy_preserves_inspected_original_aac_and_video_only_hls() {
     let root = tempfile::tempdir().unwrap();
     let tone = root.path().join("stereo.mp4");
     tone_source(&ffmpeg, &tone, "aac", "2", "8").await;
+    let alternate = Command::new(&ffmpeg)
+        .kill_on_drop(true)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&tone)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8",
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-map",
+            "1:a",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=ita",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+        ])
+        .arg(root.path().join("two-audio.mp4"))
+        .output()
+        .await
+        .unwrap();
+    assert!(alternate.status.success());
+    let delayed = Command::new(&ffmpeg)
+        .kill_on_drop(true)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&tone)
+        .args(["-itsoffset", "3.25", "-i"])
+        .arg(&tone)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "8"])
+        .arg(root.path().join("delayed.mp4"))
+        .output()
+        .await
+        .unwrap();
+    assert!(delayed.status.success());
     let output = Command::new(&ffmpeg)
         .kill_on_drop(true)
         .args(["-v", "error", "-nostdin", "-i"])
@@ -585,6 +666,99 @@ async fn stereo_policy_preserves_inspected_original_aac_and_video_only_hls() {
     decoded_tone(&ffmpeg, &original, 880.0).await;
     assert!(manager.stop(&direct.id).await);
 
+    let selected = manager
+        .start_with_selection(
+            format!("{base}/two-audio.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(stereo_caps()),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected.format, "hls");
+    assert_eq!(selected.audio_mode, "copy");
+    assert_eq!(selected.selected_audio.as_ref().unwrap().input_index, 1);
+    let sample = root.path().join("selected.mp4");
+    tokio::fs::write(
+        &sample,
+        rendition(&manager, &selected, "audio.m3u8", 1).await,
+    )
+    .await
+    .unwrap();
+    decoded_tone(&ffmpeg, &sample, 880.0).await;
+    assert!(manager.stop(&selected.id).await);
+
+    let delayed = manager
+        .start_with_selection(
+            format!("{base}/delayed.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(stereo_caps()),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        delayed.format, "hls",
+        "codec metadata is insufficient for original delivery"
+    );
+    assert_eq!(delayed.video_mode, "copy");
+    assert_eq!(delayed.audio_mode, "copy");
+    tokio::fs::write(
+        &sample,
+        rendition(&manager, &delayed, "audio.m3u8", 1).await,
+    )
+    .await
+    .unwrap();
+    decoded_tone(&ffmpeg, &sample, 880.0).await;
+    assert!(manager.stop(&delayed.id).await);
+
+    let browser = manager
+        .start_with_selection(
+            format!("{base}/stereo.mp4"),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                receiver: None,
+                direct_play: false,
+                browser: Some(types::BrowserCapabilities {
+                    version: 1,
+                    inspect_original: true,
+                    local_remux: true,
+                    fmp4: true,
+                    engines: Vec::new(),
+                }),
+                ..stereo_caps()
+            }),
+            true,
+            false,
+            None,
+            TrackSelection {
+                conversion_reason: Some("audio-codec".into()),
+                ..TrackSelection::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(browser.format, "hls");
+    assert_eq!(browser.video_mode, "copy");
+    assert_eq!(browser.audio_mode, "encode");
+    tokio::fs::write(
+        &sample,
+        rendition(&manager, &browser, "index.m3u8", 1).await,
+    )
+    .await
+    .unwrap();
+    decoded_tone(&ffmpeg, &sample, 880.0).await;
+    assert!(manager.stop(&browser.id).await);
+
     for stereo_aac in [false, true] {
         let retry = manager
             .start_with_selection(
@@ -624,9 +798,30 @@ async fn stereo_policy_preserves_inspected_original_aac_and_video_only_hls() {
         assert!(manager.stop(&retry.id).await);
     }
 
+    let no_audio = format!("{base}/video-only.mp4");
+    let retry = manager
+        .start_with_selection(
+            no_audio.clone(),
+            HashMap::new(),
+            0.0,
+            Some(stereo_caps()),
+            true,
+            false,
+            None,
+            TrackSelection {
+                conversion_reason: Some("audio-codec".into()),
+                ..TrackSelection::default()
+            },
+        )
+        .await;
+    assert!(
+        retry.is_err(),
+        "an audio-only retry requires a selected audio track"
+    );
+
     let video_only = manager
         .start_with_selection(
-            format!("{base}/video-only.mp4"),
+            no_audio,
             HashMap::new(),
             0.0,
             Some(Capabilities {

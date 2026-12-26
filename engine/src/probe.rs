@@ -2,6 +2,8 @@ use super::*;
 
 const PROBE_STDOUT_LIMIT: usize = 1024 * 1024;
 const PROBE_STDERR_LIMIT: usize = 64 * 1024;
+const HLS_FRAME_SAMPLE: &str = "%+#8";
+const ORIGINAL_AUDIO_FRAME_SAMPLE: &str = "%+#48";
 
 pub(super) const PROBE_CACHE_TTL: Duration = Duration::from_secs(1800);
 /// Live sources keep their stream identity while content rolls, so a short
@@ -24,12 +26,17 @@ struct ProbeFrame {
     top_field_first: Option<u8>,
 }
 
-pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,duration,nb_frames,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,sample_rate,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id";
+pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,duration,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,sample_rate,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id";
 
 pub(super) fn decoded_field_order(bytes: &[u8]) -> Result<Probe, ProbeFailure> {
     let mut document: ProbeDocument =
         serde_json::from_slice(bytes).map_err(|_| ProbeFailure::InvalidJson)?;
-    for audio in document.metadata.streams.iter_mut().filter(|s| s.codec_type.as_deref() == Some("audio")) {
+    for audio in document
+        .metadata
+        .streams
+        .iter_mut()
+        .filter(|s| s.codec_type.as_deref() == Some("audio"))
+    {
         audio.audio_frame_decoded = audio.index.is_some_and(|index| {
             document.frames.iter().any(|frame| frame.stream_index == Some(index))
         });
@@ -435,7 +442,7 @@ impl PlaybackManager {
         live: bool,
         permits: Option<Arc<InputPermits>>,
     ) -> Option<Arc<Probe>> {
-        self.cached_probe_scoped(url, headers, live, permits, None)
+        self.cached_probe_scoped(url, headers, live, permits, None, false)
             .await
     }
     pub(super) fn probe_cache_key(
@@ -515,6 +522,7 @@ impl PlaybackManager {
         live: bool,
         permits: Option<Arc<InputPermits>>,
         scope: Option<&str>,
+        sample_original_audio: bool,
     ) -> Option<Arc<Probe>> {
         let key = Self::probe_cache_key(url, headers, live, scope);
         if let Some(probe) = self.cached_probe_hit(url, headers, live, scope).await {
@@ -538,23 +546,34 @@ impl PlaybackManager {
             return Some(entry.probe.clone());
         }
         tracing::info!(live, "Source inspection cache miss");
-        let probe = Arc::new(self.probe(url, headers, permits).await?);
+        let probe = Arc::new(self.probe_source(url, headers, permits, sample_original_audio).await?);
         self.store_probe_cache(url, headers, live, scope, probe.clone())
             .await;
         Some(probe)
     }
 
+    #[cfg(test)]
     pub(super) async fn probe(
         &self,
         url: &str,
         headers: &str,
         permits: Option<Arc<InputPermits>>,
     ) -> Option<Probe> {
+        self.probe_source(url, headers, permits, false).await
+    }
+
+    async fn probe_source(
+        &self,
+        url: &str,
+        headers: &str,
+        permits: Option<Arc<InputPermits>>,
+        sample_original_audio: bool,
+    ) -> Option<Probe> {
         let mut unparsable = false;
         for attempt in 0..2 {
             let attempt_started = Instant::now();
             match self
-                .probe_attempt(url, headers, permits.clone(), false)
+                .probe_attempt(url, headers, permits.clone(), false, sample_original_audio)
                 .await
             {
                 Ok(probe) => return Some(probe),
@@ -583,7 +602,7 @@ impl PlaybackManager {
         // Unreadable metadata is usually a noisy or oversized response rather
         // than a dead source. Ask again for the smallest sufficient field set
         // instead of refusing something the server can still deliver.
-        match self.probe_attempt(url, headers, permits, true).await {
+        match self.probe_attempt(url, headers, permits, true, sample_original_audio).await {
             Ok(probe) => {
                 tracing::info!("Reduced source probe succeeded");
                 Some(probe)
@@ -601,8 +620,13 @@ impl PlaybackManager {
         headers: &str,
         permits: Option<Arc<InputPermits>>,
         reduced: bool,
+        sample_original_audio: bool,
     ) -> Result<Probe, ProbeFailure> {
-        let sample_frames = hls_path(url);
+        let frame_sample = if sample_original_audio {
+            Some(ORIGINAL_AUDIO_FRAME_SAMPLE)
+        } else {
+            hls_path(url).then_some(HLS_FRAME_SAMPLE)
+        };
         let authenticated_hls = needs_hls_sanitizer(url, headers);
         if authenticated_hls {
             // Credentials belong to the HTTP transport, never FFmpeg's global
@@ -612,20 +636,20 @@ impl PlaybackManager {
                     .await
                     .map_err(|_| ProbeFailure::Protocol)?;
             let mut probe = self
-                .probe_command(url, headers, permits, reduced, Some(&sanitizer), true)
+                .probe_command(url, headers, permits, reduced, Some(&sanitizer), Some(HLS_FRAME_SAMPLE))
                 .await?;
             // Readers must use the same normalizer, even without an image prefix.
             probe.disguised_hls = true;
             return Ok(probe);
         }
         let mut direct = self
-            .probe_command(url, headers, permits.clone(), reduced, None, sample_frames)
+            .probe_command(url, headers, permits.clone(), reduced, None, frame_sample)
             .await;
         // Ordinary HLS uses a single process for metadata and a bounded keyframe
         // sample. Extensionless HLS is discovered from actual demuxer metadata.
-        if !sample_frames && direct.as_ref().is_ok_and(hls_field_order_missing) {
+        if frame_sample.is_none() && direct.as_ref().is_ok_and(hls_field_order_missing) {
             direct = self
-                .probe_command(url, headers, permits.clone(), reduced, None, true)
+                .probe_command(url, headers, permits.clone(), reduced, None, Some(HLS_FRAME_SAMPLE))
                 .await;
         }
         if !disguise_signal(&direct) {
@@ -642,7 +666,7 @@ impl PlaybackManager {
             return direct;
         };
         match self
-            .probe_command(url, headers, permits, reduced, Some(&sanitizer), true)
+            .probe_command(url, headers, permits, reduced, Some(&sanitizer), Some(HLS_FRAME_SAMPLE))
             .await
         {
             Ok(mut probe) if !probe.image_only_hls() => {
@@ -665,9 +689,9 @@ impl PlaybackManager {
         permits: Option<Arc<InputPermits>>,
         reduced: bool,
         sanitizer: Option<&sanitize::HlsSanitizer>,
-        sample_frames: bool,
+        frame_sample: Option<&str>,
     ) -> Result<Probe, ProbeFailure> {
-        if !sample_frames && !reduced && sanitizer.is_none() {
+        if frame_sample.is_none() && !reduced && sanitizer.is_none() {
             match self
                 .probe_command_with_bounds(
                     url,
@@ -675,7 +699,7 @@ impl PlaybackManager {
                     permits.clone(),
                     false,
                     None,
-                    false,
+                    None,
                     "1500000",
                     "1500000",
                 )
@@ -701,7 +725,7 @@ impl PlaybackManager {
             permits,
             reduced,
             sanitizer,
-            sample_frames,
+            frame_sample,
             "5000000",
             "5000000",
         )
@@ -716,7 +740,7 @@ impl PlaybackManager {
         permits: Option<Arc<InputPermits>>,
         reduced: bool,
         sanitizer: Option<&sanitize::HlsSanitizer>,
-        sample_frames: bool,
+        frame_sample: Option<&str>,
         analyze_duration: &str,
         probe_size: &str,
     ) -> Result<Probe, ProbeFailure> {
@@ -733,14 +757,14 @@ impl PlaybackManager {
         } else {
             FULL_PROBE_ENTRIES
         };
-        let entries = if sample_frames {
+        let entries = if let Some(interval) = frame_sample {
             cmd.args([
                 "-threads",
                 "1",
                 "-skip_frame",
                 "nokey",
                 "-read_intervals",
-                "%+#8",
+                interval,
                 "-show_frames",
             ]);
             format!(

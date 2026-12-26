@@ -285,6 +285,8 @@ impl Output {
         if !(2..=16384).contains(&self.max_width)
             || (self.audio_policy == Some(AudioPolicy::StereoAac)
                 && !self.audio_codecs.iter().any(|codec| codec == "aac"))
+            || (self.protocol == OutputProtocol::Progressive
+                && (self.audio_policy.is_some() || self.conversion != Conversion::Auto))
             || self.audio_track.is_some_and(|index| index > 65535)
             || self.required_audio_index.is_some_and(|index| index > 65535)
             || self.subtitle_track.is_some_and(|index| index > 65535)
@@ -480,6 +482,12 @@ mod tests {
         let parsed: Output = serde_json::from_value(safe.clone()).unwrap();
         assert!(parsed.validate().is_ok());
         assert_eq!(serde_json::to_value(parsed).unwrap()["audio_policy"], "stereo_aac");
+        let mut progressive = safe.clone();
+        progressive["protocol"] = "progressive".into();
+        assert_eq!(serde_json::from_value::<Output>(progressive.clone()).unwrap().validate(), Err("invalid_output"));
+        progressive["audio_policy"] = serde_json::Value::Null;
+        progressive["conversion"] = "audio".into();
+        assert_eq!(serde_json::from_value::<Output>(progressive).unwrap().validate(), Err("invalid_output"));
         safe["audio_codecs"] = serde_json::json!(["eac3"]);
         assert_eq!(serde_json::from_value::<Output>(safe).unwrap().validate(), Err("invalid_output"));
         let mut unknown = base;

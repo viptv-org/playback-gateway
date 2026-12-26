@@ -471,7 +471,7 @@ async fn probe_attempts_are_bounded_and_permanent_failures_never_retry() {
     std::fs::remove_file(root.path().join("probe.sh")).unwrap();
     assert!(matches!(
         manager
-            .probe_attempt("http://example.com/video", "", None, false)
+            .probe_attempt("http://example.com/video", "", None, false, false)
             .await,
         Err(ProbeFailure::Spawn)
     ));

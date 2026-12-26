@@ -89,7 +89,15 @@ pub(super) fn direct_format(
     audio: Option<&ProbeStream>,
     selection: &TrackSelection,
 ) -> Option<&'static str> {
-    if !probe.audio_policy_allows_copy(audio, caps) {
+    let audio_count = probe
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("audio"))
+        .count();
+    if !probe.audio_policy_allows_copy(audio, caps)
+        || (caps.stereo_aac
+            && (audio_count > 1 || audio.is_some_and(|stream| !stream.audio_frame_decoded)))
+    {
         return None;
     }
     // NativeMp4 hands over the file untouched and would drop embedded text subtitles.
@@ -108,11 +116,6 @@ pub(super) fn direct_format(
         .streams
         .iter()
         .find(|s| s.codec_type.as_deref() == Some("audio"));
-    let audio_count = probe
-        .streams
-        .iter()
-        .filter(|s| s.codec_type.as_deref() == Some("audio"))
-        .count();
     let multi_audio_blocked = audio_count > 1
         && !(selection.audio_track_index.is_none()
             && audio.is_some_and(|selected| {
