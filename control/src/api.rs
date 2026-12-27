@@ -1417,11 +1417,10 @@ exec sleep 30
                 false,
             ),
         ] {
-            std::fs::write(
-                root.path().join("probe"),
+            crate::scripts::install_script(
+                &root.path().join("probe"),
                 format!("#!/bin/sh\nprintf '%s' '{probe_json}'\n"),
-            )
-            .unwrap();
+            );
             let body = json!({
                 "namespace": "fixture",
                 "input": {"url": url, "live": false},
@@ -1446,7 +1445,12 @@ exec sleep 30
                 body.to_string(),
             )
             .await;
-            assert_eq!(status, StatusCode::CREATED, "{case}");
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{case}: {}",
+                String::from_utf8_lossy(&created)
+            );
             let created: Value = serde_json::from_slice(&created).unwrap();
             assert_eq!(created["playback"]["video_mode"], expected_video_mode, "{case}");
             let args = std::fs::read_to_string(root.path().join("encoder.args")).unwrap();
