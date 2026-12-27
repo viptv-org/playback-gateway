@@ -1758,6 +1758,8 @@ impl PlaybackManager {
                 );
                 // Publish enough media for the reader's first playlist reload.
                 let mut audio_readiness = require_audio_packets.then(hls::AudioReadiness::default);
+                let ingest = session.ingest.clone();
+                let source_ended = || ingest.as_ref().is_some_and(|ingest| ingest.ended());
                 let ready = timeout(
                     Duration::from_secs(if pipeline.accelerated() { 12 } else { 30 }),
                     async {
@@ -1779,6 +1781,9 @@ impl PlaybackManager {
                                             detail = %reason.detail,
                                             "Playback engine startup failed"
                                         );
+                                        return false;
+                                    }
+                                    if source_ended() {
                                         return false;
                                     }
                                     return hls::output_ready(
@@ -1820,6 +1825,9 @@ impl PlaybackManager {
                                     return true;
                                 }
                             }
+                            if session.read_out().await {
+                                return false;
+                            }
                             output_changes.wait().await;
                         }
                     },
@@ -1831,6 +1839,10 @@ impl PlaybackManager {
                 }
                 if ready {
                     break;
+                }
+                if source_ended() {
+                    session.cleanup().await;
+                    return Err("Could not inspect source video safely; try another stream".into());
                 }
                 if pipeline.vaapi() {
                     // Downgrade VAAPI process-wide: the startup probe passed but

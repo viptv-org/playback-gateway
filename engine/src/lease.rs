@@ -51,6 +51,17 @@ pub(super) struct Session {
     pub(super) source_end: Option<source_end::SourceEnd>,
 }
 impl Session {
+    /// The shared input gets nothing more, and this output has made what there
+    /// was of it. One that has not written yet may still be starting.
+    pub(super) async fn read_out(&self) -> bool {
+        match &self.ingest {
+            Some(ingest) if ingest.closed() && self.stream.is_none() => {
+                hls::silent_for(&self.dir, hls::READ_OUT_SILENCE).await
+            }
+            Some(ingest) => !ingest.running(),
+            None => false,
+        }
+    }
     pub(super) async fn cleanup(mut self) {
         if let Some(stream) = &self.stream {
             stream.close();

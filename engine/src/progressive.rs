@@ -97,6 +97,7 @@ pub(super) enum ReaderInput<'a> {
     Playlist {
         extensions: &'a str,
         playlist: &'a std::path::Path,
+        from_first: bool,
     },
     /// The Matroska replay joined by the gateway on the reader's stdin.
     Joined,
@@ -108,6 +109,7 @@ impl<'a> ReaderInput<'a> {
             Self::Playlist {
                 extensions,
                 playlist,
+                from_first,
             } => {
                 cmd.args([
                     "-protocol_whitelist",
@@ -115,7 +117,7 @@ impl<'a> ReaderInput<'a> {
                     "-allowed_extensions",
                     extensions,
                     "-live_start_index",
-                    "-2",
+                    if from_first { "0" } else { "-2" },
                 ]);
                 playlist.as_os_str()
             }
@@ -396,6 +398,7 @@ mod tests {
             ReaderInput::Playlist {
                 extensions: "ts,m3u8",
                 playlist: std::path::Path::new("/media/x/index.m3u8"),
+                from_first: false,
             },
             Container::MpegTs,
         );

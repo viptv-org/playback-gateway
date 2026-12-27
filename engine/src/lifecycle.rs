@@ -33,6 +33,7 @@ impl PlaybackManager {
                 .ingest
                 .as_ref()
                 .is_some_and(|ingest| !ingest.running())
+                && session.read_out().await
             {
                 return false;
             }

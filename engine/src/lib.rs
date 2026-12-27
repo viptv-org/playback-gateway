@@ -10,6 +10,8 @@ mod audio_packets;
 #[cfg(feature = "media")]
 mod captions;
 #[cfg(feature = "media")]
+mod channel_end;
+#[cfg(feature = "media")]
 mod compat;
 #[cfg(feature = "media")]
 mod direct;
