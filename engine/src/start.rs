@@ -477,11 +477,7 @@ impl PlaybackManager {
             }
         };
         let probe_ms = probe_started.elapsed().as_millis() as u64;
-        let probe = if cached_probe.sound_only {
-            Arc::new(cached_probe.without_text_tracks())
-        } else {
-            cached_probe.clone()
-        };
+        let probe = cached_probe.for_output();
         let shared_scope = scope.clone().filter(|_| {
             live && caps.direct_hls != Some(false) && ingest::replay_indices(&probe).is_some()
         });
