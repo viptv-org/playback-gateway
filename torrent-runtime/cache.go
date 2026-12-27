@@ -27,6 +27,20 @@ func pieceKey(hash string, index int) string { return fmt.Sprintf("%s-%08x", has
 
 var ErrCapacity = errors.New("torrent cache capacity unavailable")
 var ErrCacheUnavailable = errors.New("torrent cache unavailable")
+var ErrDiskFull = errors.New("torrent cache disk full")
+
+// diskReserve stays free for everything else on the cache's disk.
+const diskReserve = 512 << 20
+
+func cacheLimit(limit, used, free, unit int64) (int64, error) {
+	if limit < unit*2 {
+		return 0, ErrCapacity
+	}
+	if limit = min(limit, free+used-diskReserve); limit < unit*2 {
+		return 0, ErrDiskFull
+	}
+	return limit, nil
+}
 
 // Cache owns a single namespace. The global lock protects inventory and pins;
 // entry locks serialize disk IO without blocking unrelated pieces. Pins retain
@@ -156,10 +170,9 @@ func OpenCache(root string, limit int64) (*Cache, error) {
 		c.Close()
 		return nil, errors.New("cache space unavailable")
 	}
-	c.limit = min(limit, max(0, free+c.used-(512<<20)))
-	if c.limit < unit*2 {
+	if c.limit, err = cacheLimit(limit, c.used, free, unit); err != nil {
 		c.Close()
-		return nil, ErrCapacity
+		return nil, err
 	}
 	if err = c.reserveLocked(0, ""); err != nil {
 		c.Close()
