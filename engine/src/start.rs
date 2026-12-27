@@ -1635,7 +1635,6 @@ impl PlaybackManager {
                     selected_subtitle.as_ref().filter(|_| !shared_captions)
                 {
                     let language = subtitle.language.as_deref().unwrap_or("und");
-                    let video_map = if sound_only { "" } else { "v:0," };
                     let audio_map = if selected_audio.is_some() { "a:0," } else { "" };
                     // Keep AV and WebVTT on the same post-seek timestamp clock. Without
                     // copyts, the nested MPEGTS muxer adds a private offset absent from VTT.
@@ -1644,7 +1643,7 @@ impl PlaybackManager {
                     }
                     cmd.arg("-var_stream_map")
                         .arg(format!(
-                            "{video_map}{audio_map}s:0,sgroup:subs,language:{language}"
+                            "v:0,{audio_map}s:0,sgroup:subs,language:{language}"
                         ));
                 }
                 let selected_index = selected_audio.as_ref().map(|audio| audio.input_index);

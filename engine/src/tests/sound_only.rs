@@ -95,6 +95,44 @@ async fn a_source_with_sound_only_has_one_plan_without_a_picture() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn text_beside_sound_without_a_picture_is_not_offered() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = scripted_probe(
+        root.path(),
+        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"},{"index":1,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}],"format":{"format_name":"matroska,webm","duration":"30"}}'"#,
+    );
+    let prepare = |selection| {
+        manager.prepare_with_selection(
+            "https://fixture.invalid/sound.mkv".into(),
+            HashMap::new(),
+            0.0,
+            None,
+            false,
+            false,
+            None,
+            selection,
+        )
+    };
+    let preferred = prepare(TrackSelection {
+        preferred_subtitle_language: Some("en".into()),
+        ..TrackSelection::default()
+    })
+    .await
+    .unwrap();
+    let plan = preferred.plan.clone().unwrap();
+    assert_eq!((plan.video_mode.as_str(), plan.subtitle_track), ("none", None));
+    drop(preferred);
+    let picked = prepare(TrackSelection {
+        subtitle_track_index: Some(1),
+        ..TrackSelection::default()
+    })
+    .await;
+    assert_eq!(picked.err().as_deref(), Some("Requested input subtitle track is unavailable"));
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_film_keeps_its_picture_and_sound_whatever_type_its_sound_has() {
     let root = tempfile::tempdir().unwrap();
     let manager = scripted_probe(
@@ -399,8 +437,11 @@ fn length(playlist: &str) -> f64 {
 async fn real_files_with_sound_only_play_from_the_place_asked_for_to_their_end() {
     let tools = Tools::new();
     tools.sound().await;
-    let cover = ["-i", "tone.m4a", "-f", "lavfi", "-i", COVER, "-map", "0:a", "-map", "1:v"];
-    let picture = ["-c:v", "mjpeg", "-frames:v", "1", "-disposition:v:0", "attached_pic"];
+    tools.make("cover.jpg", &["-f", "lavfi", "-i", COVER, "-frames:v", "1"]).await;
+    let cover = [
+        "-i", "tone.m4a", "-i", "cover.jpg", "-map", "0:a", "-map", "1:v", "-c:v", "copy",
+        "-disposition:v:0", "attached_pic",
+    ];
     tokio::fs::write(
         tools.path("chapters.txt"),
         ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=8\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1\nSTART=8\nEND=16\ntitle=Two\n",
@@ -409,8 +450,8 @@ async fn real_files_with_sound_only_play_from_the_place_asked_for_to_their_end()
     .unwrap();
     tools.make("plain.mkv", &["-i", "tone.m4a", "-c", "copy"]).await;
     tools.make("plain.ts", &["-i", "tone.m4a", "-c", "copy"]).await;
-    tools.make("cover.m4a", &[&cover[..], &picture, &["-c:a", "copy"]].concat()).await;
-    tools.make("cover.flac", &[&cover[..], &picture, &["-c:a", "flac"]].concat()).await;
+    tools.make("cover.m4a", &[&cover[..], &["-c:a", "copy"]].concat()).await;
+    tools.make("cover.flac", &[&cover[..], &["-c:a", "flac"]].concat()).await;
     tools
         .make(
             "chapters.m4b",
@@ -525,7 +566,7 @@ async fn real_sound_only_fits_receivers_that_ask_for_a_certain_output() {
 
 #[tokio::test]
 #[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
-async fn real_sound_with_text_keeps_both_on_one_clock() {
+async fn real_sound_with_text_plays_all_of_its_sound() {
     let tools = Tools::new();
     tools.sound().await;
     tokio::fs::write(
@@ -535,7 +576,7 @@ async fn real_sound_with_text_keeps_both_on_one_clock() {
     .await
     .unwrap();
     tools
-        .make("text.mkv", &["-i", "tone.m4a", "-i", "lines.srt", "-c:a", "copy", "-c:s", "srt"])
+        .make("text.mkv", &["-i", "tone.m4a", "-i", "lines.srt", "-c:a", "copy", "-c:s", "srt", "-metadata:s:s:0", "language=eng"])
         .await;
     let (base, server) = fixture_server(tools.root.path()).await;
     let manager = tools.manager(1);
@@ -549,22 +590,17 @@ async fn real_sound_with_text_keeps_both_on_one_clock() {
             false,
             None,
             TrackSelection {
-                subtitle_track_index: Some(1),
+                preferred_subtitle_language: Some("en".into()),
                 ..TrackSelection::default()
             },
         )
         .await
         .unwrap();
     assert_eq!(output.video_mode, "none");
-    assert!(output.url.ends_with("/master.m3u8"));
-    finished_playlist(&manager, &output).await;
+    assert!(output.subtitle_tracks.is_empty() && !output.subtitles_supported);
+    let playlist = finished_playlist(&manager, &output).await;
+    assert!((length(&playlist) - 8.0).abs() < 0.3, "{playlist}");
     tools.plays_tone(&manager, &output, 880.0).await;
-    let master = String::from_utf8(served(&manager, &output, "master.m3u8").await).unwrap();
-    let list = master.split("URI=\"").nth(1).and_then(|rest| rest.split('"').next()).expect(&master);
-    let text = String::from_utf8(rendition(&manager, &output, list, usize::MAX).await).unwrap();
-    assert!(!text.contains("Before."), "{text}");
-    let cue = text.lines().zip(text.lines().skip(1)).find(|(_, line)| *line == "After.").expect(&text);
-    assert!(cue.0.starts_with("00:02.0") || cue.0.starts_with("00:00:02.0"), "{text}");
     manager.shutdown().await;
     server.abort();
 }
@@ -574,7 +610,7 @@ async fn real_sound_with_text_keeps_both_on_one_clock() {
 async fn real_source_whose_picture_is_unreadable_stays_refused() {
     let tools = Tools::new();
     tools.sound().await;
-    for (file, codec) in [("film.ts", "mpeg2video"), ("film.mkv", "mpeg2video"), ("film.mp4", "mpeg4")] {
+    for (file, codec) in [("film.ts", "mpeg2video"), ("film.mkv", "mpeg2video"), ("film.mp4", "libx264")] {
         tools.film(file, codec).await;
     }
     for (file, stream_type, content) in [
@@ -585,7 +621,7 @@ async fn real_source_whose_picture_is_unreadable_stays_refused() {
         tools.edited("film.ts", file, |ts| hide_picture(ts, stream_type, content)).await;
     }
     tools.edited("film.mkv", "unknown.mkv", |bytes| replace_all(bytes, b"V_MPEG2", b"V_MPEG9")).await;
-    tools.edited("film.mp4", "unknown.mp4", |bytes| replace_all(bytes, b"mp4v", b"mp9v")).await;
+    tools.edited("film.mp4", "unknown.mp4", |bytes| replace_all(bytes, b"avc1", b"zvc1")).await;
     tools.make("sound.m3u8", &["-i", "tone.m4a", "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0"]).await;
     tokio::fs::write(tools.path("empty.m3u8"), "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n")
         .await
@@ -710,6 +746,7 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
     tools.plays_tone(&manager, &radio, 440.0).await;
     let receiver = Capabilities {
         receiver: Some(stereo_ts_receiver()),
+        direct_hls: None,
         ..stereo_caps()
     };
     let second = start("radio.ts", receiver).await.unwrap();
