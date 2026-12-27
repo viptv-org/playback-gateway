@@ -1841,9 +1841,7 @@ impl PlaybackManager {
                 }
                 if source_ended() {
                     session.cleanup().await;
-                    return Err(
-                        "Could not inspect source video safely; try another stream".into(),
-                    );
+                    return Err("Could not inspect source video safely; try another stream".into());
                 }
                 if pipeline.vaapi() {
                     // Downgrade VAAPI process-wide: the startup probe passed but
