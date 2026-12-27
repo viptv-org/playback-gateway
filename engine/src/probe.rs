@@ -26,7 +26,7 @@ struct ProbeFrame {
     top_field_first: Option<u8>,
 }
 
-pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,duration,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,sample_rate,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id";
+pub(super) const FULL_PROBE_ENTRIES: &str = "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,codec_tag,start_time,duration,bit_rate,width,height,pix_fmt,sample_aspect_ratio,profile,level,channels,sample_rate,avg_frame_rate,r_frame_rate,color_transfer,field_order:stream_tags=language,title,BPS,BPS-eng:stream_disposition=default,comment,hearing_impaired,visual_impaired,forced,attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id";
 
 pub(super) fn decoded_field_order(bytes: &[u8]) -> Result<Probe, ProbeFailure> {
     let mut document: ProbeDocument =
@@ -552,7 +552,11 @@ impl PlaybackManager {
             return Some(entry.probe.clone());
         }
         tracing::info!(live, "Source inspection cache miss");
-        let probe = Arc::new(self.probe_source(url, headers, permits, sample_original_audio).await?);
+        let mut probe = self
+            .probe_source(url, headers, permits.clone(), sample_original_audio)
+            .await?;
+        probe.sound_only = self.sound_only(&probe, url, headers, permits).await.ok()?;
+        let probe = Arc::new(probe);
         self.store_probe_cache(url, headers, live, scope, probe.clone())
             .await;
         Some(probe)
@@ -759,7 +763,7 @@ impl PlaybackManager {
         // The reduced form keeps every field the delivery decision needs, including
         // SDR/HDR transfer evidence, while shrinking a response that failed to parse.
         let entries = if reduced {
-            "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,start_time,bit_rate,width,height,pix_fmt,channels,avg_frame_rate,color_transfer:stream_tags=BPS,BPS-eng:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id"
+            "format=duration,format_name,start_time,bit_rate,size:stream=index,codec_type,codec_name,codec_tag,start_time,bit_rate,width,height,pix_fmt,channels,avg_frame_rate,color_transfer:stream_tags=BPS,BPS-eng:stream_disposition=attached_pic:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id"
         } else {
             FULL_PROBE_ENTRIES
         };

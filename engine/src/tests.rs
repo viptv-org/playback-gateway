@@ -11,6 +11,7 @@ mod receiver;
 mod recovery;
 mod remux;
 mod selection;
+mod sound_only;
 mod throttle;
 mod vaapi;
 

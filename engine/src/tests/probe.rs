@@ -486,7 +486,7 @@ async fn unreadable_probe_output_falls_back_to_a_reduced_entry_set() {
     // must still describe the source instead of failing playback.
     let manager = scripted_probe(
         root.path(),
-        r#"for arg in "$@"; do case "$arg" in *stream_disposition*) printf '%s' 'not json'; exit 0; esac; done; printf '%s' '{"format":{"format_name":"matroska,webm","duration":"120"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}]}'"#,
+        r#"for arg in "$@"; do case "$arg" in *stream_disposition=default*) printf '%s' 'not json'; exit 0; esac; done; printf '%s' '{"format":{"format_name":"matroska,webm","duration":"120"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}]}'"#,
     );
     let probe = manager
         .probe("http://example.com/video", "", None)

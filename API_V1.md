@@ -108,14 +108,26 @@ first 48 demuxed packets. Managed HLS checks up to eight of the published startu
 segments for audio packets. MPEG-TS reads at most 32 MiB across those segments.
 A track starting within this window preserves its original timestamps. Startup
 fails if no audio arrives within the window and startup deadline. Explicit
-audio-only conversion requires copyable video at the requested position and a
-selected audio track. Video-only inputs remain video-only. Inspection and
+audio-only conversion requires a selected audio track and, when the source has
+video, copyable video at the requested position. Video-only inputs remain
+video-only. Inspection and
 required-track failures fail preparation. Progressive delivery only accepts
 automatic conversion without an audio policy. Use HLS for `stereo_aac`.
 Omitting the policy preserves codec-based planning. Clients check
 `/v1/capabilities` for `"stereo_aac": true` before sending the policy. On older
 gateways, request HLS with AAC and `conversion: "audio"` (or `"audio_video"` when
 video conversion is also required).
+
+A source with sound and no picture, on demand or live, is delivered as HLS with
+its sound only: `video_mode` is `"none"`, `video_codec` is empty and `width` and
+`height` are 0. Cover pictures and chapter pictures are not video. Its copied
+sound starts at the requested position, not at a keyframe. `conversion` `video`
+plans it like `auto`, `audio_video` like `audio`; `progressive` is refused. Text
+tracks inside it are not offered in this output.
+`video_mode` and `audio_mode` are never both `"none"`. A source that may have a
+picture FFmpeg can't read is not sound only and fails preparation as before: an
+unidentified stream, MPEG-TS private data of an unknown kind, MPEG-TS sound whose
+stream type isn't one for sound, or an HLS playlist that names a picture.
 
 A preferred subtitle language picks a text track in that language, the default
 one first, skipping signs-only tracks (forced, or titled signs/songs/forced
