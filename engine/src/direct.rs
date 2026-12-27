@@ -73,9 +73,14 @@ pub(super) struct Direct {
 #[derive(Default)]
 struct LiveRelay {
     advancing: AtomicBool,
-    closed: std::sync::OnceLock<Instant>,
+    closed: std::sync::Mutex<Option<Instant>>,
 }
 impl LiveRelay {
+    fn closed(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
     /// A channel that closes its playlist while it plays keeps it open for the
     /// viewer. One that was closed from the start is a recording.
     fn follow(&self, playlist: String) -> String {
@@ -84,12 +89,13 @@ impl LiveRelay {
         }
         if !playlist.contains("#EXT-X-ENDLIST") {
             self.advancing.store(true, Ordering::Release);
+            *self.closed() = None;
             return playlist;
         }
         if !self.advancing.load(Ordering::Acquire) {
             return playlist;
         }
-        self.closed.get_or_init(Instant::now);
+        self.closed().get_or_insert_with(Instant::now);
         hls::without_end(playlist)
     }
 }
@@ -136,7 +142,7 @@ impl Direct {
     pub(super) fn over(&self) -> bool {
         self.live
             .as_ref()
-            .and_then(|live| live.closed.get())
+            .and_then(|live| *live.closed())
             .is_some_and(|closed| closed.elapsed() >= hls::LIVE_STALL_LIMIT)
     }
     pub(super) async fn root_playlist(&self) -> Result<Bytes, String> {

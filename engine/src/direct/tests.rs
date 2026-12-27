@@ -697,12 +697,16 @@ async fn an_ended_channel_is_over_once_its_viewers_had_time_to_play_the_rest() {
     assert!(!direct.over());
     let live = LiveRelay {
         advancing: AtomicBool::new(true),
-        closed: Instant::now().checked_sub(hls::LIVE_STALL_LIMIT).unwrap().into(),
+        closed: std::sync::Mutex::new(Instant::now().checked_sub(hls::LIVE_STALL_LIMIT)),
     };
     assert!(!live.follow(ended).contains("#EXT-X-ENDLIST"));
     let mut direct = Arc::try_unwrap(direct).unwrap_or_else(|_| panic!("one owner"));
     direct.live = Some(live);
     assert!(direct.over());
+    let goes_on = "#EXTM3U\n#EXTINF:6,\nsegment.ts\n#EXTINF:6,\nnext.ts\n";
+    let live = direct.live.as_ref().unwrap();
+    assert_eq!(live.follow(goes_on.to_owned()), goes_on);
+    assert!(!direct.over());
     task.abort();
 }
 #[tokio::test]
