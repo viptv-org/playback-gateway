@@ -70,6 +70,7 @@ type Cache struct {
 	closeErr        error
 	stopped         chan struct{}
 	waiters         map[string]*pieceWaiter
+	refused         writeRefusal
 }
 
 type cacheEntry struct {
@@ -594,6 +595,9 @@ func (p *cachePiece) WriteAt(b []byte, off int64) (int, error) {
 	if n > 0 {
 		e.recordWrite(off, off+int64(n))
 		c.notifyPieceLocked(e.key)
+	}
+	if err == nil {
+		c.refused = writeRefusal{}
 	}
 	if err == nil && !payloadRecord(p.key) {
 		e.verifying = true

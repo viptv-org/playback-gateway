@@ -99,7 +99,9 @@ compressed/encrypted entries are specifically refused.
 default 2 GiB and minimum 256 MiB. The runtime uses piece-addressed storage,
 counts incomplete writes and records, and retains verified pieces across
 stop/restart. It keeps 512 MiB of the disk free; with less than that, the worker
-doesn't open (`torrent_cache_disk_full` in the log). The runtime directory is
+doesn't open (`torrent_cache_disk_full` in the log). When the disk fills up while
+a torrent plays, the worker tries again every second and fails the torrent after
+20 seconds, with the same word in the log. The runtime directory is
 `DATA_DIR/torrent-cache/shared-runtime-v2`, with exclusive worker ownership.
 `TORRENT_PIECE_CACHE_BYTES` and `TORRENT_LISTEN_PORT` are legacy comparison
 settings and do not configure the shared Go transport. Output spooling has its

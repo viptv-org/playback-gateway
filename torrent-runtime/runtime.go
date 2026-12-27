@@ -30,6 +30,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const maxPeerAttempts = 200
+
 type Config struct {
 	completionOnly       bool   // Private qualification control; never serialized.
 	CacheDir             string `json:"cache_dir"`
@@ -37,6 +39,7 @@ type Config struct {
 	ReadaheadBytes       int64  `json:"readahead_bytes"`
 	MaxInputs            int    `json:"max_inputs,omitempty"`
 	MaxHandles           int    `json:"max_handles,omitempty"`
+	PeerAttempts         int    `json:"peer_attempts,omitempty"`
 	clientTuning         func(*torrent.ClientConfig)
 	primeHeaders         bool
 	utpDialDelay         time.Duration
@@ -132,7 +135,10 @@ func newRuntime(cfg Config, privateFixture bool) (*Runtime, error) {
 	if cfg.MaxHandles == 0 {
 		cfg.MaxHandles = 32
 	}
-	if cfg.MaxInputs < 1 || cfg.MaxInputs > 8 || cfg.MaxHandles < 1 || cfg.MaxHandles > 64 {
+	if cfg.PeerAttempts == 0 {
+		cfg.PeerAttempts = maxPeerAttempts
+	}
+	if cfg.MaxInputs < 1 || cfg.MaxInputs > 8 || cfg.MaxHandles < 1 || cfg.MaxHandles > 64 || cfg.PeerAttempts < 1 || cfg.PeerAttempts > maxPeerAttempts {
 		return nil, errors.New("invalid runtime limits")
 	}
 	c, err := OpenCache(cfg.CacheDir, cfg.CacheBytes)
@@ -184,9 +190,9 @@ func newRuntime(cfg Config, privateFixture bool) (*Runtime, error) {
 		cc.HeaderObfuscationPolicy.Preferred = false
 		// Metadata discovery can otherwise queue the first useful peer behind
 		// stalled handshakes. The global cap bounds the burst across all inputs.
-		cc.DialRateLimiter = rate.NewLimiter(200, 200)
-		cc.HalfOpenConnsPerTorrent = 200
-		cc.TotalHalfOpenConns = 200
+		cc.DialRateLimiter = rate.NewLimiter(rate.Limit(cfg.PeerAttempts), cfg.PeerAttempts)
+		cc.HalfOpenConnsPerTorrent = cfg.PeerAttempts
+		cc.TotalHalfOpenConns = min(2*cfg.PeerAttempts, maxPeerAttempts)
 		cc.EstablishedConnsPerTorrent = 200
 		r.playbackPeerCap = 55
 		cc.NominalDialTimeout = 4 * time.Second
@@ -409,9 +415,12 @@ func (r *Runtime) Prepare(parent context.Context, source Source, expires time.Ti
 	if len(spec.InfoBytes) == 0 {
 		spec.InfoBytes = r.restoreMetainfo(spec.InfoHash.HexString())
 	}
-	t, _, err := r.client.AddTorrentSpec(spec)
+	t, added, err := r.client.AddTorrentSpec(spec)
 	if err != nil {
 		return nil, errors.New("torrent admission failed")
+	}
+	if added {
+		r.retryRefusedWrites(t)
 	}
 	token := make([]byte, 32)
 	if _, err = rand.Read(token); err != nil {
@@ -466,7 +475,7 @@ func (h *Handle) prepare(index, archiveIndex *int, expectedSize *int64, selectio
 		return
 	}
 	if err := h.saveMetainfo(); err != nil {
-		h.fail("metadata_cache_unavailable")
+		h.fail(h.r.cache.refusalReason("metadata_cache_unavailable"))
 		return
 	}
 	files := h.t.Files()
@@ -547,7 +556,7 @@ func (h *Handle) prepare(index, archiveIndex *int, expectedSize *int64, selectio
 		return
 	}
 	if err := h.saveSelection(selectionKey, selected, resolvedArchiveIndex, length, f.Length()); err != nil {
-		h.fail("metadata_cache_unavailable")
+		h.fail(h.r.cache.refusalReason("metadata_cache_unavailable"))
 		return
 	}
 	h.mu.Lock()
@@ -645,7 +654,9 @@ func (h *Handle) ReportFirstFrame() error {
 }
 func (h *Handle) fail(code string) {
 	h.mu.Lock()
-	h.progress.Error = code
+	if h.progress.Error == "" {
+		h.progress.Error = code
+	}
 	h.progress.Ready = false
 	h.mu.Unlock()
 	h.Close()

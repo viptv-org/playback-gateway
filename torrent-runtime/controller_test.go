@@ -103,7 +103,7 @@ func TestRetiredControllerRecordsRemainBoundedUntilExplicitClose(t *testing.T) {
 	if !first.OK {
 		t.Fatal("initial handle refused")
 	}
-	c.handles[first.Handle].Close()
+	c.handles[first.Handle].fail("disk_full")
 	var limited reply
 	json.Unmarshal(c.Call(prepare), &limited)
 	if limited.OK || limited.Error != "handle_limit" {
@@ -114,6 +114,9 @@ func TestRetiredControllerRecordsRemainBoundedUntilExplicitClose(t *testing.T) {
 	json.Unmarshal(c.Call(closeRequest), &closed)
 	if !closed.OK {
 		t.Fatal("retired handle cleanup refused")
+	}
+	if closed.Progress == nil || closed.Progress.Error != "disk_full" {
+		t.Fatalf("closing a failed handle hides its reason: %+v", closed.Progress)
 	}
 	var next reply
 	json.Unmarshal(c.Call(prepare), &next)

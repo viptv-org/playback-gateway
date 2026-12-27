@@ -26,18 +26,18 @@ unsupported. DHT/peer traffic is the documented opt-in transport-policy exceptio
 Metainfo and direct archive fetches retain vetted DNS/redirect/egress rules.
 Headers apply to those HTTP fetches; magnets require empty headers.
 
-Ready responses additionally include `input_file: {"index":0,"name":"clip.mkv",
+Ready responses additionally include `input_file: {"index":0,"name":"media",
 "size":123456}` for the selected playable file. Archive metadata describes the
-selected member. Only its basename/size/index are returned, never an infohash,
-peer list, cache path or private loopback capability. Namespaces, key quotas,
+selected member. A torrent's `name` is always `media`; an HTTP archive gives the
+member's basename. An infohash, peer list, cache path or private loopback
+capability is never returned. Namespaces, key quotas,
 idempotency, viewer leases and media authorization retain their existing rules.
 Pending source preparations count toward admission before network activity;
 cancellation retains their charge until owned work settles.
 
 Stored RAR members support byte ranges across ordered volumes with no spool
-copy. Compressed torrent members must finish bounded, verified extraction before
-playback, then support seeking within the completed spool. Partial-progress seek,
-encrypted archives and direct compressed HTTP RAR are unsupported. Capacity
+copy. Compressed members are refused with `422 compressed_archive_unsupported`,
+encrypted ones with `422 encrypted_archive_unsupported`. Capacity
 refusal is `429 torrent_cache_capacity`; preparation timeout is `504
 startup_timeout`; preparation/processing failures are redacted `502` errors.
 Outputs continue through the existing FFmpeg planner; public raw torrent/archive

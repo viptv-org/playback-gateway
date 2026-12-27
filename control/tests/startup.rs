@@ -209,7 +209,14 @@ while IFS= read -r request; do
       else
         printf '%s\n' '{"version":2,"ok":true}'
       fi ;;
-    *'"op":"prepare"'*) printf '%s\n' '{"version":2,"ok":false,"error":"handle_limit"}' ;;
+    *'"op":"prepare"'*)
+      if [ -e 'FILLED_LATER' ]; then
+        printf '%s\n' '{"version":2,"ok":true,"handle":"1"}'
+      else
+        printf '%s\n' '{"version":2,"ok":false,"error":"handle_limit"}'
+      fi ;;
+    *'"op":"observe"'* | *'"op":"close"'*)
+      printf '%s\n' '{"version":2,"ok":true,"progress":{"stage":"buffering","ready":false,"error":"disk_full"}}' ;;
     *) printf '%s\n' '{"version":2,"ok":true}' ;;
   esac
 done
@@ -220,12 +227,15 @@ async fn a_full_disk_costs_torrents_only_until_there_is_room_again() {
     use serde_json::{json, Value};
     let root = tempfile::tempdir().unwrap();
     let disk_full = root.path().join("disk-full");
+    let filled_later = root.path().join("filled-later");
     std::fs::write(&disk_full, "").unwrap();
     write_script(&root.path().join("ffmpeg"), PASSING_SCRIPT);
     write_script(&root.path().join("ffprobe"), PASSING_SCRIPT);
     write_script(
         &root.path().join("torrent-worker"),
-        &TORRENT_WORKER.replace("DISK_FULL", &disk_full.display().to_string()),
+        &TORRENT_WORKER
+            .replace("DISK_FULL", &disk_full.display().to_string())
+            .replace("FILLED_LATER", &filled_later.display().to_string()),
     );
     let servers::Gateway { child, address, .. } = servers::gateway(
         gateway_with(root.path(), &root.path().join("state"))
@@ -269,9 +279,12 @@ async fn a_full_disk_costs_torrents_only_until_there_is_room_again() {
         ("first", 503, "torrent_worker_unavailable"),
         ("second", 503, "torrent_worker_unavailable"),
         ("with-room", 429, "input_capacity"),
+        ("full-again", 429, "torrent_cache_capacity"),
     ] {
-        if attempt == "with-room" {
-            std::fs::remove_file(&disk_full).unwrap();
+        match attempt {
+            "with-room" => std::fs::remove_file(&disk_full).unwrap(),
+            "full-again" => std::fs::write(&filled_later, "").unwrap(),
+            _ => {}
         }
         let answer = play(attempt).send().await.unwrap();
         assert_eq!(answer.status().as_u16(), status, "{attempt}");
@@ -280,7 +293,8 @@ async fn a_full_disk_costs_torrents_only_until_there_is_room_again() {
     }
     assert!(terminated(child).await.success());
     let log = std::fs::read_to_string(root.path().join("log")).unwrap();
-    assert_eq!(log.matches("torrent_cache_disk_full").count(), 1, "{log}");
+    assert_eq!(log.matches("torrent_cache_disk_full").count(), 2, "{log}");
+    assert_eq!(log.matches("Torrent source failed").count(), 1, "{log}");
     assert_eq!(
         log.matches("Torrents are available again").count(),
         1,

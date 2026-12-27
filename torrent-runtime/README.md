@@ -45,6 +45,9 @@ waits for any engine publication, synchronizes engine completion, and only
 then deletes its bytes. The allocation charge remains until deletion. A failed
 unlink terminates cache access and wakes waiting writers. A restart checks persisted records; incomplete or corrupt records cannot
 be served. Final handle closure retains verified data for an authorized replay.
+A refused chunk write pauses that torrent's download for a second. When the disk
+has taken nothing for 20 seconds, its handles fail with `disk_full` or, with room
+on the disk, `cache_unavailable`; the runtime stays open for the next torrent.
 
 With the owner's 2026-10-22 approval of Stremio-style early playback, ordinary
 selected-file HTTP reads may expose contiguous received blocks before their
@@ -62,8 +65,9 @@ disabled, and discovery enables trackers, DHT, PEX, TCP and uTP. Bench-only
 connection, TCP head-start and header-priming experiments are unexported configuration hooks;
 their results must not be mistaken for production defaults.
 
-The streaming runtime configures an upstream dial burst/rate of 50, fifty
-half-open attempts per torrent, a 4 s nominal/1 s minimum connection budget, and
+The streaming runtime configures an upstream dial burst/rate and half-open
+attempts per torrent of `peer_attempts` (200 when `open` leaves it out; the
+gateway asks for 50), a 4 s nominal/1 s minimum connection budget, and
 selected-file head priming. Plain BitTorrent handshakes are preferred, with
 encrypted fallback and both TCP/uTP retained. Container tail demand starts when
 the player requests it. Reader demand starts with at most 4 MiB and expands

@@ -128,6 +128,8 @@ func (c *Controller) call(input []byte) reply {
 		case "first_frame":
 			err = h.ReportFirstFrame()
 		case "close":
+			p := h.Observe()
+			r.Progress = &p
 			delete(c.handles, request.Handle)
 			err = settleWithin(func() error { h.Close(); return nil })
 		}

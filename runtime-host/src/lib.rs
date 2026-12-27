@@ -125,7 +125,7 @@ impl Worker {
             stalled_at: AtomicU64::new(u64::MAX),
             stalls: AtomicU32::new(0),
         };
-        let response = owner.call(json!({"op":"open","config":{"cache_dir":cache,"cache_bytes":capacity,"readahead_bytes":32<<20,"max_inputs":8,"max_handles":64}}), Duration::from_secs(8))?;
+        let response = owner.call(json!({"op":"open","config":{"cache_dir":cache,"cache_bytes":capacity,"readahead_bytes":32<<20,"max_inputs":8,"max_handles":64,"peer_attempts":50}}), Duration::from_secs(8))?;
         if response["ok"] != true {
             return Err(if response["error"] == "disk_full" {
                 WorkerError::DiskFull

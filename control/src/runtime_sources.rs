@@ -381,6 +381,9 @@ fn close_owned(worker: &Worker, handle: &str) -> Result<(), &'static str> {
                 || reply["error"] == "handle_unavailable"
                 || reply["terminate"] == true =>
         {
+            if let Some(reason) = failure_reason(&reply["progress"]) {
+                tracing::warn!(source_tag = %crate::diagnostics::tag(handle), reason, "Torrent source failed");
+            }
             Ok(())
         }
         Ok(_) => Err("torrent_worker_unsettled"),
@@ -434,6 +437,12 @@ fn progress_failure(progress: &Value) -> Option<&'static str> {
         runtime_failure(code)
     })
 }
+fn failure_reason(progress: &Value) -> Option<&'static str> {
+    if progress["error"] == "disk_full" {
+        return Some("torrent_cache_disk_full");
+    }
+    progress_failure(progress)
+}
 fn runtime_failure(code: &str) -> &'static str {
     match code {
         "compressed_archive_unsupported" => "compressed_archive_unsupported",
@@ -444,7 +453,9 @@ fn runtime_failure(code: &str) -> &'static str {
         }
         "startup_stalled" | "startup_deadline" => "startup_timeout",
         "authority_expired" => "session_expired",
-        "cache_unavailable" | "metadata_cache_unavailable" => "torrent_cache_capacity",
+        "cache_unavailable" | "metadata_cache_unavailable" | "disk_full" => {
+            "torrent_cache_capacity"
+        }
         "input_limit" | "handle_limit" => "input_capacity",
         "private_torrent_unsupported"
         | "invalid_metadata"
