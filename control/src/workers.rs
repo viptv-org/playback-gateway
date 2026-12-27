@@ -3547,7 +3547,11 @@ pub(crate) mod tests {
     }
 
     async fn script_ran(root: &tempfile::TempDir, count: &str) {
-        eventually(count, || root.path().join(count).exists().then_some(())).await
+        eventually(count, || {
+            let written = std::fs::metadata(root.path().join(count)).map_or(0, |file| file.len());
+            (written > 0).then_some(())
+        })
+        .await
     }
 
     pub(crate) async fn fixture(stall: bool) -> (tempfile::TempDir, Arc<Workers>, Principal) {
@@ -3603,6 +3607,15 @@ for n in 000000000 000000001 000000002; do
     printf '#EXTINF:2,\nsegment-%s.ts\n' "$n" >> "$last.tmp"
 done
 mv "$last.tmp" "$last"
+case "$*" in *independent_segments*)
+    while test -e "$0" && ! test -e "$0.silent"; do
+        sleep 1
+        now=$(date +%s)
+        cp "$dir/segment-000000002.ts" "$dir/segment-$now.ts"
+        # No length: a reconnect resumes at the sum of all lengths.
+        printf '#EXTINF:0,\nsegment-%s.ts\n' "$now" >> "$last"
+    done ;;
+esac
 exec sleep 30
 "#
         };
@@ -3845,7 +3858,15 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             .await
             .unwrap();
         assert_eq!(rejoined.job_id, first.job_id);
-        tokio::time::sleep(Duration::from_millis(6500)).await;
+        std::fs::write(root.path().join("encoder.silent"), "").unwrap();
+        let engine_id = workers.active.lock().unwrap()[&first.job_id].id.clone();
+        tokio::time::timeout(HANG_GUARD, async {
+            while !workers.engine.live_output_stalled(&engine_id).await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("a silent source must count as stalled");
         let fresh = workers
             .create(&principal, &request(1920), "fresh", 7)
             .await
