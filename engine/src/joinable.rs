@@ -859,8 +859,9 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     #[tokio::test]
     #[ignore = "requires configured real FFmpeg/ffprobe; loopback fixtures only"]
     async fn real_hls_outputs_show_every_picture_and_caption_of_a_growing_matroska_replay() {
-        const SECONDS: usize = 60;
+        const SECONDS: usize = 45;
         const BURST: usize = 15;
+        const CLOCK: i64 = 10;
         let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
         let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -893,6 +894,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             .args(["-x264-params", "nal-hrd=cbr:scenecut=0", "-b:v", "400k"])
             .args(["-minrate", "400k", "-maxrate", "400k", "-bufsize", "400k"])
             .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "srt"])
+            .args(["-output_ts_offset", &CLOCK.to_string()])
             .arg(&channel)
             .status()
             .unwrap();
@@ -971,13 +973,14 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
                     .filter_map(|line| line.strip_prefix("second ")?.parse::<i64>().ok())
                     .collect();
                 let due: Vec<_> = (0..SECONDS as i64)
-                    .filter(|second| second * 1000 < end && second * 1000 + 900 > start)
+                    .filter(|second| (CLOCK + second) * 1000 < end)
+                    .filter(|second| (CLOCK + second) * 1000 + 900 > start)
                     .collect();
                 assert_eq!(listed, due, "{name}: captions of {start} to {end} ms");
                 for second in listed {
-                    let cue = format!(
-                        "00:00:{second:02}.000 --> 00:00:{second:02}.900\nsecond {second:02}\n"
-                    );
+                    let clock = CLOCK + second;
+                    let cue =
+                        format!("00:00:{clock}.000 --> 00:00:{clock}.900\nsecond {second:02}\n");
                     assert!(captions.contains(&cue), "{name}: {captions}");
                 }
                 shown.extend(piece);
