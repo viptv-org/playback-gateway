@@ -9,6 +9,16 @@ const SECONDS: f64 = 16.0;
 const TONES: &str = "aevalsrc='0.4*sin(880*PI*t*(1+gte(t,8)))':s=48000:d=16";
 const PICTURE: &str = "testsrc2=size=160x90:rate=25:duration=16";
 const COVER: &str = "color=red:size=64x64:rate=1:duration=1";
+const NOISE: &[u8] = &[0x55];
+const SILENT_MP3_FRAME: [u8; 417] = {
+    let mut frame = [0; 417];
+    frame[0] = 0xff;
+    frame[1] = 0xfb;
+    frame[2] = 0x90;
+    frame
+};
+const MPEG2_VIDEO: u8 = 0x02;
+const AAC: u8 = 0x0f;
 
 fn converting(reason: &str) -> TrackSelection {
     TrackSelection {
@@ -80,6 +90,38 @@ async fn a_source_with_sound_only_has_one_plan_without_a_picture() {
         past_the_end.err().as_deref(),
         Some("Playback position is past the end of this source")
     );
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_film_keeps_its_picture_and_sound_whatever_type_its_sound_has() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = scripted_probe(
+        root.path(),
+        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","codec_tag":"0x001b","profile":"High","level":31,"width":1280,"height":720,"pix_fmt":"yuv420p","field_order":"progressive","avg_frame_rate":"25/1"},{"index":1,"codec_type":"audio","codec_name":"mp3","codec_tag":"0x0034","channels":2,"sample_rate":"48000"}],"format":{"format_name":"mpegts","duration":"30"}}'"#,
+    );
+    let prepared = manager
+        .prepare_with_selection(
+            "https://fixture.invalid/film.ts".into(),
+            HashMap::new(),
+            0.0,
+            Some(Capabilities {
+                max_width: 1920,
+                max_height: 1080,
+                ..Capabilities::default()
+            }),
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    let plan = prepared.plan.clone().unwrap();
+    assert_ne!(plan.video_mode, "none");
+    assert_eq!((plan.width, plan.height), (1280, 720));
+    assert_eq!(plan.audio_track, Some(1));
     manager.shutdown().await;
 }
 
@@ -258,7 +300,10 @@ impl Tools {
             .output()
             .await
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&streams.stdout).trim(), "audio");
+        let listed = String::from_utf8_lossy(&streams.stdout);
+        let mut kinds: Vec<_> = listed.lines().filter(|line| !line.is_empty()).collect();
+        kinds.dedup();
+        assert_eq!(kinds, ["audio"]);
     }
 }
 
@@ -273,9 +318,8 @@ fn replace_all(bytes: &mut [u8], from: &[u8], to: &[u8]) {
     assert!(found > 0);
 }
 
-fn set_picture_stream_type(ts: &mut [u8], to: u8) {
+fn set_stream_type(ts: &mut [u8], from: u8, to: u8) {
     const PMT_PID: u16 = 0x1000;
-    const MPEG2_VIDEO: u8 = 0x02;
     let length = |high: u8, low: u8| usize::from(u16::from_be_bytes([high & 0x0f, low]));
     let mut found = 0;
     for packet in ts.as_chunks_mut::<188>().0 {
@@ -288,7 +332,7 @@ fn set_picture_stream_type(ts: &mut [u8], to: u8) {
         let checksum = section.len() - 4;
         let mut stream = 12 + length(section[10], section[11]);
         while stream < checksum {
-            if section[stream] == MPEG2_VIDEO {
+            if section[stream] == from {
                 section[stream] = to;
                 found += 1;
             }
@@ -302,6 +346,30 @@ fn set_picture_stream_type(ts: &mut [u8], to: u8) {
         section[checksum..].copy_from_slice(&crc.to_be_bytes());
     }
     assert!(found > 0);
+}
+
+fn set_picture_content(ts: &mut [u8], content: &[u8]) {
+    const PICTURE_PID: u16 = 0x100;
+    let mut content = content.iter().copied().cycle();
+    for packet in ts.as_chunks_mut::<188>().0 {
+        if u16::from_be_bytes([packet[1] & 0x1f, packet[2]]) != PICTURE_PID {
+            continue;
+        }
+        let mut start = 4;
+        if packet[3] & 0x20 != 0 {
+            start += 1 + usize::from(packet[4]);
+        }
+        if packet[1] & 0x40 != 0 {
+            start += 9 + usize::from(packet[start + 8]);
+        }
+        packet[start..].fill_with(|| content.next().unwrap());
+    }
+}
+
+/// FFmpeg names a picture of an unknown type by its content, so that has to be unreadable too.
+fn hide_picture(ts: &mut [u8], stream_type: u8, content: &[u8]) {
+    set_stream_type(ts, MPEG2_VIDEO, stream_type);
+    set_picture_content(ts, content);
 }
 
 async fn finished_playlist(manager: &PlaybackManager, response: &PlaybackResponse) -> String {
@@ -356,11 +424,20 @@ async fn real_files_with_sound_only_play_from_the_place_asked_for_to_their_end()
     )
     .await
     .unwrap();
+    tools.make("fragments.m3u8", &["-i", "tone.m4a", "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_segment_type", "fmp4"]).await;
+    tools.make("tone.aac", &["-i", "tone.m4a", "-c", "copy"]).await;
+    tools.make("tone.ac3", &["-i", "tone.m4a", "-c:a", "ac3"]).await;
     tools.film("film.ts", "mpeg2video").await;
-    tools.edited("film.ts", "sections.ts", |ts| set_picture_stream_type(ts, 0x05)).await;
-    let mut silence = [0; 417];
-    silence[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
-    tokio::fs::write(tools.path("silence.mp3"), silence.repeat(613)).await.unwrap();
+    tools.edited("film.ts", "sections.ts", |ts| set_stream_type(ts, MPEG2_VIDEO, 0x05)).await;
+    tokio::fs::write(tools.path("silence.mp3"), SILENT_MP3_FRAME.repeat(613)).await.unwrap();
+    for (list, segment) in [("aac.m3u8", "tone.aac"), ("ac3.m3u8", "tone.ac3"), ("mp3.m3u8", "silence.mp3")] {
+        tokio::fs::write(
+            tools.path(list),
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:16,\n{segment}\n#EXT-X-ENDLIST\n"),
+        )
+        .await
+        .unwrap();
+    }
 
     let (base, server) = fixture_server(tools.root.path()).await;
     let manager = tools.manager(1);
@@ -374,6 +451,10 @@ async fn real_files_with_sound_only_play_from_the_place_asked_for_to_their_end()
         ("chapters.m4b", 8.0, "copy", Some(880.0)),
         ("list.m3u8", 0.0, "copy", Some(440.0)),
         ("master.m3u8", 8.0, "copy", Some(880.0)),
+        ("fragments.m3u8", 8.0, "copy", Some(880.0)),
+        ("aac.m3u8", 0.0, "copy", Some(440.0)),
+        ("ac3.m3u8", 0.0, "encode", Some(440.0)),
+        ("mp3.m3u8", 0.0, "encode", None),
         ("sections.ts", 0.0, "copy", Some(440.0)),
         ("silence.mp3", 8.0, "encode", None),
     ] {
@@ -496,8 +577,12 @@ async fn real_source_whose_picture_is_unreadable_stays_refused() {
     for (file, codec) in [("film.ts", "mpeg2video"), ("film.mkv", "mpeg2video"), ("film.mp4", "mpeg4")] {
         tools.film(file, codec).await;
     }
-    for (file, stream_type) in [("unknown.ts", 0x34), ("private.ts", 0x06)] {
-        tools.edited("film.ts", file, |ts| set_picture_stream_type(ts, stream_type)).await;
+    for (file, stream_type, content) in [
+        ("unknown.ts", 0x34, NOISE),
+        ("guessed.ts", 0x34, &SILENT_MP3_FRAME[..]),
+        ("private.ts", 0x06, NOISE),
+    ] {
+        tools.edited("film.ts", file, |ts| hide_picture(ts, stream_type, content)).await;
     }
     tools.edited("film.mkv", "unknown.mkv", |bytes| replace_all(bytes, b"V_MPEG2", b"V_MPEG9")).await;
     tools.edited("film.mp4", "unknown.mp4", |bytes| replace_all(bytes, b"mp4v", b"mp9v")).await;
@@ -513,7 +598,7 @@ async fn real_source_whose_picture_is_unreadable_stays_refused() {
     .unwrap();
     let (base, server) = fixture_server(tools.root.path()).await;
     let manager = tools.manager(1);
-    for file in ["unknown.ts", "private.ts", "unknown.mkv", "unknown.mp4", "lost.m3u8"] {
+    for file in ["unknown.ts", "guessed.ts", "private.ts", "unknown.mkv", "unknown.mp4", "lost.m3u8"] {
         let answer = manager
             .start(format!("{base}/{file}"), HashMap::new(), 0.0, None, false)
             .await;
@@ -576,8 +661,10 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
         .make("radio.ts", &["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-ac", "2", "-c:a", "aac", "-b:a", "128k"])
         .await;
     tools.film("film.ts", "mpeg2video").await;
-    tools.edited("film.ts", "sections.ts", |ts| set_picture_stream_type(ts, 0x05)).await;
-    tools.edited("film.ts", "unknown.ts", |ts| set_picture_stream_type(ts, 0x34)).await;
+    tools.edited("film.ts", "sections.ts", |ts| set_stream_type(ts, MPEG2_VIDEO, 0x05)).await;
+    tools.edited("film.ts", "unknown.ts", |ts| hide_picture(ts, 0x34, NOISE)).await;
+    tools.edited("film.ts", "guessed.ts", |ts| hide_picture(ts, 0x34, &SILENT_MP3_FRAME)).await;
+    tools.edited("film.ts", "odd-sound.ts", |ts| set_stream_type(ts, AAC, 0x90)).await;
     let dir = tools.root.path().to_path_buf();
     let router = axum::Router::new().route(
         "/:file",
@@ -634,8 +721,14 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
     assert_eq!(sections.video_mode, "none");
     assert!(manager.stop(&sections.id).await);
 
-    let unknown = start("unknown.ts", Capabilities::default()).await;
-    assert_eq!(unknown.map(|output| output.video_mode).expect_err("refused"), NO_PICTURE);
+    let film = start("odd-sound.ts", Capabilities::default()).await.unwrap();
+    assert_eq!((film.video_mode.as_str(), film.selected_audio.is_some()), ("encode", true));
+    assert!(manager.stop(&film.id).await);
+
+    for file in ["unknown.ts", "guessed.ts"] {
+        let answer = start(file, Capabilities::default()).await;
+        assert_eq!(answer.map(|output| output.video_mode).expect_err(file), NO_PICTURE);
+    }
     manager.shutdown().await;
     server.abort();
 }

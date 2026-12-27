@@ -9,19 +9,40 @@ const TS_DATA: [u32; 18] = [
 ];
 const TS_PRIVATE_DATA: u32 = 0x06;
 const CUEI: u32 = u32::from_le_bytes(*b"CUEI");
+/// MPEG-TS stream types whose sound FFmpeg reads from the type or its descriptors.
+const TS_SOUND: [u32; 17] = [
+    0x06, 0x0f, 0x11, 0x1c, 0x2d, 0x2e, 0x81, 0x82, 0x83, 0x84, 0x85, 0x87, 0x8a, 0xa1, 0xa2, 0xc1,
+    0xc2,
+];
 
 const SOUND_AND_TEXT_CODECS: [&str; 17] = [
     "mp4a", "ac-3", "ec-3", "ac-4", "opus", "flac", "mp3", "alac", "vorbis", "dtsc", "dtse",
     "dtsh", "dtsl", "dtsx", "mhm1", "stpp", "wvtt",
 ];
 
+/// FFmpeg guesses the codec of a stream of any other type and often takes noise for MP3.
+pub(super) fn guessed_sound(format_name: &str, codec: &str, tag: u32) -> bool {
+    format_name
+        .split(',')
+        .any(|name| matches!(name, "mpegts" | "hls"))
+        && match tag {
+            0 | 0x03 | 0x04 | 0x100.. => false,
+            _ => !TS_SOUND.contains(&tag) || matches!(codec, "mp1" | "mp2" | "mp3"),
+        }
+}
+
 impl ProbeStream {
-    fn may_be_unread_picture(&self) -> bool {
+    fn may_be_unread_picture(&self, format_name: &str) -> bool {
         let tag = self
             .codec_tag
             .as_deref()
             .and_then(|tag| u32::from_str_radix(tag.trim_start_matches("0x"), 16).ok());
         match self.codec_type.as_deref() {
+            Some("audio") => guessed_sound(
+                format_name,
+                self.codec_name.as_deref().unwrap_or_default(),
+                tag.unwrap_or_default(),
+            ),
             None | Some("unknown") => tag.is_none_or(|tag| tag != CUEI && !TS_DATA.contains(&tag)),
             Some("data") => {
                 tag == Some(TS_PRIVATE_DATA)
@@ -40,13 +61,11 @@ impl Probe {
             && !self
                 .streams
                 .iter()
-                .any(|stream| stream.is_video() || stream.may_be_unread_picture())
+                .any(|stream| stream.is_video() || stream.may_be_unread_picture(self.format_name()))
     }
 
-    fn is_hls(&self) -> bool {
-        self.format["format_name"]
-            .as_str()
-            .is_some_and(|names| names.split(',').any(|name| name == "hls"))
+    fn format_name(&self) -> &str {
+        self.format["format_name"].as_str().unwrap_or_default()
     }
 }
 
@@ -96,7 +115,7 @@ impl PlaybackManager {
         if !probe.lists_only_sound() {
             return Ok(false);
         }
-        if !probe.is_hls() {
+        if !probe.format_name().split(',').any(|name| name == "hls") {
             return Ok(true);
         }
         let source = direct::Direct::prepare_with(
@@ -144,6 +163,34 @@ mod tests {
         assert!(probe(serde_json::json!([sound])).lists_only_sound());
         assert!(!probe(serde_json::json!([])).lists_only_sound());
         assert!(!probe(serde_json::json!([{"codec_type":"subtitle","codec_name":"subrip"}])).lists_only_sound());
+    }
+
+    #[test]
+    fn sound_that_ffmpeg_only_guessed_may_be_a_picture() {
+        for (format, codec, tag, guessed, case) in [
+            ("mpegts", "mp3", "0x0034", true, "an unknown type"),
+            ("hls", "mp3", "0x0080", true, "a user private type"),
+            ("mpegts", "mp3", "0x0006", true, "MP3 in private data"),
+            ("mpegts", "mp3", "0x0003", false, "MPEG-1 sound"),
+            ("mpegts", "mp2", "0x0004", false, "MPEG-2 sound"),
+            ("mpegts", "aac", "0x000f", false, "AAC"),
+            ("mpegts", "aac_latm", "0x0011", false, "LATM"),
+            ("mpegts", "eac3", "0x0006", false, "DVB sound in private data"),
+            ("mpegts", "ac3", "0x0081", false, "ATSC sound"),
+            ("mpegts", "ac3", "0x332d4341", false, "sound named by its registration"),
+            ("hls", "aac", "0x0000", false, "plain AAC segments"),
+            ("hls", "mp3", "0x0000", false, "plain MP3 segments"),
+            ("hls", "ac3", "0x0000", false, "plain AC-3 segments"),
+            ("hls", "aac", "0x6134706d", false, "fragmented MP4"),
+            ("avi", "mp3", "0x0055", false, "a container with its own tags"),
+        ] {
+            let facts: Probe = serde_json::from_value(serde_json::json!({
+                "streams": [{"index":0,"codec_type":"audio","codec_name":codec,"codec_tag":tag}],
+                "format": {"format_name":format}
+            }))
+            .unwrap();
+            assert_eq!(facts.lists_only_sound(), !guessed, "{case}");
+        }
     }
 
     #[test]
