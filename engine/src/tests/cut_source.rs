@@ -427,8 +427,8 @@ async fn real_film_opens_past_a_listed_length_that_is_too_short() {
 
     let sound = recovery::matroska_sound(root.path(), &ffmpeg, "60").await;
     let mut sound = real_job(Film::whole(recovery::listing(&sound, 10.0))).await;
-    assert_eq!(sound.reopen(40.0).await, Ok(0.0));
     assert_eq!(sound.reopen(70.0).await, Err(MSG_PAST_THE_END.to_owned()));
+    assert_eq!(sound.reopen(40.0).await, Ok(0.0));
     sound.manager.shutdown().await;
 
     let mut honest = real_job(Film::whole(film)).await;
