@@ -1313,19 +1313,11 @@ impl PlaybackManager {
                         cmd.args(["-c:v", decoder]);
                     }
                 }
-                let mut network_input = String::new();
-                if let Some(ingest) = &session.ingest {
+                let input: std::ffi::OsString = if let Some(ingest) = &session.ingest {
                     contain_media_process(&mut cmd);
-                    cmd.args([
-                        "-protocol_whitelist",
-                        "file",
-                        "-allowed_extensions",
-                        ingest.extensions(),
-                        "-live_start_index",
-                        "-2",
-                    ]);
+                    ingest.input().open(&mut cmd).to_owned()
                 } else {
-                    network_input = source_input(
+                    source_input(
                         &mut cmd,
                         validated.as_str(),
                         &header_block,
@@ -1335,8 +1327,9 @@ impl PlaybackManager {
                         } else {
                             Reconnect::OnDemand
                         },
-                    );
-                }
+                    )
+                    .into()
+                };
                 // Input is never paced to realtime. A live input already arrives in
                 // realtime, and `-re` only withheld the upstream's initial burst (an
                 // HLS source starts three segments behind its edge), which pinned
@@ -1363,12 +1356,7 @@ impl PlaybackManager {
                 if sound_only && !live {
                     cmd.args(["-readrate", SOUND_ONLY_READ_RATE]);
                 }
-                cmd.arg("-i");
-                if let Some(ingest) = &session.ingest {
-                    cmd.arg(&ingest.playlist);
-                } else {
-                    cmd.arg(&network_input);
-                }
+                cmd.arg("-i").arg(input);
                 if !sound_only {
                     cmd.args(["-map", "0:V:0"]);
                 }
@@ -1572,6 +1560,9 @@ impl PlaybackManager {
                     let mut child = cmd
                         .spawn()
                         .map_err(|_| "Playback engine unavailable".to_owned())?;
+                    if let Some(ingest) = &session.ingest {
+                        ingest.feed(&mut child, std::future::pending());
+                    }
                     let output = child.stdout.take().ok_or("Media output unavailable")?;
                     let progress = child.stderr.take().ok_or("Media progress unavailable")?;
                     let stream =
@@ -1725,6 +1716,9 @@ impl PlaybackManager {
                     .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|_| "Playback engine unavailable".to_owned())?;
+                if let Some(ingest) = &session.ingest {
+                    ingest.feed(&mut child, std::future::pending());
+                }
                 session.diagnostics = failure::StderrTail::attach(&mut child);
                 session.child = Some(child);
                 session.upstream = session

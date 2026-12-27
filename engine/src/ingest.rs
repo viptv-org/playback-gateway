@@ -133,8 +133,8 @@ async fn within_budget(dir: &std::path::Path, limit: u64) -> bool {
 }
 
 /// The private Matroska replay's segment muxer. Every segment is a complete
-/// Matroska file that starts on a keyframe; progressive readers join them with
-/// `joinable`, shared HLS outputs read the playlist directly.
+/// Matroska file that starts on a keyframe; every output joins them with
+/// `joinable`.
 pub(super) fn matroska_replay_args(cmd: &mut Command, dir: &std::path::Path) {
     cmd.args([
         "-f",
@@ -564,19 +564,48 @@ impl SharedIngest {
             .and_then(|index| self.initial_segments.get(&index).copied())
             .unwrap_or(HLS_INITIAL_SEGMENT_SECONDS)
     }
-    pub(super) fn extensions(&self) -> &'static str {
-        self.kind.extensions()
-    }
     pub(super) fn index(&self, original: u32) -> Result<u32, String> {
         self.indices
             .get(&original)
             .copied()
             .ok_or_else(|| "Replay track unavailable".into())
     }
-    /// The private replay is segmented Matroska, which a progressive reader
-    /// must join (see `joinable`) rather than read through the HLS demuxer.
+    /// The private replay is segmented Matroska, which a reader must join (see
+    /// `joinable`) rather than read through the HLS demuxer.
     pub(super) fn matroska(&self) -> bool {
         self.kind == ReplayKind::Matroska
+    }
+    /// How an output reads this replay. Its process then needs [`Self::feed`].
+    pub(super) fn input(&self) -> progressive::ReaderInput<'_> {
+        if self.matroska() {
+            progressive::ReaderInput::Joined
+        } else {
+            progressive::ReaderInput::Playlist {
+                extensions: self.kind.extensions(),
+                playlist: &self.playlist,
+            }
+        }
+    }
+    /// Joins a Matroska replay into a reader started with [`Self::input`]. The
+    /// join ends with the replay, at the first write to a reader that is gone,
+    /// or when `stopped` resolves, and then closes the reader's stdin.
+    pub(super) fn feed(
+        &self,
+        reader: &mut Child,
+        stopped: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let (Some(mut stdin), Some(replay)) = (reader.stdin.take(), self.playlist.parent()) else {
+            return;
+        };
+        let replay = replay.to_owned();
+        tokio::spawn(async move {
+            tokio::select! {
+                error = joinable::follow(&replay, &mut stdin) => {
+                    tracing::debug!(?error, "Matroska replay join ended");
+                }
+                _ = stopped => {}
+            }
+        });
     }
     pub(super) fn running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::Acquire)

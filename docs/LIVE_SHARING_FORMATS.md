@@ -41,9 +41,10 @@ qualify a newly built service image, physical device or hardware decoder.
 
 Verified `ffv1` video or `flac` audio now selects private Matroska segments and a
 rolling M3U8 list; other eligible AV codecs retain the original private TS path.
-Public HLS format and JSON are unchanged. Only gateway-owned `.mkv,.m3u8` local
-files are allowed to private readers; network protocols/headers never propagate.
-This is actual FFmpeg internal demux adaptation, not standard public Matroska HLS.
+Public HLS format and JSON are unchanged. An output can open nothing but the
+joined stream on its stdin (see [transport seams](#remaining-transport-seams));
+network protocols/headers never propagate. This is an internal adaptation, not
+standard public Matroska HLS.
 
 The two real native fixtures use FFV1+two FLAC tracks, and H264+two FLAC tracks.
 Source indices audio0/video1/audio2 normalize to private video0/audio1/audio2.
@@ -132,10 +133,10 @@ physical decoder or hardware acceptance.
 - **Joining the private Matroska replay (#11).** The segment muxer writes every
   `segment-*.mkv` as a complete Matroska file. FFmpeg's HLS demuxer joins the
   files into one byte stream for one Matroska demuxer, which meets a second
-  EBML header at each boundary, resyncs about one segment backwards and either
-  loses media or produces backward timestamps; a copy-only Matroska muxer
-  stalled on that. A progressive Matroska reader therefore never uses the HLS
-  demuxer. The gateway follows the private playlist itself and writes the
+  EBML header at each boundary, resyncs and either loses media or produces
+  backward timestamps. No output of a Matroska replay therefore uses the HLS
+  demuxer: progressive viewers, HLS outputs and continuous fMP4 all get the
+  same feed. The gateway follows the private playlist itself and writes the
   reader's stdin one continuous stream: the EBML header, an unknown-size
   Segment, Info and Tracks once, then only the Clusters of each listed segment
   (SeekHead, Cues, Tags and Void describe one file and are dropped). Clusters
@@ -143,9 +144,9 @@ physical decoder or hardware acceptance.
   header plus any later run of segments is valid Matroska. The reader's input
   is limited to that pipe. Unexpected layouts, truncated or unfinished
   segments, an evicted segment the reader has not reached, and a removed
-  replay all fail the join instead of skipping media. The replay on disk and
-  its shared HLS outputs are unchanged; the three named Matroska HLS fixtures
-  above pass with the joiner in place.
+  replay all fail the join instead of skipping media; the output then ends as
+  failed. A late output starts at the second-newest listed segment. Timestamps
+  stay on the source clock, which shared captions use too.
 - Progressive evidence is the real-FFmpeg fixture
   `real_progressive_viewers_share_one_upstream_late_join_decodes_and_last_release_reaps`
   (MPEG-TS H264/AAC over plain loopback HTTP: two viewers, one upstream, a late
@@ -158,6 +159,9 @@ physical decoder or hardware acceptance.
   the HLS-demuxer reader loses media or jumps backwards, and that the joined
   reader delivers every segment with no backward timestamp, starts on a
   keyframe and decodes with `-xerror`.
+  `joinable::tests::real_hls_outputs_show_every_picture_and_caption_of_a_growing_matroska_replay`
+  compares every picture and caption of a first and a late HLS output with the
+  source, by time and content.
   Progressive fixtures serve one long Matroska container instead of repeating
   short files with regressing source timestamps. Image fixtures renew viewer
   leases while measuring slow-reader eviction; reads do not renew leases.
