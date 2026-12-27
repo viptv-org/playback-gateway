@@ -64,6 +64,12 @@ impl Probe {
                 .any(|stream| stream.is_video() || stream.may_be_unread_picture(self.format_name()))
     }
 
+    /// Without a picture FFmpeg's HLS muxer also cuts at a text packet and loses that segment.
+    pub(super) fn drop_text_tracks(&mut self) {
+        self.streams
+            .retain(|stream| stream.codec_type.as_deref() != Some("subtitle"));
+    }
+
     fn format_name(&self) -> &str {
         self.format["format_name"].as_str().unwrap_or_default()
     }
