@@ -77,6 +77,7 @@ pub(super) const HLS_THROTTLE_TICK: Duration = Duration::from_millis(100);
 /// Longer than `Reconnect::OnDemand` waits for a source that comes back.
 pub(super) const ON_DEMAND_STALL_LIMIT: Duration = Duration::from_secs(45);
 pub(super) const LIVE_STALL_LIMIT: Duration = Duration::from_secs(20);
+pub(super) const READ_OUT_SILENCE: Duration = Duration::from_secs(5);
 
 /// Consumption-paced on-demand encoding. Live inputs are never suspended:
 /// they arrive in realtime and an upstream socket must keep being read.
@@ -904,6 +905,24 @@ pub(super) async fn progressing(dir: &std::path::Path, limit: Duration) -> bool 
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age <= limit)
+}
+
+/// An output that wrote something, and nothing more for this long.
+pub(super) async fn silent_for(dir: &std::path::Path, limit: Duration) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return false;
+    };
+    let mut newest = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Ok(meta) = entry.metadata().await {
+            if meta.len() > 0 {
+                newest = newest.max(meta.modified().ok());
+            }
+        }
+    }
+    newest
+        .and_then(|written| written.elapsed().ok())
+        .is_some_and(|ago| ago >= limit)
 }
 
 pub(super) struct DemuxedAudioMeta {

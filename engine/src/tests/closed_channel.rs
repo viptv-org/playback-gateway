@@ -38,6 +38,12 @@ fn writes(then: &str) -> String {
     format!("{WRITES_THREE_PARTS}{then}\n")
 }
 
+/// What a probe says of an HLS channel. Only a closed playlist and an open one
+/// that keeps every part have a length.
+fn hls(length: Option<f64>) -> serde_json::Value {
+    serde_json::json!({"format_name": "hls", "duration": length})
+}
+
 /// A manager with a scripted encoder, and a channel for it. `lists` answers each
 /// look at the channel by its number.
 struct Channel {
@@ -50,7 +56,7 @@ struct Channel {
 }
 impl Channel {
     async fn new(
-        format: &str,
+        format: serde_json::Value,
         encoder: &str,
         lists: impl Fn(usize) -> String + Clone + Send + Sync + 'static,
     ) -> Self {
@@ -82,7 +88,7 @@ impl Channel {
                 {"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360},
                 {"index":1,"codec_type":"audio","codec_name":"aac","channels":2}
             ],
-            "format": {"format_name": format}
+            "format": format
         });
         let (probe, ffmpeg) = (root.path().join("probe"), root.path().join("encoder"));
         crate::scripts::install_script(&probe, format!("#!/bin/sh\nprintf '%s' '{facts}'\n"));
@@ -128,12 +134,13 @@ struct Watched {
 /// An ingest whose encoder writes three parts a run, until it stops or `runs`
 /// runs have begun.
 async fn watch(
-    encoder_ends: &str,
+    format: serde_json::Value,
+    encoder: &str,
     runs: usize,
     limit: Duration,
     lists: impl Fn(usize) -> String + Clone + Send + Sync + 'static,
 ) -> Watched {
-    let channel = Channel::new("hls", &writes(encoder_ends), lists).await;
+    let channel = Channel::new(format, encoder, lists).await;
     let probe = Arc::new(serde_json::from_value(channel.facts.clone()).unwrap());
     let ingest = channel
         .manager
@@ -162,7 +169,8 @@ async fn watch(
 async fn a_channel_that_stays_closed_is_given_up_without_reading_it_again() {
     let ended = Instant::now();
     let limit = Duration::from_secs(25);
-    let watched = watch("sleep 1", 9, limit, |_| listing(100, 4, true)).await;
+    let encoder = writes("sleep 1");
+    let watched = watch(hls(None), &encoder, 9, limit, |_| listing(100, 4, true)).await;
     assert_eq!(watched.runs.len(), 1, "{:?}", watched.runs);
     assert!(!watched.running);
     assert_eq!(watched.looks.len(), 5);
@@ -177,8 +185,9 @@ async fn a_channel_that_stays_closed_is_given_up_without_reading_it_again() {
 #[tokio::test]
 async fn a_channel_that_goes_on_is_read_from_its_first_new_part() {
     let limit = Duration::from_secs(15);
+    let encoder = writes("sleep 1");
     let after = |goes_on: String| {
-        watch("sleep 1", 2, limit, move |look| match look {
+        watch(hls(None), &encoder, 2, limit, move |look| match look {
             1 | 2 => listing(100, 4, true),
             _ => goes_on.clone(),
         })
@@ -212,18 +221,68 @@ async fn a_channel_that_goes_on_is_read_from_its_first_new_part() {
 #[tokio::test]
 async fn an_open_channel_that_stops_moving_is_read_again_as_it_is() {
     let limit = Duration::from_secs(15);
-    let watched = watch("exec sleep 30", 2, limit, |_| listing(100, 4, false)).await;
+    let encoder = writes("exec sleep 30");
+    let watched = watch(hls(None), &encoder, 2, limit, |_| listing(100, 4, false)).await;
     assert!(watched.running);
     assert_eq!(watched.runs.len(), 2, "{:?}", watched.runs);
     assert!(!watched.runs[1].contains("-live_start_index"));
     assert_eq!(watched.looks.len(), 0);
 }
 
-/// How a viewer's start fails, and after how long.
-async fn failed_start(format: &str, file: &str, encoder: &str) -> (String, Duration) {
-    let channel = Channel::new(format, encoder, |_| listing(100, 4, true)).await;
-    let began = Instant::now();
-    let started = channel
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recording_is_read_at_its_own_pace_and_goes_on_where_its_source_broke_off() {
+    const PACE: &str = "-readrate 1 -readrate_initial_burst 10";
+    let reads = |then: &str| writes(then).replace("EXTINF:0.2", "EXTINF:1.4");
+    let (skips, fails, hangs) = (
+        reads("sleep 1"),
+        reads("sleep 1; exit 1"),
+        reads("exec sleep 30"),
+    );
+    let recording = |encoder, runs| {
+        let limit = Duration::from_secs(30);
+        watch(hls(Some(8.0)), encoder, runs, limit, |_| {
+            listing(0, 4, true)
+        })
+    };
+    let (skips, fails, hangs) = tokio::join!(
+        recording(&skips, 3),
+        recording(&fails, 2),
+        recording(&hangs, 2)
+    );
+    assert!(!skips.running && fails.running && hangs.running);
+    for watched in [&skips, &fails, &hangs] {
+        let runs = &watched.runs;
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs[0].contains(&format!("{PACE} -i ")), "{}", runs[0]);
+        assert!(
+            runs[1].contains(&format!("{PACE} -ss 4.100 -i ")),
+            "{}",
+            runs[1]
+        );
+        assert!(
+            runs[1].contains("-output_ts_offset 4.300000"),
+            "{}",
+            runs[1]
+        );
+    }
+    assert_eq!(fails.looks.len(), 1);
+    assert_eq!(skips.looks.len(), 6);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_open_channel_with_a_length_is_not_a_recording() {
+    let encoder = writes("exec sleep 30");
+    let watched = watch(hls(Some(8.0)), &encoder, 1, Duration::from_secs(5), |_| {
+        listing(0, 4, false)
+    })
+    .await;
+    assert!(!watched.runs[0].contains("-readrate"), "{:?}", watched.runs);
+}
+
+async fn start(channel: &Channel, file: &str) -> Result<PlaybackResponse, String> {
+    channel
         .manager
         .prepare_shared_with_selection(
             channel.url.replace("channel.m3u8", file),
@@ -238,7 +297,55 @@ async fn failed_start(format: &str, file: &str, encoder: &str) -> (String, Durat
         .await
         .unwrap()
         .start()
-        .await;
+        .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_output_slower_than_the_end_of_its_channel_still_starts_and_plays_the_rest() {
+    let ingest = writes("sleep 1; exit 0");
+    let encoder = format!(
+        r##"case "$*" in *http://*) {ingest} ;; esac
+for argument do [ "$before" = -i ] && replay=$argument; before=$argument; done
+sleep 4
+for n in 0 1 2; do
+    sleep 3.5
+    [ -e "$replay" ] || exit 1
+    printf fixture > "${{before%/*}}/segment-00000000$n.ts"
+    parts="$parts#EXTINF:1.4,
+segment-00000000$n.ts
+"
+    printf "#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:0
+$parts" > "$before.tmp"
+    mv "$before.tmp" "$before"
+done
+exec sleep 30
+"##
+    );
+    let channel = Channel::new(hls(None), &encoder, |_| listing(100, 4, true)).await;
+    let output = start(&channel, "channel.m3u8").await.unwrap();
+    let ready = Instant::now();
+    assert!(!channel.manager.input_running(&output.id).await);
+    while channel.manager.heartbeat(&output.id).await {
+        assert!(ready.elapsed() < Duration::from_secs(10));
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        ready.elapsed() > Duration::from_secs(4),
+        "{:?}",
+        ready.elapsed()
+    );
+    channel.close().await;
+}
+
+/// How a viewer's start fails, and after how long.
+async fn failed_start(format: &str, file: &str, encoder: &str) -> (String, Duration) {
+    let format = serde_json::json!({ "format_name": format });
+    let channel = Channel::new(format, encoder, |_| listing(100, 4, true)).await;
+    let began = Instant::now();
+    let started = start(&channel, file).await;
     let took = began.elapsed();
     let runs = channel.runs();
     let outputs = runs.iter().filter(|run| !run.contains("http://")).count();
@@ -262,18 +369,15 @@ while [ -e "$replay" ]; do sleep 0.1; done"#;
         failed_start("mpegts", "channel.ts", &stream),
     );
     assert_eq!(closed.0, UNREADABLE);
-    assert!(closed.1 < Duration::from_secs(10), "{:?}", closed.1);
+    assert!(closed.1 < Duration::from_secs(15), "{:?}", closed.1);
     assert_eq!(refused.0, UNREADABLE);
     assert!(refused.1 > Duration::from_secs(10), "{:?}", refused.1);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
-async fn a_real_channel_that_closes_and_opens_again_shows_every_part_once() {
+/// A manager with the real FFmpeg, and ten parts of two seconds next to its media.
+async fn real_parts(root: &std::path::Path) -> Arc<PlaybackManager> {
     let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
     let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
-    let root = tempfile::tempdir().unwrap();
     let made = Command::new(&ffmpeg)
         .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
         .arg("testsrc2=size=320x180:rate=25:duration=20")
@@ -281,12 +385,88 @@ async fn a_real_channel_that_closes_and_opens_again_shows_every_part_once() {
         .args(["-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p"])
         .args(["-c:a", "aac", "-ac", "2", "-f", "hls", "-hls_time", "2"])
         .args(["-hls_list_size", "0", "-hls_segment_filename"])
-        .arg(root.path().join("part%d.ts"))
-        .arg(root.path().join("whole.m3u8"))
+        .arg(root.join("part%d.ts"))
+        .arg(root.join("whole.m3u8"))
         .status()
         .await
         .unwrap();
     assert!(made.success());
+    PlaybackManager::new(Config {
+        ffmpeg,
+        ffprobe,
+        root: root.join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    })
+}
+
+fn every_part() -> Vec<String> {
+    (0..10).map(|number| format!("part{number}.ts")).collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
+async fn a_real_recording_whose_source_is_gone_for_a_while_is_read_once_for_all_viewers() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = real_parts(root.path()).await;
+    // Longer than FFmpeg tries again before it skips every part that is left.
+    let began = Instant::now();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (parts, asks) = (root.path().to_owned(), asked.clone());
+    let app = Router::new().route(
+        "/:file",
+        get(move |Path(file): Path<String>| {
+            let answer: Response = if (4.0..10.0).contains(&began.elapsed().as_secs_f64()) {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else if file == "recording.m3u8" {
+                listing(0, 10, true).into_response()
+            } else {
+                let part = std::fs::read(parts.join(&file)).unwrap();
+                asks.lock().unwrap().push(file);
+                part.into_response()
+            };
+            async move { answer }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/recording.m3u8", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let probe: Arc<Probe> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "streams": [
+                {"index":0,"codec_type":"video","codec_name":"h264","width":320,"height":180},
+                {"index":1,"codec_type":"audio","codec_name":"aac","channels":2}
+            ],
+            "format": hls(Some(20.0))
+        }))
+        .unwrap(),
+    );
+    let viewer = || manager.shared_ingest("scope", &url, "", probe.clone());
+    let ingest = viewer().await.unwrap();
+    for at in [2, 12] {
+        sleep(Duration::from_secs(at).saturating_sub(began.elapsed())).await;
+        assert!(Arc::ptr_eq(&ingest, &viewer().await.unwrap()), "{at}");
+    }
+    timeout(Duration::from_secs(60), async {
+        while ingest.running() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the recording ends");
+    assert_eq!(*asked.lock().unwrap(), every_part());
+    drop(ingest);
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
+async fn a_real_channel_that_closes_and_opens_again_shows_every_part_once() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = real_parts(root.path()).await;
     // Closed from 6 s to 11 s, and for good from 17 s on.
     let began = Arc::new(std::sync::OnceLock::<Instant>::new());
     let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -316,13 +496,6 @@ async fn a_real_channel_that_closes_and_opens_again_shows_every_part_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/channel.m3u8", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let manager = PlaybackManager::new(Config {
-        ffmpeg,
-        ffprobe,
-        root: root.path().join("media"),
-        max_sessions: 1,
-        ttl: Duration::from_secs(60),
-    });
     let output = manager
         .prepare_shared_with_selection(
             url,
@@ -346,8 +519,7 @@ async fn a_real_channel_that_closes_and_opens_again_shows_every_part_once() {
     })
     .await
     .expect("the channel is given up");
-    let every_part: Vec<_> = (0..10).map(|number| format!("part{number}.ts")).collect();
-    assert_eq!(*asked.lock().unwrap(), every_part);
+    assert_eq!(*asked.lock().unwrap(), every_part());
     manager.shutdown().await;
     server.abort();
 }

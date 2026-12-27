@@ -1758,7 +1758,8 @@ impl PlaybackManager {
                 );
                 // Publish enough media for the reader's first playlist reload.
                 let mut audio_readiness = require_audio_packets.then(hls::AudioReadiness::default);
-                let source_ended = || session.ingest.as_ref().is_some_and(|ingest| ingest.ended());
+                let ingest = session.ingest.clone();
+                let source_ended = || ingest.as_ref().is_some_and(|ingest| ingest.ended());
                 let ready = timeout(
                     Duration::from_secs(if pipeline.accelerated() { 12 } else { 30 }),
                     async {
@@ -1824,7 +1825,7 @@ impl PlaybackManager {
                                     return true;
                                 }
                             }
-                            if source_ended() {
+                            if session.read_out().await {
                                 return false;
                             }
                             output_changes.wait().await;
