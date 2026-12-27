@@ -348,7 +348,9 @@ async fn start(channel: &Channel, file: &str) -> Result<PlaybackResponse, String
 #[cfg(unix)]
 #[tokio::test]
 async fn an_output_begins_with_the_first_part_of_a_recording() {
-    let encoder = writes("exec sleep 30").replace("EXTINF:0.2", "EXTINF:1.4");
+    const SAID: &str = "Input #0, hls, from 'x':\n  Duration: 00:00:08.00, start: 0.0";
+    let writes = writes("exec sleep 30").replace("EXTINF:0.2", "EXTINF:1.4");
+    let encoder = format!("echo \"{SAID}\" >&2\n{writes}");
     for (closed, begins) in [(true, "0"), (false, "-2")] {
         let lists = move |_| listing(0, 4, closed);
         let channel = Channel::new(hls(Some(8.0)), &encoder, lists).await;
