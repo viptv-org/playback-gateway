@@ -176,7 +176,7 @@ fn probe_command(program: &PathBuf, url: &str) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.args(["-v", "error"]);
-    lease::input_args(&mut command, "");
+    lease::input_args(&mut command, "", Reconnect::OnDemand);
     let entries = format!(
         "{}:frame=stream_index,interlaced_frame,top_field_first:frame_tags=:frame_side_data=",
         probe::FULL_PROBE_ENTRIES
@@ -211,7 +211,7 @@ fn ffmpeg_command(program: &PathBuf, url: &str) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-    lease::input_args(&mut command, "");
+    lease::input_args(&mut command, "", Reconnect::OnDemand);
     command.args([
         "-i",
         url,

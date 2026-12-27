@@ -248,7 +248,7 @@ async fn sanitized_input_carries_no_credentials_proxy_or_relaxation() {
         .unwrap();
     let block = "Authorization: Bearer secret\r\nx-playback-egress-proxy: http://10.0.0.1:3128\r\n";
     let mut cmd = Command::new("ffmpeg");
-    let input = source_input(&mut cmd, &url, block, Some(&sanitizer));
+    let input = source_input(&mut cmd, &url, block, Some(&sanitizer), Reconnect::OnDemand);
     let args = args(&cmd);
     assert_eq!(input, sanitizer.url());
     assert!(input.starts_with("http://127.0.0.1:"));
@@ -265,7 +265,7 @@ async fn sanitized_input_carries_no_credentials_proxy_or_relaxation() {
     assert!(args.iter().any(|arg| arg == "-reconnect"));
     // Without a sanitizer the origin input is unchanged.
     let mut cmd = Command::new("ffmpeg");
-    assert_eq!(source_input(&mut cmd, &url, block, None), url);
+    assert_eq!(source_input(&mut cmd, &url, block, None, Reconnect::OnDemand), url);
     let args = self::args(&cmd);
     assert!(args.iter().any(|arg| arg == "-headers"));
     assert!(args.iter().any(|arg| arg == "-http_proxy"));
@@ -407,7 +407,7 @@ async fn image(ffmpeg: &PathBuf, dir: &std::path::Path, extension: &str) -> Vec<
 async fn packets(ffmpeg: &PathBuf, input: &str, sanitizer: Option<&HlsSanitizer>) -> usize {
     let mut cmd = Command::new(ffmpeg);
     cmd.kill_on_drop(true).args(["-v", "error", "-nostdin"]);
-    let input = source_input(&mut cmd, input, "", sanitizer);
+    let input = source_input(&mut cmd, input, "", sanitizer, Reconnect::OnDemand);
     cmd.arg("-i")
         .arg(input)
         .args(["-map", "0", "-c", "copy", "-f", "framemd5", "-"]);
@@ -626,7 +626,7 @@ async fn real_disguised_live_window_reloads_through_sanitizer() {
         .unwrap();
     let mut cmd = Command::new(&ffmpeg);
     cmd.kill_on_drop(true).args(["-v", "error", "-nostdin"]);
-    let input = source_input(&mut cmd, &url, "", Some(&sanitizer));
+    let input = source_input(&mut cmd, &url, "", Some(&sanitizer), Reconnect::OnDemand);
     cmd.args(["-live_start_index", "0", "-i"])
         .arg(input)
         .args(["-map", "0", "-c", "copy", "-f", "framemd5", "-"]);

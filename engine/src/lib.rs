@@ -109,7 +109,7 @@ use hls::{
 #[cfg(feature = "media")]
 use lease::input_args;
 #[cfg(feature = "media")]
-use lease::{cleanup_orphans, constant_time_eq, header_block, source_input, InputPermits, Session};
+use lease::{cleanup_orphans, constant_time_eq, header_block, source_input, InputPermits, Reconnect, Session};
 #[cfg(test)]
 #[cfg(feature = "media")]
 use probe::{disguise_signal, probe_failure, ProbeFailure, LIVE_PROBE_CACHE_TTL, PROBE_CACHE_TTL};

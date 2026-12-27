@@ -1309,6 +1309,11 @@ impl PlaybackManager {
                         validated.as_str(),
                         &header_block,
                         session.sanitizer.as_deref(),
+                        if live {
+                            Reconnect::Live
+                        } else {
+                            Reconnect::OnDemand
+                        },
                     );
                 }
                 // Input is never paced to realtime. A live input already arrives in
@@ -1714,7 +1719,7 @@ impl PlaybackManager {
                     Duration::from_secs(if pipeline.accelerated() { 12 } else { 30 }),
                     async {
                         loop {
-                            if !cache_safe(&dir, false).await {
+                            if !cache_safe(&dir, None).await {
                                 return false;
                             }
                             if let Some(child) = session.child.as_mut() {

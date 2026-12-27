@@ -213,7 +213,13 @@ impl IngestCommand {
         if self.copyts {
             cmd.arg("-copyts");
         }
-        let input = source_input(&mut cmd, &self.source, &self.headers, sanitizer);
+        let input = source_input(
+            &mut cmd,
+            &self.source,
+            &self.headers,
+            sanitizer,
+            Reconnect::Live,
+        );
         cmd.arg("-i").arg(input);
         match &self.maps {
             IngestMaps::Auto => {

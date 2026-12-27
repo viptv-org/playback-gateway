@@ -378,6 +378,11 @@ teardown. When no suitable slot is available the gateway returns `429` with
 `input_capacity`, `output_capacity` (`MAX_OUTPUTS`) or `encoder_capacity`
 (`MAX_VIDEO_ENCODES`). Joining an existing output uses no new encoder.
 
+An on-demand source that drops its connection or answers 500, 502, 504 or
+520-524 is asked again at the byte reached for up to 26 seconds, and playback
+goes on from there. A source without range support is not taken up again: its
+output keeps what was made up to the break.
+
 Startup timeout is `504`. Worker
 and source preparation failures currently use safe generic `502` codes. More
 specific upstream failure classification remains an acceptance item.

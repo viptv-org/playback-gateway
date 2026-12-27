@@ -175,10 +175,52 @@ pub(super) async fn cleanup_orphans(root: &std::path::Path) -> Result<(), String
     Ok(())
 }
 
-pub(super) fn input_args(cmd: &mut Command, headers: &str) {
-    network_input_args(cmd, headers, "http,https,httpproxy,tcp,tls,crypto");
+/// How a dropped connection is taken up again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reconnect {
+    /// Joins whatever the source sends next, also without ranges.
+    Live,
+    /// Goes on at the byte offset after a gap of up to about 26 seconds. A source
+    /// without ranges is not asked again: it would answer with its first byte.
+    OnDemand,
+    /// The same for a short look into the source.
+    OnDemandBrief,
 }
-fn network_input_args(cmd: &mut Command, headers: &str, protocols: &str) {
+impl Reconnect {
+    // reconnect_at_eof stays out: a normal end must not restart. So do 4xx, 503
+    // and 509: a refused login must not retry, nor a host with one connection.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Live => &[
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "2",
+            ],
+            Self::OnDemand => &[
+                "-reconnect",
+                "1",
+                "-reconnect_delay_max",
+                "15",
+                "-reconnect_on_http_error",
+                "500,502,504,520,521,522,523,524",
+            ],
+            Self::OnDemandBrief => &["-reconnect", "1", "-reconnect_delay_max", "2"],
+        }
+    }
+}
+
+pub(super) fn input_args(cmd: &mut Command, headers: &str, reconnect: Reconnect) {
+    network_input_args(
+        cmd,
+        headers,
+        "http,https,httpproxy,tcp,tls,crypto",
+        reconnect,
+    );
+}
+fn network_input_args(cmd: &mut Command, headers: &str, protocols: &str, reconnect: Reconnect) {
     contain_media_process(cmd);
     // The engine's explicit egress policy must not be bypassed by host shell
     // proxy exclusions or silently replaced by an inherited system proxy.
@@ -205,16 +247,8 @@ fn network_input_args(cmd: &mut Command, headers: &str, protocols: &str) {
         "8388608",
         "-initial_request_size",
         "1048576",
-        // Recover premature HTTP bodies at their byte offset, with short bounded backoff.
-        // Deliberately omit reconnect_at_eof and reconnect_on_http_error: normal VOD
-        // completion and authentication failures must not restart or retry forever.
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "2",
     ]);
+    cmd.args(reconnect.args());
     // This server-authored transport field is consumed here, never sent upstream.
     let mut public = String::new();
     for line in headers.split("\r\n").filter(|line| !line.is_empty()) {
@@ -244,14 +278,15 @@ pub(super) fn source_input(
     source: &str,
     header_block: &str,
     sanitizer: Option<&sanitize::HlsSanitizer>,
+    reconnect: Reconnect,
 ) -> String {
     match sanitizer {
         Some(sanitizer) => {
-            network_input_args(cmd, "", "http,tcp,crypto");
+            network_input_args(cmd, "", "http,tcp,crypto", reconnect);
             sanitizer.url()
         }
         None => {
-            input_args(cmd, header_block);
+            input_args(cmd, header_block, reconnect);
             source.to_owned()
         }
     }
