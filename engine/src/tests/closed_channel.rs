@@ -220,13 +220,13 @@ async fn an_open_channel_that_stops_moving_is_read_again_as_it_is() {
 }
 
 /// How a viewer's start fails, and after how long.
-async fn failed_start(format: &str, encoder: &str) -> (String, Duration) {
+async fn failed_start(format: &str, file: &str, encoder: &str) -> (String, Duration) {
     let channel = Channel::new(format, encoder, |_| listing(100, 4, true)).await;
     let began = Instant::now();
     let started = channel
         .manager
         .prepare_shared_with_selection(
-            channel.url.clone(),
+            channel.url.replace("channel.m3u8", file),
             HashMap::new(),
             0.0,
             None,
@@ -258,12 +258,13 @@ while [ -e "$replay" ]; do sleep 0.1; done"#;
     let playlist = writes(OUTPUT_ENDS_WITH_ITS_REPLAY);
     let stream = format!("case \"$*\" in *-output_ts_offset*) exit 1 ;; esac\n{playlist}");
     let (closed, refused) = tokio::join!(
-        failed_start("hls", &playlist),
-        failed_start("mpegts", &stream),
+        failed_start("hls", "channel.m3u8", &playlist),
+        failed_start("mpegts", "channel.ts", &stream),
     );
     assert_eq!(closed.0, UNREADABLE);
     assert!(closed.1 < Duration::from_secs(10), "{:?}", closed.1);
     assert_eq!(refused.0, UNREADABLE);
+    assert!(refused.1 > Duration::from_secs(10), "{:?}", refused.1);
 }
 
 #[cfg(unix)]
