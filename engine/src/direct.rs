@@ -157,13 +157,13 @@ impl Direct {
     ) -> Result<Arc<Self>, String> {
         Self::prepare_with(url, headers, format, Some(permits), false).await
     }
-    pub(super) async fn prepare_with(
+    pub(super) fn new(
         url: Url,
         headers: &HashMap<String, String>,
         format: &str,
         permits: Option<Arc<InputPermits>>,
         live: bool,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Self, String> {
         let mut public = HeaderMap::new();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case(crate::EGRESS_PROXY_HEADER)
@@ -202,7 +202,7 @@ impl Direct {
         )?
         .build()
         .map_err(|_| "Media transport unavailable")?;
-        let mut direct = Self {
+        Ok(Self {
             client,
             headers: public,
             root: url,
@@ -228,7 +228,16 @@ impl Direct {
             format: format.to_owned(),
             validator: None,
             permits,
-        };
+        })
+    }
+    pub(super) async fn prepare_with(
+        url: Url,
+        headers: &HashMap<String, String>,
+        format: &str,
+        permits: Option<Arc<InputPermits>>,
+        live: bool,
+    ) -> Result<Arc<Self>, String> {
+        let mut direct = Self::new(url, headers, format, permits, live)?;
         // Original files of any container need the same byte-range discovery as
         // MP4; only HLS uses playlist rewriting and per-segment routing.
         if format == "auto" {

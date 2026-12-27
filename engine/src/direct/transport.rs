@@ -152,6 +152,29 @@ impl Direct {
         playlists.insert(key, (Instant::now(), output.clone()));
         Ok(output)
     }
+    /// The source's own words. Of several variants it is the first one's.
+    pub(crate) async fn media_playlist(&self) -> Result<String, String> {
+        let mut url = self.root.clone();
+        for _ in 0..2 {
+            let response = self.request(url, None).await?;
+            let base = response.url().clone();
+            let bytes = bounded(response, PLAYLIST_BODY_LIMIT).await?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid HLS playlist")?;
+            if !text.trim_start().starts_with("#EXTM3U") {
+                return Err("Invalid HLS playlist".into());
+            }
+            let variant = text
+                .lines()
+                .map(str::trim)
+                .skip_while(|line| !line.starts_with("#EXT-X-STREAM-INF"))
+                .find(|line| !line.is_empty() && !line.starts_with('#'));
+            let Some(variant) = variant else {
+                return Ok(text.to_owned());
+            };
+            url = base.join(variant).map_err(|_| "Invalid HLS resource")?;
+        }
+        Err("Invalid HLS playlist".into())
+    }
     async fn cached_range(&self, url: Url, start: u64, end: u64) -> Result<Bytes, String> {
         let key = format!("{}:{start}:{end}", url.as_str());
         if let Some((at, data)) = self.cache.lock().await.get(&key) {

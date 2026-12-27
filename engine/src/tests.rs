@@ -2,6 +2,7 @@ use super::*;
 
 mod browser;
 mod audio_policy;
+mod closed_channel;
 mod compat;
 mod disguised;
 mod hdr;

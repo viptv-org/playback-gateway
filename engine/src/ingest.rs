@@ -177,6 +177,11 @@ enum IngestMaps {
     Explicit(Vec<u32>),
 }
 
+struct Resume {
+    seconds: f64,
+    start: channel_end::Start,
+}
+
 struct IngestCommand {
     ffmpeg: PathBuf,
     source: String,
@@ -191,7 +196,7 @@ impl IngestCommand {
     fn build(
         &self,
         sanitizer: Option<&sanitize::HlsSanitizer>,
-        resume_at: Option<f64>,
+        resume: Option<Resume>,
         capture_stderr: bool,
     ) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);
@@ -220,6 +225,9 @@ impl IngestCommand {
             sanitizer,
             Reconnect::Live,
         );
+        if let Some(resume) = &resume {
+            resume.start.args(&mut cmd);
+        }
         cmd.arg("-i").arg(input);
         match &self.maps {
             IngestMaps::Auto => {
@@ -240,8 +248,8 @@ impl IngestCommand {
         if self.copyts {
             cmd.args(["-max_interleave_delta", "1000000"]);
         }
-        if let Some(offset) = resume_at {
-            let offset = offset + RESUME_MARGIN_SECONDS;
+        if let Some(resume) = &resume {
+            let offset = resume.seconds + RESUME_MARGIN_SECONDS;
             cmd.arg("-output_ts_offset").arg(format!("{offset:.6}"));
         }
         match self.kind {
@@ -256,7 +264,7 @@ impl IngestCommand {
                     "-hls_delete_threshold",
                     "3",
                     "-hls_flags",
-                    if resume_at.is_some() {
+                    if resume.is_some() {
                         "delete_segments+temp_file+independent_segments+omit_endlist+append_list"
                     } else {
                         "delete_segments+temp_file+independent_segments+omit_endlist"
@@ -971,6 +979,7 @@ impl PlaybackManager {
         let active_captions = captions.clone();
         let upstreams = self.upstreams.clone();
         let reconnects = kind == ReplayKind::Ts && captions.is_none();
+        let playlist_source = probe.playlist();
         let ingest_id = dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -984,6 +993,7 @@ impl PlaybackManager {
             let started = Instant::now();
             let mut last_progress = Instant::now();
             let mut attempts = 0u32;
+            let mut had = None;
             let reason = loop {
                 tokio::select! {
                     _ = &mut cancelled => break "released",
@@ -1002,10 +1012,13 @@ impl PlaybackManager {
                 {
                     break "captions_failed";
                 }
+                // Before the playlist: an encoder lists its last segment as it exits.
+                let status = session.child.as_mut().map(|child| child.try_wait());
                 if let Ok(text) = tokio::fs::read_to_string(&command.playlist).await {
                     if progress.apply(&text) {
                         last_progress = Instant::now();
                         attempts = 0;
+                        had = None;
                     }
                 }
                 let current = Liveness {
@@ -1013,7 +1026,7 @@ impl PlaybackManager {
                     cadence: progress.cadence(),
                 };
                 *observed.lock().unwrap_or_else(|e| e.into_inner()) = current;
-                let exit = match session.child.as_mut().map(|child| child.try_wait()) {
+                let exit = match status {
                     Some(Ok(None)) if !current.stalled_for(INGEST_STALL, 3) => continue,
                     Some(Ok(None)) => None,
                     Some(Ok(Some(status))) => Some(status),
@@ -1041,18 +1054,45 @@ impl PlaybackManager {
                 if !reconnects {
                     break "upstream_ended";
                 }
-                if attempts >= INGEST_RECONNECTS {
-                    break "reconnects_exhausted";
-                }
-                tokio::select! {
-                    _ = &mut cancelled => break "released",
-                    _ = retired.notified() => break "retired",
-                    _ = sleep(reconnect_delay(attempts)) => {}
-                }
-                attempts += 1;
+                let ended = playlist_source && exit.is_some_and(|status| status.success());
+                let start = loop {
+                    if attempts >= INGEST_RECONNECTS {
+                        break Err("reconnects_exhausted");
+                    }
+                    let look = ended || had.is_some();
+                    let next = async {
+                        sleep(reconnect_delay(attempts)).await;
+                        if !look {
+                            return Some(channel_end::Start::Usual);
+                        }
+                        let _open = upstreams.open(&command.source, "playlist");
+                        channel_end::look(&mut had, &command.source, &command.headers).await
+                    };
+                    let start = tokio::select! {
+                        _ = &mut cancelled => break Err("released"),
+                        _ = retired.notified() => break Err("retired"),
+                        start = next => start,
+                    };
+                    attempts += 1;
+                    if let Some(start) = start {
+                        break Ok(start);
+                    }
+                    tracing::info!(
+                        ingest_id = %ingest_id,
+                        attempt = attempts,
+                        "Live channel has ended and lists nothing new"
+                    );
+                };
+                let start = match start {
+                    Ok(start) => start,
+                    Err(reason) => break reason,
+                };
                 let mut cmd = command.build(
                     session.sanitizer.as_deref(),
-                    Some(progress.produced_seconds),
+                    Some(Resume {
+                        seconds: progress.produced_seconds,
+                        start,
+                    }),
                     false,
                 );
                 match cmd.spawn() {
@@ -1922,7 +1962,13 @@ mod tests {
         let flags = |args: &[String]| args[args.iter().position(|a| a == "-hls_flags").unwrap() + 1].clone();
         assert_eq!(flags(&first), "delete_segments+temp_file+independent_segments+omit_endlist");
         assert!(!first.iter().any(|arg| arg == "-output_ts_offset"));
-        let resumed = args(Some(12.0));
+        let resumed = args(Some(Resume {
+            seconds: 12.0,
+            start: channel_end::Start::Part(4),
+        }));
+        let start = resumed.iter().position(|a| a == "-live_start_index").unwrap();
+        assert!(start < resumed.iter().position(|a| a == "-i").unwrap());
+        assert_eq!(resumed[start + 1], "4");
         assert!(flags(&resumed).ends_with("+omit_endlist+append_list"));
         let offset = resumed.iter().position(|a| a == "-output_ts_offset").unwrap();
         assert_eq!(resumed[offset + 1], "12.100000");
