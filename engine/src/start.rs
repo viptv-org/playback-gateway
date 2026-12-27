@@ -1,6 +1,8 @@
 use super::*;
 
 const H264_ENCODE_LEVEL: u32 = 40;
+/// Unpaced, a copied hour of sound fills the output directory between two throttle checks.
+const SOUND_ONLY_READ_RATE: &str = "20";
 
 pub(super) fn direct_play_allowed(caps: &Capabilities, env_value: Option<&str>) -> bool {
     let explicit_native_mp4 = caps.direct_mp4 == Some(true) && caps.direct_hls == Some(false);
@@ -514,7 +516,7 @@ impl PlaybackManager {
             input_index: audio.index.expect("selection validates stream index"),
             output_index: 0,
             output_audio_ordinal: 0,
-            output_stream_index: 1,
+            output_stream_index: u32::from(!probe.sound_only),
             language: audio.language(),
             language_status: audio.language_status().into(),
             disposition: audio.disposition.as_ref().map(ProbeDisposition::public),
@@ -806,9 +808,9 @@ impl PlaybackManager {
         };
         // Encoders never upscale. Normalize excess capability headroom before
         // computing transforms so equivalent output requests share one plan.
-        let video = probe.video()?;
-        let width = width.min(hls::display_width(video).unwrap_or(width)) / 2 * 2;
-        let height = height.min(video.height.unwrap_or(height)) / 2 * 2;
+        let picture = probe.picture()?;
+        let width = width.min(picture.and_then(hls::display_width).unwrap_or(width)) / 2 * 2;
+        let height = height.min(picture.and_then(|video| video.height).unwrap_or(height)) / 2 * 2;
         let hdr_kind = probe.hdr_kind()?;
         let hdr_transfer = probe.hdr_transfer()?;
         let hdr = hdr_transfer.is_some();
@@ -824,42 +826,44 @@ impl PlaybackManager {
         }
         // Sharing replaces original HLS transport, not the native decoder gate.
         // Preserve previously compatible native HEVC instead of forcing H264.
+        let hevc = picture.filter(|video| video.codec_name.as_deref() == Some("hevc"));
         let native_hevc_copy = shared_scope.is_some()
-            && video.codec_name.as_deref() == Some("hevc")
+            && hevc.is_some()
             && direct_format(&probe, &caps, selected_input, &selection) == Some("hls");
         let hevc_copy = native_hevc_copy
             || (continuous || live && browser_fmp4)
                 && hdr_kind == HdrKind::Sdr
                 && !interlaced
-                && video.codec_name.as_deref() == Some("hevc")
-                && matches!(video.profile.as_deref(), Some("Main" | "Main 10"))
-                && matches!(video.pix_fmt.as_deref(), Some("yuv420p" | "yuv420p10le"))
-                && conservative_frame_rate(video.avg_frame_rate.as_deref())
-                && caps.browser.as_ref().is_some_and(|b| {
-                    b.engines.iter().any(|e| {
-                        e.codec == "hevc"
-                            && e.evidence != "unknown"
-                            && matches!(e.engine.as_str(), "native" | "mse")
-                            && video.level.is_some_and(|level| {
-                                level > 0 && level <= e.max_level.unwrap_or(150)
+                && hevc.is_some_and(|video| {
+                    matches!(video.profile.as_deref(), Some("Main" | "Main 10"))
+                        && matches!(video.pix_fmt.as_deref(), Some("yuv420p" | "yuv420p10le"))
+                        && conservative_frame_rate(video.avg_frame_rate.as_deref())
+                        && caps.browser.as_ref().is_some_and(|b| {
+                            b.engines.iter().any(|e| {
+                                e.codec == "hevc"
+                                    && e.evidence != "unknown"
+                                    && matches!(e.engine.as_str(), "native" | "mse")
+                                    && video.level.is_some_and(|level| {
+                                        level > 0 && level <= e.max_level.unwrap_or(150)
+                                    })
+                                    && e.bit_depth.unwrap_or(8)
+                                        >= if video.pix_fmt.as_deref() == Some("yuv420p10le") {
+                                            10
+                                        } else {
+                                            8
+                                        }
+                                    && compat::frame_rate_within(
+                                        video.avg_frame_rate.as_deref(),
+                                        e.max_frame_rate.unwrap_or(30),
+                                    )
+                                    && video.width.zip(e.max_width).is_some_and(|(v, m)| v <= m)
+                                    && video.height.zip(e.max_height).is_some_and(|(v, m)| v <= m)
                             })
-                            && e.bit_depth.unwrap_or(8)
-                                >= if video.pix_fmt.as_deref() == Some("yuv420p10le") {
-                                    10
-                                } else {
-                                    8
-                                }
-                            && compat::frame_rate_within(
-                                video.avg_frame_rate.as_deref(),
-                                e.max_frame_rate.unwrap_or(30),
-                            )
-                            && video.width.zip(e.max_width).is_some_and(|(v, m)| v <= m)
-                            && video.height.zip(e.max_height).is_some_and(|(v, m)| v <= m)
-                    })
+                        })
                 });
-        let hevc_copy = hevc_copy || receiver_copy && video.codec_name.as_deref() == Some("hevc");
+        let hevc_copy = hevc_copy || receiver_copy && hevc.is_some();
         let compatible_video = h264_copy || hevc_copy || receiver_copy;
-        if audio_only && (!compatible_video || rate_limited) {
+        if audio_only && picture.is_some() && (!compatible_video || rate_limited) {
             return Ok(PreparedPlayback::unsupported(
                 "Audio-only conversion requires copyable video at this position",
             ));
@@ -906,12 +910,13 @@ impl PlaybackManager {
         let position = seek_origin.unwrap_or(requested_position);
         let copy_eligible = !force_video && compatible_video && (position == 0.0 || seek_origin.is_some());
         let copy_video = copy_eligible && !rate_limited;
-        if audio_only && !copy_video {
+        let encode_video = picture.is_some() && !copy_video;
+        if audio_only && encode_video {
             return Ok(PreparedPlayback::unsupported(
                 "Audio-only conversion requires copyable video at this position",
             ));
         }
-        if !copy_video
+        if encode_video
             && caps.requires_verified_receiver_video()
             && caps.receiver.as_ref().is_some_and(|receiver| {
                 receiver
@@ -923,7 +928,7 @@ impl PlaybackManager {
                 "Receiver does not support the H.264 encode profile",
             ));
         }
-        if !copy_video && hdr_kind == HdrKind::DolbyVisionOnly {
+        if encode_video && hdr_kind == HdrKind::DolbyVisionOnly {
             return Err(
                 "Dolby Vision Profile 5 requires a Dolby Vision display; select an HDR10 or SDR source"
                     .into(),
@@ -958,7 +963,7 @@ impl PlaybackManager {
                 transforms.push(filter.clone());
                 deinterlace = Some(filter);
             }
-            if hdr {
+            if let Some(video) = picture.filter(|_| hdr) {
                 if !["zscale", "tonemap", "sidedata"]
                     .iter()
                     .all(|name| filters.contains(*name))
@@ -968,7 +973,7 @@ impl PlaybackManager {
                 transforms.push(hls::hdr_filter_for(video, width, height));
             }
         }
-        if !hdr {
+        if let Some(video) = picture.filter(|_| !hdr) {
             transforms.push(hls::scale_filter_for(video, width, height));
         }
         if rate_limited {
@@ -979,7 +984,7 @@ impl PlaybackManager {
         // decoded audio is required to keep MPEGTS/WebVTT on the same clock.
         let copy_audio = !force_audio
             && probe.audio_policy_allows_copy(selected_input, &caps)
-            && (position == 0.0 || seek_origin.is_some())
+            && (position == 0.0 || seek_origin.is_some() || picture.is_none())
             && (probe.compatible_audio_stream(selected_input)
                 || receiver_fmp4
                     && caps.receiver.as_ref().is_some_and(|receiver| {
@@ -989,7 +994,7 @@ impl PlaybackManager {
                             receiver,
                         )
                     }));
-        let remux = copy_video && copy_audio;
+        let remux = !encode_video && copy_audio;
         let has_audio = selected_input.is_some();
         let continuous_output = continuous && copy_video;
         let fmp4_hls = !shared_caption_ingest
@@ -998,6 +1003,7 @@ impl PlaybackManager {
                     && selected_subtitle.is_none()
                     && browser_fmp4));
         let demuxed_fmp4_hls = fmp4_hls
+            && picture.is_some()
             && has_audio
             && !continuous_output
             && caps
@@ -1006,7 +1012,7 @@ impl PlaybackManager {
                 .is_some_and(|receiver| receiver.demuxed_audio);
         let require_audio_packets = caps.stereo_aac && has_audio;
         let independent_segments = caps.browser.is_some() || (receiver_hls_ts && !live);
-        let demuxed_audio_meta = demuxed_fmp4_hls.then(|| {
+        let demuxed_audio_meta = picture.filter(|_| demuxed_fmp4_hls).map(|video| {
             let audio_lang = selected_audio
                 .as_ref()
                 .map(|audio| {
@@ -1049,10 +1055,17 @@ impl PlaybackManager {
                 }),
             }
         });
+        let video_mode = if picture.is_none() {
+            "none"
+        } else if copy_video {
+            "copy"
+        } else {
+            "encode"
+        };
         let plan = OutputPlan {
             mode: if remux { "remux" } else { "transcode" }.into(),
             format: if continuous_output { "fmp4" } else { "hls" }.into(),
-            video_mode: if copy_video { "copy" } else { "encode" }.into(),
+            video_mode: video_mode.into(),
             audio_mode: if !has_audio {
                 "none"
             } else if copy_audio {
@@ -1061,10 +1074,12 @@ impl PlaybackManager {
                 "encode"
             }
             .into(),
-            video_codec: if copy_video {
-                video.codec_name.clone().unwrap_or_default()
-            } else {
+            video_codec: if encode_video {
                 "h264".into()
+            } else {
+                picture
+                    .and_then(|video| video.codec_name.clone())
+                    .unwrap_or_default()
             },
             audio_codec: if !has_audio {
                 None
@@ -1073,15 +1088,15 @@ impl PlaybackManager {
             } else {
                 Some("aac".into())
             },
-            width: if copy_video {
-                video.width.unwrap_or(0)
-            } else {
+            width: if encode_video {
                 width
-            },
-            height: if copy_video {
-                video.height.unwrap_or(0)
             } else {
+                picture.and_then(|video| video.width).unwrap_or(0)
+            },
+            height: if encode_video {
                 height
+            } else {
+                picture.and_then(|video| video.height).unwrap_or(0)
             },
             audio_track: selected_audio.as_ref().map(|s| s.input_index),
             subtitle_track: selected_subtitle.as_ref().map(|s| s.input_index),
@@ -1112,6 +1127,7 @@ impl PlaybackManager {
             shared_ingest: shared_scope.is_some(),
         };
         let hdr_transfer = hdr_transfer.map(str::to_owned);
+        let sound_only = probe.sound_only;
         Ok(PreparedPlayback::new(Some(plan), async move {
             let _lifecycle = _lifecycle;
             permits.admit_output(&self.slots)?;
@@ -1182,10 +1198,10 @@ impl PlaybackManager {
             } else if live {
                 self.upstreams.settle_probe(validated.as_str()).await;
             }
-            let accel = if copy_video {
-                hardware::Accel::default()
-            } else {
+            let accel = if encode_video {
                 self.accel().await
+            } else {
+                hardware::Accel::default()
             };
             let deinterlace_mode = if interlaced {
                 hardware::Deinterlace::Explicit
@@ -1194,13 +1210,12 @@ impl PlaybackManager {
             } else {
                 hardware::Deinterlace::None
             };
-            let mut pipeline = hardware::plan(
-                copy_video,
-                accel,
-                probe.video()?,
-                hdr_transfer,
-                deinterlace_mode,
-            );
+            let mut pipeline = match probe.picture()? {
+                Some(video) => {
+                    hardware::plan(copy_video, accel, video, hdr_transfer, deinterlace_mode)
+                }
+                None => hardware::Pipeline::Copy,
+            };
             // The deployed QSV H.264 decoder can attach post-seek PTS to
             // earlier pictures (measured ~0.8 s against software decoding),
             // while AAC remains correctly timed. Keep GPU encoding, but use
@@ -1339,13 +1354,18 @@ impl PlaybackManager {
                         cmd.arg("-ss").arg(format!("{position:.6}"));
                     }
                 }
+                if sound_only && !live {
+                    cmd.args(["-readrate", SOUND_ONLY_READ_RATE]);
+                }
                 cmd.arg("-i");
                 if let Some(ingest) = &session.ingest {
                     cmd.arg(&ingest.playlist);
                 } else {
                     cmd.arg(&network_input);
                 }
-                cmd.args(["-map", "0:V:0"]);
+                if !sound_only {
+                    cmd.args(["-map", "0:V:0"]);
+                }
                 if shared_captions && !fmp4_hls {
                     cmd.args(["-hls_segment_options", "mpegts_copyts=1"]);
                 }
@@ -1375,7 +1395,7 @@ impl PlaybackManager {
                     } else if hevc_copy && (continuous_output || fmp4_hls) {
                         cmd.args(["-tag:v", "hvc1"]);
                     }
-                } else {
+                } else if encode_video {
                     let gop = (HLS_SEGMENT_SECONDS * 30).to_string();
                     let force_key_frames = format!(
                 "expr:gte(t,if(eq(n_forced,0),0,{HLS_INITIAL_SEGMENT_SECONDS}+(n_forced-1)*{HLS_SEGMENT_SECONDS}))"
@@ -1521,6 +1541,9 @@ impl PlaybackManager {
                 if has_audio {
                     if copy_audio {
                         cmd.args(["-c:a", "copy"]);
+                        if sound_only {
+                            cmd.args(["-copypriorss", "0"]);
+                        }
                     } else {
                         cmd.args([
                             "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k", "-ac", "2", "-ar", "48000",
@@ -1612,6 +1635,7 @@ impl PlaybackManager {
                     selected_subtitle.as_ref().filter(|_| !shared_captions)
                 {
                     let language = subtitle.language.as_deref().unwrap_or("und");
+                    let video_map = if sound_only { "" } else { "v:0," };
                     let audio_map = if selected_audio.is_some() { "a:0," } else { "" };
                     // Keep AV and WebVTT on the same post-seek timestamp clock. Without
                     // copyts, the nested MPEGTS muxer adds a private offset absent from VTT.
@@ -1620,7 +1644,7 @@ impl PlaybackManager {
                     }
                     cmd.arg("-var_stream_map")
                         .arg(format!(
-                            "v:0,{audio_map}s:0,sgroup:subs,language:{language}"
+                            "{video_map}{audio_map}s:0,sgroup:subs,language:{language}"
                         ));
                 }
                 let selected_index = selected_audio.as_ref().map(|audio| audio.input_index);
@@ -1835,10 +1859,10 @@ impl PlaybackManager {
                 } else if pipeline.vaapi() {
                     tone_map
                 } else {
-                    (hdr && !copy_video).then_some(hardware::ToneMap::Software)
+                    (hdr && encode_video).then_some(hardware::ToneMap::Software)
                 },
                 live,
-                video_mode = if copy_video { "copy" } else { "encode" },
+                video_mode,
                 audio_mode = if !has_audio {
                     "none"
                 } else if copy_audio {
@@ -1862,7 +1886,7 @@ impl PlaybackManager {
                 id,
                 format: "hls".into(),
                 mode: if remux { "remux" } else { "transcode" }.into(),
-                video_mode: if copy_video { "copy" } else { "encode" }.into(),
+                video_mode: video_mode.into(),
                 audio_mode: if !has_audio {
                     "none"
                 } else if copy_audio {

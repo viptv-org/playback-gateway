@@ -223,7 +223,7 @@ impl IngestCommand {
         cmd.arg("-i").arg(input);
         match &self.maps {
             IngestMaps::Auto => {
-                cmd.args(["-map", "0:V:0", "-map", "0:a?"]);
+                cmd.args(["-map", "0:V:0?", "-map", "0:a?"]);
             }
             IngestMaps::Explicit(maps) => {
                 for original in maps {
@@ -276,6 +276,7 @@ impl IngestCommand {
 struct FfmpegInputInfo {
     format_name: Option<String>,
     has_subtitle: bool,
+    has_unidentified: bool,
     local_to_original: BTreeMap<u32, u32>,
 }
 
@@ -310,6 +311,11 @@ fn parse_ffmpeg_input_info(stderr: &[u8]) -> FfmpegInputInfo {
         }
         if in_input && line.contains("Stream #0:") && line.contains(": Subtitle:") {
             info.has_subtitle = true;
+        } else if in_input
+            && line.contains("Stream #0:")
+            && (line.contains(": Unknown:") || line.contains(": Data: bin_data"))
+        {
+            info.has_unidentified = true;
         } else if in_mapping {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("Stream #0:") {
@@ -588,18 +594,20 @@ impl Drop for SharedIngest {
     }
 }
 
-/// Replay retains the first real video and every audio track in a deterministic
+/// Replay retains the first real video, if any, and every audio track in a deterministic
 /// order. Qualified text subtitles follow the audio tracks; every original
 /// index is verified against the actual replay, never guessed by a caller.
 pub(super) fn replay_indices(probe: &Probe) -> Option<BTreeMap<u32, u32>> {
-    let video = probe.streams.iter().find(|s| s.is_video())?;
-    if !matches!(
-        video.codec_name.as_deref(),
-        Some("h264" | "hevc" | "mpeg2video" | "ffv1")
-    ) {
-        return None;
+    let mut indices = BTreeMap::new();
+    if let Some(video) = probe.picture().ok()? {
+        if !matches!(
+            video.codec_name.as_deref(),
+            Some("h264" | "hevc" | "mpeg2video" | "ffv1")
+        ) {
+            return None;
+        }
+        indices.insert(video.index?, 0);
     }
-    let mut indices = BTreeMap::from([(video.index?, 0)]);
     let mut audio: Vec<_> = probe
         .streams
         .iter()
@@ -609,14 +617,14 @@ pub(super) fn replay_indices(probe: &Probe) -> Option<BTreeMap<u32, u32>> {
         return None;
     }
     audio.sort_by_key(|s| s.index);
-    for (ordinal, stream) in audio.into_iter().enumerate() {
+    for stream in audio {
         if !matches!(
             stream.codec_name.as_deref(),
             Some("aac" | "mp2" | "mp3" | "ac3" | "eac3" | "flac")
         ) {
             return None;
         }
-        if indices.insert(stream.index?, ordinal as u32 + 1).is_some() {
+        if indices.insert(stream.index?, indices.len() as u32).is_some() {
             return None;
         }
     }
@@ -1300,6 +1308,33 @@ impl PlaybackManager {
                 return Err("Could not inspect source video safely; try another stream".into());
             }
         };
+        let identified = info.format_name.is_some() && !info.has_unidentified;
+        replay.disguised_hls = authenticated_hls;
+        if let Some(format_name) = info.format_name {
+            if let Some(map) = replay.format.as_object_mut() {
+                map.insert("format_name".into(), serde_json::json!(format_name));
+            } else {
+                replay.format = serde_json::json!({ "format_name": format_name });
+            }
+        } else if authenticated_hls || probe::hls_path(source) {
+            if let Some(map) = replay.format.as_object_mut() {
+                map.insert("format_name".into(), serde_json::json!("hls"));
+            } else {
+                replay.format = serde_json::json!({ "format_name": "hls" });
+            }
+        }
+        if identified {
+            let permits = startup
+                .session
+                .as_ref()
+                .expect("startup session")
+                .permits
+                .clone();
+            replay.sound_only = self
+                .sound_only(&replay, source, headers, Some(permits))
+                .await
+                .unwrap_or(false);
+        }
         let has_data_stream = replay
             .streams
             .iter()
@@ -1315,20 +1350,6 @@ impl PlaybackManager {
             }
             sleep(Duration::from_millis(250)).await;
             return Ok(LiveIngestProbe::Fallback);
-        }
-        replay.disguised_hls = authenticated_hls;
-        if let Some(format_name) = info.format_name {
-            if let Some(map) = replay.format.as_object_mut() {
-                map.insert("format_name".into(), serde_json::json!(format_name));
-            } else {
-                replay.format = serde_json::json!({ "format_name": format_name });
-            }
-        } else if authenticated_hls || probe::hls_path(source) {
-            if let Some(map) = replay.format.as_object_mut() {
-                map.insert("format_name".into(), serde_json::json!("hls"));
-            } else {
-                replay.format = serde_json::json!({ "format_name": "hls" });
-            }
         }
         if !info.local_to_original.is_empty()
             && replay
@@ -1692,6 +1713,16 @@ mod tests {
     }
 
     #[test]
+    fn replay_indices_start_with_the_sound_only_when_the_source_has_no_picture() {
+        let mut facts = probe();
+        facts.streams.remove(1);
+        assert_eq!(replay_indices(&facts), None);
+        facts.sound_only = true;
+        assert_eq!(replay_indices(&facts), Some(BTreeMap::from([(3, 0), (9, 1)])));
+        assert_eq!(ReplayKind::for_probe(&facts).extensions(), "ts,m3u8");
+    }
+
+    #[test]
     fn mpeg2_video_uses_lossless_ts_replay_without_changing_decoder_eligibility() {
         let mut facts = probe();
         facts.streams[1].codec_name = Some("mpeg2video".into());
@@ -2043,7 +2074,7 @@ Stream mapping:
 ";
         let info = parse_ffmpeg_input_info(stderr);
         assert_eq!(info.format_name.as_deref(), Some("mpegts"));
-        assert!(!info.has_subtitle);
+        assert!(!info.has_subtitle && !info.has_unidentified);
         assert_eq!(
             info.local_to_original,
             BTreeMap::from([(0, 5), (1, 3), (2, 9)])
@@ -2059,6 +2090,17 @@ Output #0, hls, to '/replay/index.m3u8':
         let sub_info = parse_ffmpeg_input_info(sub_stderr);
         assert_eq!(sub_info.format_name.as_deref(), Some("matroska,webm"));
         assert!(sub_info.has_subtitle);
+
+        for (line, unidentified) in [
+            ("Unknown: none (4[0][0][0] / 0x0034)", true),
+            ("Data: bin_data ([6][0][0][0] / 0x0006)", true),
+            ("Data: timed_id3 (ID3  / 0x20334449)", false),
+            ("Video: h264 (High), yuv420p", false),
+        ] {
+            let stderr = format!("Input #0, mpegts, from 'fixture':\n  Stream #0:0[0x100]: {line}\n");
+            let info = parse_ffmpeg_input_info(stderr.as_bytes());
+            assert_eq!(info.has_unidentified, unidentified, "{line}");
+        }
     }
 
     #[tokio::test]

@@ -46,6 +46,8 @@ mod progressive;
 #[cfg(feature = "media")]
 mod sanitize;
 #[cfg(feature = "media")]
+mod sound_only;
+#[cfg(feature = "media")]
 mod start;
 #[cfg(feature = "media")]
 mod startup;

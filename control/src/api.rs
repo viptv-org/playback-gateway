@@ -1416,6 +1416,14 @@ exec sleep 30
                 false,
                 false,
             ),
+            (
+                "sound-only-has-no-picture",
+                "https://fixture.invalid/cast-sound.mp3",
+                r#"{"streams":[{"index":0,"codec_type":"audio","codec_name":"mp3","channels":2},{"index":1,"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,"disposition":{"attached_pic":1}}],"format":{"duration":"180","format_name":"mp3"}}"#,
+                "none",
+                false,
+                false,
+            ),
         ] {
             crate::scripts::install_script(
                 &root.path().join("probe"),
