@@ -16,7 +16,7 @@ jobs:
   tests:
     name: gateway checks
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,8 +30,3 @@ jobs:
         run: cargo test --locked --workspace --no-run
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
-      - name: Measure
-        if: always()
-        run: |
-          nproc; free -h; df -h /
-          du -sh target ~/.cargo
