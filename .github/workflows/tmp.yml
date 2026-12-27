@@ -1,0 +1,47 @@
+name: torrent workers (throwaway)
+
+on:
+  push:
+    branches: ["tmp/156-workers"]
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    name: worker
+    runs-on: ubuntu-24.04
+    container: golang:1.25.11-trixie
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: "aef5abe459caf460bb31990d162b747ced2810eb" }
+      - name: Build twice
+        run: |
+          git config --global --add safe.directory "$PWD"; cd torrent-runtime; go mod verify; mkdir -p /tmp/out /tmp/again
+          go build -trimpath -o /tmp/out/torrent-worker ./cmd/torrent-worker
+          cp -r . /tmp/copy; cd /tmp/copy; GOCACHE=/tmp/cache2 go build -trimpath -buildvcs=false -o /tmp/again/torrent-worker ./cmd/torrent-worker; cd -
+          sha256sum /tmp/out/torrent-worker /tmp/again/torrent-worker | sed 's/^/RESULT /'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "worker", path: /tmp/out, retention-days: 1 }
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "all", off: "", run: ".", count: 1 }
+          - { name: "loop", off: "", run: "DiskTakes|DiskKeeps|RefusedWrites|RetiredController", count: 15 }
+          - { name: "off", off: "yes", run: "DiskTakes|DiskKeeps", count: 1 }
+    env: { GOTOOLCHAIN: go1.25.11 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: "aef5abe459caf460bb31990d162b747ced2810eb" }
+      - name: Go tests
+        run: |
+          cd torrent-runtime; go version; go vet . | tail -5
+          if [ -n "${{ matrix.off }}" ]; then sed -i 's/^\t\tr.retryRefusedWrites(t)$/\t\t_ = r/' runtime.go; git diff --stat; fi
+          go test -race -count=${{ matrix.count }} -timeout 20m -run '${{ matrix.run }}' . > /tmp/log 2>&1; code=$?; grep -E '^(--- |ok|FAIL|panic|WARNING: DATA RACE)|_test.go:[0-9]+:' /tmp/log | tail -60 | sed 's/^/RESULT /'; exit $code
+        shell: bash --noprofile --norc {0}
