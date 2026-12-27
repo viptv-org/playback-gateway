@@ -388,6 +388,17 @@ impl Tools {
         .await;
     }
 
+    async fn channel(&self, file: &str) {
+        self.make(
+            file,
+            &[
+                "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=16", "-i", "tone.m4a", "-c:v", "mpeg2video",
+                "-b:v", "10M", "-minrate", "10M", "-maxrate", "10M", "-bufsize", "4M", "-c:a", "copy",
+            ],
+        )
+        .await;
+    }
+
     async fn edited(&self, from: &str, to: &str, edit: impl FnOnce(&mut Vec<u8>)) {
         let mut bytes = tokio::fs::read(self.path(from)).await.unwrap();
         edit(&mut bytes);
@@ -759,10 +770,49 @@ async fn real_long_sound_waits_for_its_listener() {
     server.abort();
 }
 
+async fn live_server(tools: &Tools) -> (String, tokio::task::JoinHandle<()>) {
+    const BYTES_AT_ONCE: usize = 188 * 1024;
+    let dir = tools.root.path().to_path_buf();
+    let router = axum::Router::new().route(
+        "/:file",
+        axum::routing::get(move |axum::extract::Path(file): axum::extract::Path<String>| async move {
+            let bytes = tokio::fs::read(dir.join(&file)).await.unwrap();
+            let tenth = if file.starts_with("channel") { bytes.len() / (10 * SECONDS as usize) } else { 188 * 20 };
+            axum::body::Body::from_stream(async_stream::stream! {
+                let (burst, rest) = bytes.split_at(bytes.len().min(BYTES_AT_ONCE));
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(burst));
+                for chunk in rest.chunks(tenth) {
+                    sleep(Duration::from_millis(100)).await;
+                    yield Ok(axum::body::Bytes::copy_from_slice(chunk));
+                }
+                std::future::pending::<()>().await;
+            })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    (base, tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }))
+}
+
+async fn tune_in(manager: &PlaybackManager, source: String, caps: Capabilities) -> Result<PlaybackResponse, String> {
+    let prepared = manager
+        .prepare_shared_with_selection(
+            source,
+            HashMap::new(),
+            0.0,
+            Some(caps),
+            false,
+            true,
+            TrackSelection::default(),
+            "scope".into(),
+        )
+        .await?;
+    prepared.start().await
+}
+
 #[tokio::test]
 #[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
-async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_is_refused() {
-    const BYTES_AT_ONCE: usize = 188 * 1024;
+async fn real_radio_channel_is_shared() {
     let tools = Tools::new();
     tools.sound().await;
     tools
@@ -774,48 +824,10 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
         .await;
     tools.film("film.ts", "mpeg2video").await;
     tools.edited("film.ts", "sections.ts", |ts| set_stream_type(ts, MPEG2_VIDEO, 0x05)).await;
-    tools.edited("film.ts", "unknown.ts", |ts| hide_picture(ts, 0x34, NOISE)).await;
-    tools.edited("film.ts", "guessed.ts", |ts| hide_picture(ts, 0x34, &SILENT_MP3_FRAME)).await;
     tools.edited("film.ts", "odd-sound.ts", |ts| set_stream_type(ts, AAC, 0x90)).await;
-    let dir = tools.root.path().to_path_buf();
-    let router = axum::Router::new().route(
-        "/:file",
-        axum::routing::get(move |axum::extract::Path(file): axum::extract::Path<String>| async move {
-            let bytes = tokio::fs::read(dir.join(file)).await.unwrap();
-            axum::body::Body::from_stream(async_stream::stream! {
-                let (burst, rest) = bytes.split_at(bytes.len().min(BYTES_AT_ONCE));
-                yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(burst));
-                for chunk in rest.chunks(188 * 20) {
-                    sleep(Duration::from_millis(100)).await;
-                    yield Ok(axum::body::Bytes::copy_from_slice(chunk));
-                }
-                std::future::pending::<()>().await;
-            })
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (base, server) = live_server(&tools).await;
     let manager = tools.manager(3);
-    let start = |file: &str, caps: Capabilities| {
-        let (manager, source) = (manager.clone(), format!("{base}/{file}"));
-        async move {
-            let prepared = manager
-                .prepare_shared_with_selection(
-                    source,
-                    HashMap::new(),
-                    0.0,
-                    Some(caps),
-                    false,
-                    true,
-                    TrackSelection::default(),
-                    "scope".into(),
-                )
-                .await?;
-            let started: Result<_, String> = prepared.start().await;
-            started
-        }
-    };
+    let start = |file, caps| tune_in(&manager, format!("{base}/{file}"), caps);
     let radio = start("radio.ts", Capabilities::default()).await.unwrap();
     assert!(radio.live && radio.duration == 0.0);
     assert_eq!((radio.video_mode.as_str(), radio.audio_mode.as_str()), ("none", "copy"));
@@ -845,10 +857,31 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
     let film = start("odd-sound.ts", Capabilities::default()).await.unwrap();
     assert_eq!((film.video_mode.as_str(), film.selected_audio.is_some()), ("encode", true));
     assert!(manager.stop(&film.id).await);
+    manager.shutdown().await;
+    server.abort();
+}
 
-    for file in ["unknown.ts", "guessed.ts"] {
-        let answer = start(file, Capabilities::default()).await;
-        assert_eq!(answer.map(|output| output.video_mode).expect_err(file), NO_PICTURE);
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_channel_with_an_unreadable_picture_is_refused() {
+    let tools = Tools::new();
+    tools.sound().await;
+    tools.channel("channel.ts").await;
+    tools.film("film.ts", "mpeg2video").await;
+    tools.edited("channel.ts", "channel-unknown.ts", |ts| hide_picture(ts, 0x34, NOISE)).await;
+    tools.edited("channel.ts", "channel-guessed.ts", |ts| hide_picture(ts, 0x34, &SILENT_MP3_FRAME)).await;
+    tools.edited("film.ts", "slow-unknown.ts", |ts| hide_picture(ts, 0x34, NOISE)).await;
+    let (base, server) = live_server(&tools).await;
+    let manager = tools.manager(1);
+    for (file, refusal) in [
+        ("channel-unknown.ts", NO_PICTURE),
+        ("channel-guessed.ts", NO_PICTURE),
+        ("slow-unknown.ts", "Could not inspect source video safely; try another stream"),
+    ] {
+        let answer = tune_in(&manager, format!("{base}/{file}"), Capabilities::default()).await;
+        let error = answer.map(|output| output.video_mode).expect_err(file);
+        eprintln!("{file}: {error}");
+        assert_eq!(error, refusal, "{file}");
     }
     manager.shutdown().await;
     server.abort();
