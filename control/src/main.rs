@@ -154,11 +154,15 @@ fn install_tracing(log_layer: Option<service_telemetry::logs::LogLayer>) {
 }
 fn main() {
     let result = Settings::read().and_then(|settings| {
+        let _storage_lock = lock_storage(&settings.data)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|_| "runtime unavailable")?;
-        runtime.block_on(run(settings))
+        let result = runtime.block_on(run(settings));
+        // Dropping the runtime would wait for a storage cleanup that was cut short.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        result
     });
     if let Err(message) = result {
         eprintln!("Gateway startup/shutdown failed: {message}");
@@ -235,8 +239,14 @@ async fn verify_media_binary(path: &PathBuf) -> Result<(), &'static str> {
     }
     Ok(())
 }
-async fn run(settings: Settings) -> Result<(), &'static str> {
-    let _storage_lock = lock_storage(&settings.data)?;
+struct Started {
+    listener: tokio::net::TcpListener,
+    workers: Arc<Workers>,
+    telemetry: service_telemetry::Telemetry,
+    media_healthy: bool,
+    media_origins: Vec<String>,
+}
+async fn start(settings: Settings) -> Result<Started, &'static str> {
     verify_media_binary(&settings.ffmpeg).await?;
     verify_media_binary(&settings.ffprobe).await?;
     let credentials = Arc::new(Credentials::open(
@@ -308,10 +318,33 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
         .lock()
         .map_err(|_| "session store unavailable")?
         .limit_video_encodes(settings.video_encodes);
-    let ready = Arc::new(AtomicBool::new(true));
     let listener = tokio::net::TcpListener::bind(settings.bind)
         .await
         .map_err(|_| "listener unavailable")?;
+    Ok(Started {
+        listener,
+        workers,
+        telemetry,
+        media_healthy,
+        media_origins: settings.media_origins,
+    })
+}
+async fn run(settings: Settings) -> Result<(), &'static str> {
+    let mut stop_signal = Box::pin(stop_signal()?);
+    let Started {
+        listener,
+        workers,
+        telemetry,
+        media_healthy,
+        media_origins,
+    } = tokio::select! {
+        started = start(settings) => started?,
+        () = &mut stop_signal => {
+            eprintln!("Playback gateway stopped during its start");
+            return Ok(());
+        }
+    };
+    let ready = Arc::new(AtomicBool::new(true));
     let address = listener
         .local_addr()
         .map_err(|_| "listener unavailable")?;
@@ -319,7 +352,7 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
         workers: workers.clone(),
         ready: ready.clone(),
         media_healthy,
-        media_origins: settings.media_origins.into(),
+        media_origins: media_origins.into(),
     })
     .layer(axum::middleware::from_fn_with_state(
         telemetry.clone(),
@@ -356,7 +389,7 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     let shutdown_ready = ready.clone();
     let (shutdown_started, mut shutdown_requested) = tokio::sync::watch::channel(false);
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        stop_signal.await;
         shutdown_ready.store(false, Ordering::Release);
         let _ = shutdown_started.send(true);
     });
@@ -384,17 +417,22 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     telemetry.shutdown().await;
     result
 }
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-            return;
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
+/// Listens from the call on, not from the first poll.
+#[cfg(unix)]
+fn stop_signal() -> Result<impl std::future::Future<Output = ()>, &'static str> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let listen = |kind| signal(kind).map_err(|_| "signal handler unavailable");
+    let mut terminate = listen(SignalKind::terminate())?;
+    let mut interrupt = listen(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+    })
+}
+#[cfg(not(unix))]
+fn stop_signal() -> Result<impl std::future::Future<Output = ()>, &'static str> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 #[cfg(test)]
