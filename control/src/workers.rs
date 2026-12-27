@@ -60,8 +60,6 @@ pub struct Workers {
     preparation_cancelled: tokio::sync::Notify,
     cancelled_preparations: Mutex<HashMap<(String, String), (String, Instant)>>,
     media_capacity: MediaCapacity,
-    #[cfg(test)]
-    start_budget_override: Mutex<Option<Duration>>,
 }
 
 trait EngineTeardown: Send + Sync {
@@ -238,8 +236,6 @@ impl Workers {
             preparation_cancelled: tokio::sync::Notify::new(),
             cancelled_preparations: Mutex::new(HashMap::new()),
             media_capacity: MediaCapacity::new(),
-            #[cfg(test)]
-            start_budget_override: Mutex::new(None),
         })
     }
 
@@ -420,7 +416,7 @@ impl Workers {
         };
         let _observation = observation;
         let started = Instant::now();
-        let deadline = self.start_budget(request);
+        let deadline = Duration::from_secs(request.input.startup_seconds());
         let mediate_http = request.output.protocol == OutputProtocol::NativeMp4;
         // Header-bearing HLS uses the engine's nested-resource sanitizer. The
         // binary range relay deliberately refuses manifests/nonranged inputs.
@@ -826,17 +822,6 @@ impl Workers {
         Ok(())
     }
 
-    fn start_budget(&self, request: &CreateSession) -> Duration {
-        #[cfg(test)]
-        if let Some(budget) = *self.start_budget_override.lock().unwrap() {
-            return budget;
-        }
-        Duration::from_secs(request.input.startup_seconds())
-    }
-    #[cfg(test)]
-    pub(crate) fn limit_start_budget(&self, budget: Duration) {
-        *self.start_budget_override.lock().unwrap() = Some(budget);
-    }
     async fn prepare_inner(
         &self,
         principal: &Principal,
@@ -3545,6 +3530,26 @@ pub(crate) mod tests {
         assert_eq!(workers.sessions.lock().unwrap().job_count(), 1);
         workers.shutdown().await;
     }
+    const HANG_GUARD: Duration = Duration::from_secs(120);
+    const BEFORE_RENEWAL: Duration = Duration::from_secs(15);
+
+    async fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let Some(found) = check() {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never happened: {what}"))
+    }
+
+    async fn script_ran(root: &tempfile::TempDir, count: &str) {
+        eventually(count, || root.path().join(count).exists().then_some(())).await
+    }
+
     pub(crate) async fn fixture(stall: bool) -> (tempfile::TempDir, Arc<Workers>, Principal) {
         fixture_with_outputs(stall, 1).await
     }
@@ -3589,7 +3594,7 @@ for arg do
 done
 printf x >> "$0.count"
 printf '%s\n' "$$" >> "$0.pids"
-for arg do case "$arg" in *independent_segments*) printf '%s' "$$" > "$0.ingest-pid"; printf '%s\n' "$*" >> "$0.ingest-args" ;; esac; done
+for arg do case "$arg" in *independent_segments*) printf '%s\n' "$*" >> "$0.ingest-args"; printf '%s' "$$" > "$0.ingest-pid" ;; esac; done
 for last do :; done
 dir=${last%/*}
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
@@ -3685,9 +3690,9 @@ exec sleep 30
     #[tokio::test]
     async fn matroska_progressive_without_a_matroska_replay_is_refused_before_any_media_job() {
         let (root, workers, p) = fixture(false).await;
-        std::fs::write(root.path().join("probe"), r#"#!/bin/sh
+        crate::scripts::install_script(&root.path().join("probe"), r#"#!/bin/sh
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2}],"format":{"format_name":"matroska,webm"}}'
-"#).unwrap();
+"#);
         let mut matroska = request(1920);
         matroska.output.protocol = OutputProtocol::Progressive;
         matroska.output.video_codecs = vec!["h264".into()];
@@ -3802,13 +3807,11 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             .await
             .unwrap()
             .success());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while std::fs::read_to_string(root.path().join("encoder.ingest-pid")).unwrap() == pid {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually("a second ingest", || {
+            let now = std::fs::read_to_string(root.path().join("encoder.ingest-pid")).unwrap();
+            (!now.is_empty() && now != pid).then_some(())
         })
-        .await
-        .unwrap();
+        .await;
         let args = std::fs::read_to_string(root.path().join("encoder.ingest-args")).unwrap();
         let resumed = args.lines().last().unwrap();
         assert!(resumed.contains("+append_list") && resumed.contains("-output_ts_offset 6.100000"));
@@ -3887,7 +3890,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             .await
             .unwrap()
             .success());
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_GUARD, async {
             loop {
                 workers.reap(1).await.unwrap();
                 if workers.sessions.lock().unwrap().job_count() == 1 {
@@ -3943,13 +3946,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             let workers = workers.clone();
             tokio::spawn(async move { workers.create(&p, &request(1920), "cancel", 0).await })
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !root.path().join("encoder.count").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        script_ran(&root, "encoder.count").await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(workers.sessions.lock().unwrap().job_count(), 1);
@@ -3973,13 +3970,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             let workers = workers.clone();
             tokio::spawn(async move { workers.create(&p, &request(1920), "budget", 0).await })
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !root.path().join("encoder.count").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        script_ran(&root, "encoder.count").await;
         workers.reap(30).await.unwrap();
         assert!(workers.sessions.lock().unwrap().stopping_jobs().is_empty());
         assert_eq!(
@@ -4007,18 +3998,12 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             let id = prepared.id.clone();
             async move { workers.activate(&principal, &id, 0).await }
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !root.path().join("encoder.count").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        script_ran(&root, "encoder.count").await;
         workers
             .cancel_preparation_in_namespace(&p, "deferred", Some("fixture"))
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), activation)
+            tokio::time::timeout(BEFORE_RENEWAL, activation)
                 .await
                 .expect("a cancelled activation must unwind promptly")
                 .unwrap()
@@ -4057,16 +4042,10 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             let id = prepared.id.clone();
             async move { workers.activate(&principal, &id, 0).await }
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !root.path().join("encoder.count").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        script_ran(&root, "encoder.count").await;
         workers.credentials.revoke(BOOTSTRAP, &p.key.id).unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), activation)
+            tokio::time::timeout(BEFORE_RENEWAL, activation)
                 .await
                 .expect("an activation with a revoked key must unwind promptly")
                 .unwrap()
@@ -4082,11 +4061,11 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     #[tokio::test]
     async fn a_concurrent_second_activation_is_refused_before_inspecting_the_source() {
         let (root, workers, p) = fixture(false).await;
-        std::fs::write(root.path().join("probe"), r#"#!/bin/sh
+        crate::scripts::install_script(&root.path().join("probe"), r#"#!/bin/sh
 printf x >> "$0.count"
-sleep 1
+while test -e "$0" && ! test -e "$0.go"; do sleep 0.05; done
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"mpegts"}}'
-"#).unwrap();
+"#);
         let prepared = workers
             .create_prepared(&p, &request(1920), "deferred", 0)
             .await
@@ -4097,13 +4076,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             let id = prepared.id.clone();
             async move { workers.activate(&principal, &id, 0).await }
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !root.path().join("probe.count").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the first activation must reach source inspection");
+        script_ran(&root, "probe.count").await;
         assert_eq!(
             workers.activate(&p, &prepared.id, 0).await.err(),
             Some("session_not_found")
@@ -4113,7 +4086,8 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             "x",
             "a refused activation must not inspect the source"
         );
-        let activated = tokio::time::timeout(Duration::from_secs(5), first)
+        std::fs::write(root.path().join("probe.go"), "").unwrap();
+        let activated = tokio::time::timeout(HANG_GUARD, first)
             .await
             .unwrap()
             .unwrap()
@@ -4133,21 +4107,21 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     #[tokio::test]
     async fn a_start_that_misses_its_budget_reports_startup_timeout() {
         let (root, workers, p) = fixture(true).await;
-        workers.limit_start_budget(Duration::from_secs(2));
-        assert_eq!(
-            workers.create(&p, &request(1920), "slow", 0).await.unwrap_err(),
-            "startup_timeout"
-        );
-        assert!(
-            root.path().join("encoder.count").exists(),
-            "the budget must expire while the output start is in flight"
-        );
+        let start = {
+            let workers = workers.clone();
+            tokio::spawn(async move { workers.create(&p, &request(1920), "slow", 0).await })
+        };
+        script_ran(&root, "encoder.count").await;
+        tokio::time::pause();
+        let outcome = start.await.unwrap();
+        tokio::time::resume();
+        assert_eq!(outcome.unwrap_err(), "startup_timeout");
         assert_eq!(workers.sessions.lock().unwrap().stopping_jobs().len(), 1);
         workers.engine.shutdown().await;
     }
 
     struct FakeEngine {
-        stop_hang: Arc<Mutex<std::collections::HashSet<String>>>,
+        stop_hang: Arc<Mutex<HashMap<String, usize>>>,
         engine: Arc<PlaybackManager>,
     }
 
@@ -4156,7 +4130,13 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             &self,
             id: &str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
-            let hang = self.stop_hang.lock().unwrap().contains(id);
+            let hang = match self.stop_hang.lock().unwrap().get_mut(id) {
+                Some(asked) => {
+                    *asked += 1;
+                    true
+                }
+                None => false,
+            };
             let id = id.to_owned();
             Box::pin(async move {
                 if hang {
@@ -4178,7 +4158,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
         tempfile::TempDir,
         Arc<Workers>,
         Principal,
-        Arc<Mutex<std::collections::HashSet<String>>>,
+        Arc<Mutex<HashMap<String, usize>>>,
     ) {
         let root = tempfile::tempdir().unwrap();
         let probe = root.path().join("probe");
@@ -4232,7 +4212,7 @@ exec sleep 30
             )
             .unwrap();
         let principal = credentials.authenticate(&key.secret, 0).unwrap();
-        let stop_hang = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let stop_hang = Arc::new(Mutex::new(HashMap::new()));
         let teardown = Arc::new(FakeEngine {
             stop_hang: stop_hang.clone(),
             engine: engine.clone(),
@@ -4255,23 +4235,18 @@ exec sleep 30
         let stuck = workers.create(&principal, &vod, "stuck", 0).await.unwrap();
         vod.input.url.push_str("/idle");
         let idle = workers.create(&principal, &vod, "idle", 0).await.unwrap();
-        hang.lock()
-            .unwrap()
-            .insert(workers.active.lock().unwrap()[&stuck.job_id].id.clone());
+        let stuck_engine = workers.active.lock().unwrap()[&stuck.job_id].id.clone();
+        hang.lock().unwrap().insert(stuck_engine.clone(), 0);
         {
             let mut sessions = workers.sessions.lock().unwrap();
             sessions.fail(&stuck.job_id, Failure::ProcessingFailed, 1);
             sessions.release(&principal, &idle.id, 1).unwrap();
         }
-        workers.limit_start_budget(Duration::from_secs(3));
         vod.input.url.push_str("/replacement");
-        let started = tokio::time::timeout(
-            Duration::from_secs(3),
-            workers.create(&principal, &vod, "replacement", 2),
-        )
-        .await;
-        hang.lock().unwrap().clear();
-        assert_eq!(started.unwrap().unwrap().status, Status::Ready);
+        let started = workers.create(&principal, &vod, "replacement", 2).await;
+        let asked = hang.lock().unwrap().remove(&stuck_engine);
+        assert_eq!(started.unwrap().status, Status::Ready);
+        assert_eq!(asked, Some(0), "the start must leave the stuck stop alone");
         assert_eq!(workers.pending_teardowns(), 1);
         workers.shutdown().await;
     }
@@ -4290,7 +4265,7 @@ exec sleep 30
             .lock()
             .unwrap()
             .fail(&job, Failure::ProcessingFailed, 0);
-        stop_hang.lock().unwrap().insert(engine_id.clone());
+        stop_hang.lock().unwrap().insert(engine_id.clone(), 0);
         assert_eq!(workers.reap(1).await, Err("cleanup_pending"));
         assert!(workers.active.lock().unwrap().contains_key(&job));
         assert!(workers.sessions.lock().unwrap().stopping_jobs().contains(&job));
@@ -4323,7 +4298,7 @@ exec sleep 30
                 .unwrap()
                 .fail(job, Failure::ProcessingFailed, 0);
         }
-        stop_hang.lock().unwrap().insert(first_engine);
+        stop_hang.lock().unwrap().insert(first_engine, 0);
         assert_eq!(workers.reap(1).await, Err("cleanup_pending"));
         assert!(workers.active.lock().unwrap().contains_key(&first_job));
         assert!(!workers.active.lock().unwrap().contains_key(&second_job));
@@ -4346,7 +4321,7 @@ exec sleep 30
             .lock()
             .unwrap()
             .fail(&job, Failure::ProcessingFailed, 0);
-        stop_hang.lock().unwrap().insert(engine_id);
+        stop_hang.lock().unwrap().insert(engine_id, 0);
         assert_eq!(workers.reap(1).await, Err("cleanup_pending"));
         assert!(workers.can_admit());
         assert_eq!(workers.pending_teardowns(), 1);
@@ -4356,8 +4331,8 @@ exec sleep 30
     #[tokio::test]
     async fn live_start_uses_one_upstream_connection_and_reuses_ingest_facts_across_joiners() {
         let (root, workers, principal) = fixture_with_outputs(false, 2).await;
-        std::fs::write(
-            root.path().join("probe"),
+        crate::scripts::install_script(
+            &root.path().join("probe"),
             r#"#!/bin/sh
 prev=""
 for arg do
@@ -4368,8 +4343,7 @@ for arg do
 done
 printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"tags":{"language":"eng"}}],"format":{"format_name":"mpegts"}}'
 "#,
-        )
-        .unwrap();
+        );
         let req = request(1920);
         let first = workers
             .create(&principal, &req, "first", 0)
@@ -4437,16 +4411,14 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
     #[tokio::test]
     async fn failed_live_ingest_before_first_segment_cleans_up_without_separate_probe() {
         let (root, workers, principal) = fixture(false).await;
-        std::fs::write(
-            root.path().join("probe"),
+        crate::scripts::install_script(
+            &root.path().join("probe"),
             "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.path().join("encoder"),
+        );
+        crate::scripts::install_script(
+            &root.path().join("encoder"),
             "#!/bin/sh\nprintf 'HTTP error 503 Service Unavailable\\n' >&2\nexit 1\n",
-        )
-        .unwrap();
+        );
         let req = request(1920);
         assert_eq!(
             workers.create(&principal, &req, "fail", 0).await.unwrap_err(),

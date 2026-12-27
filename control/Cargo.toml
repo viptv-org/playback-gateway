@@ -26,6 +26,7 @@ service-telemetry = { path = "../telemetry" }
 playback-engine = { path = "../engine", features = ["torrent"] }
 librqbit = { version = "=8.1.1", default-features = false, features = ["rust-tls"] }
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
