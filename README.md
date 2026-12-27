@@ -173,7 +173,8 @@ Authorization headers, request bodies or session response bodies.
 
 See [API_V1.md](API_V1.md) for the independent API contract.
 
-Run `cargo test --workspace`. Real FFmpeg/hardware tests are opt-in and are not
+Run `cargo test --locked --workspace`; GitHub Actions runs it on every pull request
+and on `main`. Real FFmpeg/hardware tests are opt-in, don't run there and are not
 certified by mocked process tests. Generated media belongs in a dedicated volume.
 No source credentials, databases or screenshots belong in this repository.
 
