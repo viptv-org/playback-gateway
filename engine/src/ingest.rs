@@ -313,7 +313,17 @@ fn parse_ffmpeg_input_info(stderr: &[u8]) -> FfmpegInputInfo {
             info.has_subtitle = true;
         } else if in_input
             && line.contains("Stream #0:")
-            && (line.contains(": Unknown:") || line.contains(": Data: bin_data"))
+            && (line.contains(": Unknown:")
+                || line.contains(": Data: bin_data")
+                || line.split_once(": Audio: ").is_some_and(|(_, sound)| {
+                    let codec = sound.split([' ', ',']).next().unwrap_or_default();
+                    let tag = sound
+                        .split_once(" / 0x")
+                        .and_then(|(_, tag)| u32::from_str_radix(tag.split(')').next()?, 16).ok())
+                        .unwrap_or_default();
+                    let format = info.format_name.as_deref().unwrap_or_default();
+                    sound_only::guessed_sound(format, codec, tag)
+                }))
         {
             info.has_unidentified = true;
         } else if in_mapping {
@@ -2096,7 +2106,11 @@ Output #0, hls, to '/replay/index.m3u8':
         for (line, unidentified) in [
             ("Unknown: none (4[0][0][0] / 0x0034)", true),
             ("Data: bin_data ([6][0][0][0] / 0x0006)", true),
+            ("Audio: mp3 (mp3float) (4[0][0][0] / 0x0034), 0 channels, fltp", true),
             ("Data: timed_id3 (ID3  / 0x20334449)", false),
+            ("Audio: aac (LC) ([15][0][0][0] / 0x000F), 48000 Hz, stereo, fltp", false),
+            ("Audio: ac3 (AC-3 / 0x332D4341), 48000 Hz, stereo, fltp", false),
+            ("Audio: aac (LC), 48000 Hz, stereo, fltp", false),
             ("Video: h264 (High), yuv420p", false),
         ] {
             let stderr = format!("Input #0, mpegts, from 'fixture':\n  Stream #0:0[0x100]: {line}\n");

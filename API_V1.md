@@ -125,8 +125,8 @@ sound starts at the requested position, not at a keyframe. `conversion` `video`
 plans it like `auto`, `audio_video` like `audio`; `progressive` is refused.
 `video_mode` and `audio_mode` are never both `"none"`. A source that may have a
 picture FFmpeg can't read is not sound only and fails preparation as before: an
-unidentified stream, MPEG-TS private data of an unknown kind, or an HLS playlist
-that names a picture.
+unidentified stream, MPEG-TS private data of an unknown kind, MPEG-TS sound whose
+stream type isn't one for sound, or an HLS playlist that names a picture.
 
 A preferred subtitle language picks a text track in that language, the default
 one first, skipping signs-only tracks (forced, or titled signs/songs/forced
