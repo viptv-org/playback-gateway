@@ -199,6 +199,95 @@ fn gateway_with(tools: &Path, data: &Path) -> Command {
     command
 }
 
+const TORRENT_WORKER: &str = r#"#!/bin/sh
+printf '%s\n' '{"version":2,"ready":true}'
+while IFS= read -r request; do
+  case "$request" in
+    *'"op":"open"'*)
+      if [ -e 'DISK_FULL' ]; then
+        printf '%s\n' '{"version":2,"ok":false,"error":"disk_full"}'
+      else
+        printf '%s\n' '{"version":2,"ok":true}'
+      fi ;;
+    *'"op":"prepare"'*) printf '%s\n' '{"version":2,"ok":false,"error":"handle_limit"}' ;;
+    *) printf '%s\n' '{"version":2,"ok":true}' ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn a_full_disk_costs_torrents_only_until_there_is_room_again() {
+    use serde_json::{json, Value};
+    let root = tempfile::tempdir().unwrap();
+    let disk_full = root.path().join("disk-full");
+    std::fs::write(&disk_full, "").unwrap();
+    write_script(&root.path().join("ffmpeg"), PASSING_SCRIPT);
+    write_script(&root.path().join("ffprobe"), PASSING_SCRIPT);
+    write_script(
+        &root.path().join("torrent-worker"),
+        &TORRENT_WORKER.replace("DISK_FULL", &disk_full.display().to_string()),
+    );
+    let servers::Gateway { child, address, .. } = servers::gateway(
+        gateway_with(root.path(), &root.path().join("state"))
+            .env("TORRENT_ENABLED", "true")
+            .env("TORRENT_WORKER", root.path().join("torrent-worker"))
+            .stdout(std::fs::File::create(root.path().join("log")).unwrap()),
+    )
+    .await;
+    assert!(request(address, "/ready").await.starts_with("HTTP/1.1 200"));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let key: Value = client
+        .post(format!("http://{address}/v1/keys"))
+        .bearer_auth("startup-fixture-bootstrap-not-production")
+        .json(
+            &json!({"label":"full disk fixture","namespaces":["fixture"],
+            "scopes":["capabilities","create","read","renew","release"],
+            "quotas":{"inputs":1,"outputs":1,"viewers":1}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let play = |attempt: &'static str| {
+        client
+            .post(format!("http://{address}/v1/sessions"))
+            .bearer_auth(key["secret"].as_str().unwrap())
+            .header("idempotency-key", attempt)
+            .json(&json!({"namespace":"fixture",
+                "input":{"url":format!("magnet:?xt=urn:btih:{}", "1".repeat(40)),"live":false},
+                "output":{"protocol":"hls","video_codecs":["h264"],"audio_codecs":["aac"],
+                    "max_width":320,"max_height":180},"position_seconds":0}))
+    };
+    for (attempt, status, code) in [
+        ("first", 503, "torrent_worker_unavailable"),
+        ("second", 503, "torrent_worker_unavailable"),
+        ("with-room", 429, "input_capacity"),
+    ] {
+        if attempt == "with-room" {
+            std::fs::remove_file(&disk_full).unwrap();
+        }
+        let answer = play(attempt).send().await.unwrap();
+        assert_eq!(answer.status().as_u16(), status, "{attempt}");
+        let answer: Value = answer.json().await.unwrap();
+        assert_eq!(answer["error"]["code"], code, "{attempt}");
+    }
+    assert!(terminated(child).await.success());
+    let log = std::fs::read_to_string(root.path().join("log")).unwrap();
+    assert_eq!(log.matches("torrent_cache_disk_full").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("Torrents are available again").count(),
+        1,
+        "{log}"
+    );
+}
+
 async fn terminated(mut child: Child) -> std::process::ExitStatus {
     let pid = child.id().expect("the gateway must still run") as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);

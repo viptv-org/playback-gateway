@@ -43,31 +43,29 @@ impl RuntimeSources {
             retirements: Arc::new(Mutex::new(Vec::new())),
         }
     }
-    pub async fn initialize(self: &Arc<Self>) -> Result<(), &'static str> {
+    pub async fn open(self: &Arc<Self>) -> Result<(), WorkerError> {
         self.worker().await.map(|_| ())
     }
-    async fn worker(self: &Arc<Self>) -> Result<Arc<Worker>, &'static str> {
+    async fn worker(self: &Arc<Self>) -> Result<Arc<Worker>, WorkerError> {
         let owner = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = owner
-                .worker
-                .lock()
-                .map_err(|_| "torrent_worker_unavailable")?;
+            let mut guard = owner.worker.lock().map_err(|_| WorkerError::Unavailable)?;
             if let Some(worker) = guard.as_ref().filter(|worker| worker.is_alive()) {
                 return Ok(worker.clone());
             }
             if let Some(worker) = guard.as_ref() {
-                worker.terminate().map_err(|_| "torrent_worker_unsettled")?;
+                worker.terminate()?;
             }
-            let worker = Arc::new(
-                Worker::start(&owner.executable, &owner.cache, owner.capacity)
-                    .map_err(|_| "torrent_worker_unavailable")?,
-            );
+            let worker = Arc::new(Worker::start(
+                &owner.executable,
+                &owner.cache,
+                owner.capacity,
+            )?);
             *guard = Some(worker.clone());
             Ok(worker)
         })
         .await
-        .map_err(|_| "torrent_worker_unavailable")?
+        .map_err(|_| WorkerError::Unavailable)?
     }
     pub async fn resolve(
         self: &Arc<Self>,
@@ -76,7 +74,7 @@ impl RuntimeSources {
         pending: Option<Arc<dyn Send + Sync>>,
         stage: Arc<std::sync::atomic::AtomicU8>,
     ) -> Result<Arc<RuntimeSource>, &'static str> {
-        let worker = self.worker().await?;
+        let worker = self.worker().await.map_err(start_failure)?;
         let mut source = json!({});
         if let Some(bytes) = metainfo {
             source["metainfo"] = json!(base64::Engine::encode(
@@ -364,6 +362,12 @@ impl Drop for RuntimeSource {
         if let Ok(mut retired) = self.retirements.lock() {
             retired.push(thread);
         }
+    }
+}
+pub(crate) fn start_failure(error: WorkerError) -> &'static str {
+    match error {
+        WorkerError::Unsettled => "torrent_worker_unsettled",
+        _ => "torrent_worker_unavailable",
     }
 }
 fn close_owned(worker: &Worker, handle: &str) -> Result<(), &'static str> {

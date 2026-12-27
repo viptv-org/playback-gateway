@@ -1,7 +1,7 @@
 # Gateway shared torrent integration
 
 The opt-in gateway VOD torrent path uses the immutable Go worker named by
-`TORRENT_RUNTIME_REF`. Android and desktop currently use that same source revision.
+`TORRENT_RUNTIME_REF`. Android and desktop pin their own revision in the app.
 The Rust `torrent-runtime-host` crate owns bounded JSONL pipes, timeouts, child
 termination/reaping and redacted errors. Gateway source resolution preserves
 tracker/file/archive hints and exposes only a registered, exact private Range URI
@@ -14,7 +14,8 @@ Go runtime's verified piece cache and seekable stored-RAR reader. The explicit
 engine `torrent` feature retains v1 comparison/rollback code and inherited tests.
 Startup holds the parent cache's legacy ownership lock and removes inactive
 legacy payload/spool directories before opening Go. An active old owner prevents
-migration; retained `shared-runtime-v2` records are preserved.
+migration; retained `shared-runtime-v2` records are preserved. When either step
+fails, the gateway starts without torrents and every torrent tries both again.
 
 Sources share by namespace and full input identity. One identity's preparation
 lock does not cover unrelated metadata waits. Output jobs retain their source

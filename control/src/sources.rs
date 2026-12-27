@@ -26,6 +26,7 @@ pub struct Sources {
     enabled: bool,
     runtime: Arc<crate::runtime_sources::RuntimeSources>,
     archive_cache: ArchiveCache,
+    torrent_outage: Mutex<Option<String>>,
     client: Client,
     resolved: Mutex<HashMap<[u8; 32], CachedSource>>,
     acquiring: Mutex<HashMap<[u8; 32], Weak<Acquisition>>>,
@@ -77,20 +78,42 @@ impl Sources {
             enabled,
             runtime,
             archive_cache,
+            torrent_outage: Mutex::new(None),
             client,
             resolved: Mutex::new(HashMap::new()),
             acquiring: Mutex::new(HashMap::new()),
         })
     }
-    pub async fn initialize(&self) -> Result<(), &'static str> {
+    pub async fn initialize(&self) {
         if self.enabled {
-            self.archive_cache
-                .initialize()
-                .await
-                .map_err(|_| "torrent_cache_unavailable")?;
-            self.runtime.initialize().await?;
+            let _ = self.open_torrents().await;
         }
-        Ok(())
+    }
+    /// A failure costs torrents only; the next torrent tries again.
+    async fn open_torrents(&self) -> Result<(), &'static str> {
+        let opened = match self.archive_cache.initialize().await {
+            Ok(()) => self.runtime.open().await.map_err(|error| {
+                let code = crate::runtime_sources::start_failure(error);
+                (error.to_string(), code)
+            }),
+            Err(reason) => Err((reason, "torrent_cache_unavailable")),
+        };
+        let mut outage = self.torrent_outage.lock().await;
+        match opened {
+            Ok(()) => {
+                if outage.take().is_some() {
+                    tracing::info!("Torrents are available again");
+                }
+                Ok(())
+            }
+            Err((reason, code)) => {
+                if outage.as_ref() != Some(&reason) {
+                    tracing::warn!(%reason, "Torrents are unavailable until their worker opens");
+                    *outage = Some(reason);
+                }
+                Err(code)
+            }
+        }
     }
     pub async fn shutdown(&self) -> Result<(), &'static str> {
         self.runtime.shutdown().await
@@ -284,6 +307,7 @@ impl Sources {
                 }
                 Some(bounded_body(response, 4 * 1024 * 1024).await?)
             };
+            self.open_torrents().await?;
             let runtime = self
                 .runtime
                 .resolve(input, metainfo, pending, lock.stage.clone())

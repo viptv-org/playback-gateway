@@ -18,6 +18,7 @@ const STALLED_TIMEOUTS: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WorkerError {
     Unavailable,
+    DiskFull,
     Refused,
     Protocol,
     Timeout,
@@ -27,6 +28,7 @@ impl std::fmt::Display for WorkerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unavailable => "torrent_worker_unavailable",
+            Self::DiskFull => "torrent_cache_disk_full",
             Self::Refused => "torrent_worker_refused",
             Self::Protocol => "torrent_worker_protocol_invalid",
             Self::Timeout => "torrent_worker_timeout",
@@ -125,7 +127,11 @@ impl Worker {
         };
         let response = owner.call(json!({"op":"open","config":{"cache_dir":cache,"cache_bytes":capacity,"readahead_bytes":32<<20,"max_inputs":8,"max_handles":64}}), Duration::from_secs(8))?;
         if response["ok"] != true {
-            return Err(WorkerError::Refused);
+            return Err(if response["error"] == "disk_full" {
+                WorkerError::DiskFull
+            } else {
+                WorkerError::Refused
+            });
         }
         Ok(owner)
     }
@@ -311,6 +317,42 @@ mod tests {
             }
         }
         panic!("worker did not become available");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_open_names_a_full_disk_and_leaves_no_child() {
+        let _fixture = fixture_lock();
+        let root = std::env::temp_dir().join(format!("viptv-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (reply, expected) in [
+            ("disk_full", WorkerError::DiskFull),
+            ("runtime_unavailable", WorkerError::Refused),
+        ] {
+            let (executable, pid) = (root.join(reply), root.join("pid"));
+            crate::scripts::install_script(
+                &executable,
+                format!(
+                    r#"#!/bin/sh
+echo $$ > '{}'
+printf '%s\n' '{{"version":2,"ready":true}}'
+while IFS= read -r request; do
+  printf '%s\n' '{{"version":2,"ok":false,"error":"{reply}"}}'
+done
+"#,
+                    pid.display()
+                ),
+            );
+            assert_eq!(
+                Worker::start(&executable, &root, 64 << 20).unwrap_err(),
+                expected
+            );
+            let pid = std::fs::read_to_string(&pid).unwrap();
+            assert!(
+                !Path::new("/proc").join(pid.trim()).exists(),
+                "a refused child must be reaped"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(unix)]
     #[test]
