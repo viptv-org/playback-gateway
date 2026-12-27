@@ -176,12 +176,14 @@ async fn text_beside_sound_stays_listed_for_the_file_itself() {
         .unwrap();
     assert_eq!(prepared.plan.as_ref().unwrap().video_mode, "none");
     drop(prepared);
+    let runs = || std::fs::read(root.path().join("probe.sh.count")).unwrap().len();
+    let inspected = runs();
     let tracks = original_track(&manager, &source, "tracks.json").await;
     let tracks: serde_json::Value = serde_json::from_slice(&tracks).unwrap();
     assert_eq!(tracks["audio"].as_array().unwrap().len(), 1);
     assert_eq!(tracks["subtitles"].as_array().unwrap().len(), 1);
     assert_eq!(tracks["subtitles"][0]["language"], "eng");
-    assert_eq!(std::fs::read(root.path().join("probe.sh.count")).unwrap().len(), 1);
+    assert_eq!(runs(), inspected);
     manager.shutdown().await;
     server.abort();
 }
