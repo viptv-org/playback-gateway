@@ -75,7 +75,7 @@ func (c *Controller) call(input []byte) reply {
 		var err error
 		c.runtime, err = New(*request.Config)
 		if err != nil {
-			r.Error = "runtime_unavailable"
+			r.Error = openFailure(err)
 			return r
 		}
 		c.handles = map[string]*Handle{}
@@ -153,6 +153,13 @@ func (c *Controller) call(input []byte) reply {
 	}
 	r.OK = true
 	return r
+}
+
+func openFailure(err error) string {
+	if errors.Is(err, ErrDiskFull) {
+		return "disk_full"
+	}
+	return "runtime_unavailable"
 }
 
 var errSettlement = errors.New("worker settlement timed out")

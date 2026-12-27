@@ -215,7 +215,7 @@ impl Workers {
             .await
             .map_err(|_| "egress_unavailable")?;
         let sources = Arc::new(Sources::new(config, &proxy.url())?);
-        sources.initialize().await?;
+        sources.initialize().await;
         Ok(Self {
             sessions: Arc::new(Mutex::new(Sessions::with_output_limit(
                 engine.output_limit(),

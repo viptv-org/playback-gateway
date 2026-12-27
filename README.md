@@ -76,10 +76,11 @@ VALIDATION.md for the qualification checks and their limits.
 ### Opt-in torrent and archive inputs
 
 `TORRENT_ENABLED=true` enables public BitTorrent v1 magnets and HTTP(S) `.torrent`
-inputs. It defaults to false. When enabled, startup must successfully open the
-supervised Go worker before capabilities advertise torrent support. Set
-`TORRENT_WORKER` for a local build; the Docker image includes the pinned Linux
-x86_64 executable and dependency notices.
+inputs. It defaults to false. When enabled, startup opens the supervised Go
+worker. If that fails, the gateway runs without torrents: it logs the reason once
+per outage, answers torrents with `503 torrent_worker_unavailable` and tries again
+at the next one. Set `TORRENT_WORKER` for a local build; the Docker image includes
+the pinned Linux x86_64 executable and dependency notices.
 
 Torrent acquisition uses public UDP/HTTP(S) trackers, DHT, PEX and TCP/uTP through
 unmodified anacrolix/torrent. Caller tracker hints are preserved. Private trackers,
@@ -96,8 +97,9 @@ compressed/encrypted entries are specifically refused.
 
 `TORRENT_CACHE_MAX_BYTES` remains the aggregate gateway input cache budget,
 default 2 GiB and minimum 256 MiB. The runtime uses piece-addressed storage,
-counts incomplete writes and records, respects free-space reserve, and retains
-verified pieces across stop/restart. The runtime directory is
+counts incomplete writes and records, and retains verified pieces across
+stop/restart. It keeps 512 MiB of the disk free; with less than that, the worker
+doesn't open (`torrent_cache_disk_full` in the log). The runtime directory is
 `DATA_DIR/torrent-cache/shared-runtime-v2`, with exclusive worker ownership.
 `TORRENT_PIECE_CACHE_BYTES` and `TORRENT_LISTEN_PORT` are legacy comparison
 settings and do not configure the shared Go transport. Output spooling has its

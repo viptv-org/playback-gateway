@@ -10,7 +10,9 @@ and HTTPS. URLs and required upstream headers are confidential.
 When `/v1/capabilities` reports `torrent: true`, `input.url` additionally accepts
 a BitTorrent v1 `magnet:?xt=urn:btih:...` URI, an HTTP(S) `.torrent` URL, or a
 direct HTTP(S) stored `.rar` URL. The runtime opt-in is `TORRENT_ENABLED=true`;
-disabled requests return `422 unsupported_output` without source I/O.
+disabled requests return `422 unsupported_output` without source I/O. `torrent`
+reports the opt-in: while the torrent worker can't open, for example on a full
+disk, torrents return `503 torrent_worker_unavailable` and the next one tries again.
 These inputs require `live: false`; `live: true` returns `422 unsupported_output`.
 Optional `input.file_index` (0–65535) selects a torrent payload entry. It is
 invalid on ordinary HTTP media/archive inputs. Without it, selection chooses

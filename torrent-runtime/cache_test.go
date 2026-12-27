@@ -38,6 +38,31 @@ func writePiece(t *testing.T, s storage.TorrentImpl, info *metainfo.Info, index 
 	return data
 }
 
+func TestAFullDiskIsNamedApartFromASmallCache(t *testing.T) {
+	const unit, configured = 4096, 2 << 30
+	for _, disk := range []struct {
+		name                       string
+		limit, used, free, allowed int64
+		reason                     string
+	}{
+		{"roomy", configured, 0, 100 << 30, configured, ""},
+		{"nearly full", configured, 0, diskReserve + 1<<20, 1 << 20, ""},
+		{"at the reserve", configured, 0, diskReserve, 0, "disk_full"},
+		{"below the reserve", configured, 0, 1 << 20, 0, "disk_full"},
+		{"filled by the cache itself", configured, 1 << 30, 1 << 20, 1<<30 + 1<<20 - diskReserve, ""},
+		{"configured too small", unit, 0, 100 << 30, 0, "runtime_unavailable"},
+	} {
+		allowed, err := cacheLimit(disk.limit, disk.used, disk.free, unit)
+		reason := ""
+		if err != nil {
+			reason = openFailure(err)
+		}
+		if allowed != disk.allowed || reason != disk.reason {
+			t.Errorf("%s: %d %q, want %d %q", disk.name, allowed, reason, disk.allowed, disk.reason)
+		}
+	}
+}
+
 func TestCacheEvictsAndRestoresVerifiedOnly(t *testing.T) {
 	root := t.TempDir()
 	limit := int64(3 * 4096)
