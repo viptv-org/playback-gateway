@@ -65,9 +65,12 @@ impl Probe {
     }
 
     /// Without a picture FFmpeg's HLS muxer also cuts at a text packet and loses that segment.
-    pub(super) fn drop_text_tracks(&mut self) {
-        self.streams
+    pub(super) fn without_text_tracks(&self) -> Self {
+        let mut probe = self.clone();
+        probe
+            .streams
             .retain(|stream| stream.codec_type.as_deref() != Some("subtitle"));
+        probe
     }
 
     fn format_name(&self) -> &str {

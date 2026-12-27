@@ -396,7 +396,7 @@ impl PlaybackManager {
             && !live
             && !force_audio
             && !force_video;
-        let (probe, preopened_ingest) = match scope.as_deref().filter(|_| live) {
+        let (cached_probe, preopened_ingest) = match scope.as_deref().filter(|_| live) {
             Some(scope_name)
                 if !progressive_request
                     && caps.direct_hls != Some(false)
@@ -476,6 +476,11 @@ impl PlaybackManager {
             }
         };
         let probe_ms = probe_started.elapsed().as_millis() as u64;
+        let probe = if cached_probe.sound_only {
+            Arc::new(cached_probe.without_text_tracks())
+        } else {
+            cached_probe.clone()
+        };
         let shared_scope = scope.clone().filter(|_| {
             live && caps.direct_hls != Some(false) && ingest::replay_indices(&probe).is_some()
         });
@@ -1153,7 +1158,7 @@ impl PlaybackManager {
                     .map(|subtitle| subtitle.input_index),
                 ingest: None,
                 stream: None,
-                _source_probe: Some(probe.clone()),
+                _source_probe: Some(cached_probe.clone()),
                 sanitizer,
                 direct: None,
                 capability: capability.clone(),
