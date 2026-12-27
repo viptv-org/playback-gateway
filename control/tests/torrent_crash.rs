@@ -1,16 +1,16 @@
 #![cfg(target_os = "linux")]
 //! One synthetic torrent crash/restart case through the actual service binary.
-use librqbit::{create_torrent, CreateTorrentOptions};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::{Child, Command},
 };
 #[path = "../../test-support/servers.rs"]
 mod servers;
 mod support;
+#[allow(dead_code)]
 #[path = "support/torrent.rs"]
 mod torrent_fixture;
 const BOOTSTRAP: &str = "torrent-crash-fixture-bootstrap-not-production";
@@ -91,17 +91,24 @@ async fn gone(pids: &BTreeSet<u32>) {
     .await
     .expect("owned media children must be reaped after owner death");
 }
-fn assert_locks_released(data: &Path) {
-    for name in ["instance.lock", "torrent-cache/.gateway-lock"] {
+async fn locks_released(data: &Path) {
+    for name in [
+        "instance.lock",
+        "torrent-cache/.gateway-lock",
+        "torrent-cache/shared-runtime-v2/.lock",
+    ] {
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(data.join(name))
             .unwrap();
-        assert!(
-            lock.try_lock().is_ok(),
-            "OS-held storage lock must release after owner exit"
-        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("OS-held storage lock must release after owner exit");
     }
 }
 async fn playback(client: &reqwest::Client, base: &str, viewer: &Value, ffmpeg: &str) {
@@ -154,12 +161,6 @@ async fn playback(client: &reqwest::Client, base: &str, viewer: &Value, ffmpeg: 
     assert!(decoded.status.success(), "actual HTTP HLS must decode");
     assert_eq!(decoded.stdout.len(), 320 * 180 * 3);
 }
-struct AbortTask(tokio::task::JoinHandle<()>);
-impl Drop for AbortTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires real service/FFmpeg image, Docker network none and NET_ADMIN"]
@@ -201,30 +202,8 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         .await
         .unwrap();
     assert!(generated.status.success(), "synthetic clip must encode");
-    let payload = std::fs::read(&movie).unwrap();
-    let torrent = create_torrent(
-        &movie,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let hash = torrent.info_hash().0;
-    let metainfo = torrent.as_bytes().unwrap();
-    let listener = TcpListener::bind("11.255.255.1:0").await.unwrap();
-    let source = format!("http://{}/clip.torrent", listener.local_addr().unwrap());
-    let route = axum::Router::new().route(
-        "/clip.torrent",
-        axum::routing::get(move || {
-            let bytes = metainfo.clone();
-            async move { bytes }
-        }),
-    );
-    let _http = AbortTask(tokio::spawn(async move {
-        let _ = axum::serve(listener, route).await;
-    }));
+    // A slow synthetic peer keeps the real output child active at the crash.
+    let (source, _, swarm) = torrent_fixture::publish(&movie, Duration::from_millis(20)).await;
     let data = root.path().join("state");
     let mut command = Command::new(
         std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
@@ -234,10 +213,6 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         .env("API_KEY", BOOTSTRAP)
         .env("DATA_DIR", &data)
         .env("TORRENT_ENABLED", "true")
-        .env(
-            "TORRENT_LISTEN_PORT",
-            torrent_fixture::PEER_ADDRESS.port().to_string(),
-        )
         .env("FFMPEG_PATH", &ffmpeg)
         .env(
             "FFPROBE_PATH",
@@ -263,24 +238,7 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         .as_str()
         .expect("integration key")
         .to_owned();
-    let admission = {
-        let client = client.clone();
-        let base = base.clone();
-        let key = key.clone();
-        let source = source.clone();
-        tokio::spawn(async move { session(&client, &base, &key, &source, "before-crash").await })
-    };
-    // A slow synthetic peer keeps the real output child active at the crash.
-    let mut seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        torrent_fixture::PEER_ADDRESS,
-        hash,
-        payload.clone(),
-        Duration::from_millis(20),
-    )));
-    let old = tokio::time::timeout(Duration::from_secs(30), admission)
-        .await
-        .expect("ready torrent admission deadline")
-        .unwrap();
+    let old = session(&client, &base, &key, &source, "before-crash").await;
     playback(&client, &base, &old, &ffmpeg).await;
     let pids = media_children(child.id().unwrap());
     assert!(
@@ -293,15 +251,18 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
     );
     let stale_media = media_dirs(&data);
     assert_eq!(stale_media.len(), 1, "one active media directory");
-    let stale_cache: Vec<_> = std::fs::read_dir(data.join("torrent-cache"))
+    let stale_cache: Vec<_> = std::fs::read_dir(data.join("torrent-cache/shared-runtime-v2"))
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("torrent-"))
-        .map(|e| e.path())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "piece")
+        })
         .collect();
     assert!(
         !stale_cache.is_empty(),
-        "active torrent must own cached payload"
+        "active torrent must own cached pieces"
     );
     // Force a bounded, unread public media response after real media decoded.
     // Sparse bytes exercise transport backpressure, not codec qualification.
@@ -353,11 +314,8 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         "crash must interrupt the unread body"
     );
     gone(&pids).await;
-    tokio::time::timeout(Duration::from_secs(5), &mut seed.0)
-        .await
-        .expect("synthetic peer transport must settle after owner death")
-        .expect("synthetic peer task must exit without panic");
-    assert_locks_released(&data);
+    swarm.idle().await;
+    locks_released(&data).await;
     println!("Ready torrent owner SIGKILL interrupted public media/control transport, reaped owned media children, closed the fixture peer and released data/cache locks.");
     let servers::Gateway {
         mut child, address, ..
@@ -393,27 +351,11 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         reqwest::StatusCode::UNAUTHORIZED,
         "old viewer media credential must be denied after restart"
     );
-    let admission = {
-        let client = client.clone();
-        let base = base.clone();
-        let key = key.clone();
-        let source = source.clone();
-        tokio::spawn(async move { session(&client, &base, &key, &source, "after-crash").await })
-    };
-    let mut fresh_seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        torrent_fixture::PEER_ADDRESS,
-        hash,
-        payload,
-        Duration::ZERO,
-    )));
-    let fresh = tokio::time::timeout(Duration::from_secs(30), admission)
-        .await
-        .expect("fresh torrent admission deadline")
-        .unwrap();
     assert!(
-        stale_cache.iter().all(|p| !p.exists()),
-        "new cache owner must remove prior crashed cache"
+        stale_cache.iter().any(|piece| piece.exists()),
+        "restart must keep the pieces that were already verified"
     );
+    let fresh = session(&client, &base, &key, &source, "after-crash").await;
     playback(&client, &base, &fresh, &ffmpeg).await;
     let released = client
         .delete(format!(
@@ -463,11 +405,8 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         .unwrap()
         .unwrap()
         .success());
-    tokio::time::timeout(Duration::from_secs(5), &mut fresh_seed.0)
-        .await
-        .expect("fresh peer transport must stop on final shutdown")
-        .expect("fresh peer task must exit without panic");
-    assert_locks_released(&data);
+    swarm.idle().await;
+    locks_released(&data).await;
     assert!(
         media_dirs(&data).is_empty(),
         "final shutdown must remove media"

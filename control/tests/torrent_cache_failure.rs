@@ -1,18 +1,17 @@
 #![cfg(target_os = "linux")]
 //! Ready-viewer ENOSPC on a kernel-bounded torrent cache through the service API.
-use librqbit::{create_torrent, CreateTorrentOptions};
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    process::{Child, Command},
-};
+use tokio::process::{Child, Command};
 #[path = "../../test-support/servers.rs"]
 mod servers;
 mod support;
+#[allow(dead_code)]
 #[path = "support/torrent.rs"]
 mod torrent_fixture;
 const BOOTSTRAP: &str = "torrent-cache-fixture-bootstrap-not-production";
+/// Has to exceed the 512 MiB that the torrent worker keeps free.
+const CACHE_BYTES: u64 = 640 * 1024 * 1024;
 
 async fn reply(response: reqwest::Response) -> Value {
     assert!(response.status().is_success(), "fixture control API failed");
@@ -100,12 +99,6 @@ async fn playback(client: &reqwest::Client, base: &str, viewer: &Value, ffmpeg: 
     assert!(decoded.status.success(), "actual HTTP HLS must decode");
     assert_eq!(decoded.stdout.len(), 320 * 180 * 3);
 }
-struct AbortTask(tokio::task::JoinHandle<()>);
-impl Drop for AbortTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 fn allocation(path: &Path) -> (u64, u64) {
     use std::os::unix::ffi::OsStrExt;
@@ -161,7 +154,7 @@ async fn reclaimed(client: &reqwest::Client, base: &str, key: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real service/FFmpeg image, network none, NET_ADMIN and 2 MiB cache tmpfs"]
+#[ignore = "requires real service/FFmpeg image, network none, NET_ADMIN and 640 MiB cache tmpfs"]
 async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
     use std::io::Write;
     support::isolated_address();
@@ -173,7 +166,7 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
     let cache = data.join("torrent-cache");
     assert_eq!(
         allocation(&cache).0,
-        2 * 1024 * 1024,
+        CACHE_BYTES,
         "dedicated kernel cache bound"
     );
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
@@ -224,22 +217,7 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         .await
         .unwrap();
     assert!(generated.status.success(), "synthetic clip must encode");
-    let payload = std::fs::read(&movie).unwrap();
-    assert!(
-        payload.len() > 2 * 1024 * 1024,
-        "payload cannot fit the bounded cache"
-    );
-    let torrent = create_torrent(
-        &movie,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let hash = torrent.info_hash().0;
-    let metainfo = torrent.as_bytes().unwrap();
+    let payload = std::fs::metadata(&movie).unwrap().len();
     let recovered_movie = root.path().join("recovered.mkv");
     let recovered_media = Command::new(&ffmpeg)
         .args(["-v", "error", "-nostdin", "-i"])
@@ -255,46 +233,9 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         recovered_media.status.success(),
         "small recovery clip must remux"
     );
-    let recovered_payload = std::fs::read(&recovered_movie).unwrap();
-    assert!(
-        recovered_payload.len() < 256 * 1024,
-        "recovery payload remains bounded"
-    );
-    let recovered_torrent = create_torrent(
-        &recovered_movie,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let recovered_hash = recovered_torrent.info_hash().0;
-    let recovered_metainfo = recovered_torrent.as_bytes().unwrap();
-    let listener = TcpListener::bind("11.255.255.1:0").await.unwrap();
-    let source = format!("http://{}/clip.torrent", listener.local_addr().unwrap());
-    let recovered_source = format!(
-        "http://{}/recovered.torrent",
-        listener.local_addr().unwrap()
-    );
-    let route = axum::Router::new()
-        .route(
-            "/clip.torrent",
-            axum::routing::get(move || {
-                let bytes = metainfo.clone();
-                async move { bytes }
-            }),
-        )
-        .route(
-            "/recovered.torrent",
-            axum::routing::get(move || {
-                let bytes = recovered_metainfo.clone();
-                async move { bytes }
-            }),
-        );
-    let _http = AbortTask(tokio::spawn(async move {
-        let _ = axum::serve(listener, route).await;
-    }));
+    let (source, _, swarm) = torrent_fixture::publish(&movie, Duration::from_millis(80)).await;
+    let (recovered_source, _, recovered_swarm) =
+        torrent_fixture::publish(&recovered_movie, Duration::ZERO).await;
     let servers::Gateway {
         mut child, address, ..
     } = servers::gateway(
@@ -305,10 +246,6 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         .env("API_KEY", BOOTSTRAP)
         .env("DATA_DIR", data)
         .env("TORRENT_ENABLED", "true")
-        .env(
-            "TORRENT_LISTEN_PORT",
-            torrent_fixture::PEER_ADDRESS.port().to_string(),
-        )
         .env("FFMPEG_PATH", &ffmpeg)
         .env(
             "FFPROBE_PATH",
@@ -330,40 +267,7 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
           "scopes":["capabilities","create","read","renew","release"],"quotas":{"inputs":1,"outputs":1,"viewers":2}}))
         .send().await.map_err(|_| "key request failed").unwrap()).await;
     let key = issued["secret"].as_str().unwrap().to_owned();
-    let admission = {
-        let client = client.clone();
-        let base = base.clone();
-        let key = key.clone();
-        let source = source.clone();
-        tokio::spawn(async move { session(&client, &base, &key, &source, "before-full").await })
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if TcpStream::connect(torrent_fixture::PEER_ADDRESS)
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                !admission.is_finished(),
-                "admission ended before peer listener"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("actual peer listener deadline");
-    let mut seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        torrent_fixture::PEER_ADDRESS,
-        hash,
-        payload.clone(),
-        Duration::from_millis(20),
-    )));
-    let viewer = tokio::time::timeout(Duration::from_secs(30), admission)
-        .await
-        .expect("ready torrent admission deadline")
-        .unwrap();
+    let viewer = session(&client, &base, &key, &source, "before-full").await;
     assert_eq!(
         viewer["status"], "ready",
         "ENOSPC must affect an already-ready viewer"
@@ -371,18 +275,18 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
     playback(&client, &base, &viewer, &ffmpeg).await;
     let used = allocation(&cache).1;
     assert!(
-        used < payload.len() as u64 && used < 2 * 1024 * 1024,
+        used < payload,
         "ready decoded playback must precede exhaustion with missing payload pieces"
     );
     println!(
         "Ready public HLS decoded before failure; payload={} cache_allocated={} bytes.",
-        payload.len(),
-        used
+        payload, used
     );
     let fill = cache.join("capacity-fixture.bin");
     let mut file = std::fs::File::create(&fill).unwrap();
+    let block = vec![0u8; 1024 * 1024];
     loop {
-        match file.write_all(&[0u8; 4096]) {
+        match file.write_all(&block) {
             Ok(()) => {}
             Err(error) => {
                 assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
@@ -390,8 +294,8 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
             }
         }
     }
-    assert_eq!(allocation(&cache).1, 2 * 1024 * 1024);
-    println!("Actual torrent-cache tmpfs reached ENOSPC at 2097152 allocated bytes.");
+    assert_eq!(allocation(&cache).1, CACHE_BYTES);
+    println!("Actual torrent-cache tmpfs reached ENOSPC at {CACHE_BYTES} allocated bytes.");
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let state = reply(
@@ -435,13 +339,10 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         "failed viewer media must be refused"
     );
     reclaimed(&client, &base, &key).await;
-    tokio::time::timeout(Duration::from_secs(5), &mut seed.0)
-        .await
-        .expect("failed peer transport must stop")
-        .expect("failed peer task must exit");
+    swarm.idle().await;
     drop(file);
     std::fs::remove_file(fill).unwrap();
-    assert!(allocation(&cache).1 < 2 * 1024 * 1024);
+    assert!(allocation(&cache).1 < CACHE_BYTES);
     assert!(client
         .delete(control_url(&base, &viewer))
         .bearer_auth(&key)
@@ -451,26 +352,8 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         .unwrap()
         .status()
         .is_success());
-    // The small distinct source fits beside the retained idle cache. Recovery
-    // must use the same still-running service and unchanged storage policy.
-    let fresh_admission = {
-        let client = client.clone();
-        let base = base.clone();
-        let key = key.clone();
-        tokio::spawn(
-            async move { session(&client, &base, &key, &recovered_source, "after-full").await },
-        )
-    };
-    let mut fresh_seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        torrent_fixture::PEER_ADDRESS,
-        recovered_hash,
-        recovered_payload,
-        Duration::ZERO,
-    )));
-    let fresh = tokio::time::timeout(Duration::from_secs(30), fresh_admission)
-        .await
-        .expect("recovered torrent admission deadline")
-        .unwrap();
+    // Recovery must use the same still-running service and unchanged storage policy.
+    let fresh = session(&client, &base, &key, &recovered_source, "after-full").await;
     assert_eq!(fresh["status"], "ready");
     playback(&client, &base, &fresh, &ffmpeg).await;
     assert!(client
@@ -492,9 +375,6 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         .unwrap()
         .unwrap()
         .success());
-    tokio::time::timeout(Duration::from_secs(5), &mut fresh_seed.0)
-        .await
-        .expect("fresh peer transport must stop on shutdown")
-        .expect("fresh peer task must exit");
+    recovered_swarm.idle().await;
     println!("Failed peer stopped and admission reclaimed; removing cache pressure restored real HTTP decode in the same process; fresh release reclaimed all admission.");
 }

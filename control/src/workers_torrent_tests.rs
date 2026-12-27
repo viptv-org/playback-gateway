@@ -167,6 +167,89 @@ async fn v2_torrent_waits_for_scoped_decoded_frame_without_renewing_lease() {
     real_torrent_media_fixture(None, true).await;
 }
 
+/// A torrent of a file or directory from the Go seeder, with a loopback tracker that names it.
+pub(super) struct OwnedTorrent {
+    pub url: String,
+    pub tracker: String,
+    pub metainfo: Vec<u8>,
+    queries: Arc<std::sync::atomic::AtomicUsize>,
+    seeder: tokio::process::Child,
+    http: tokio::task::JoinHandle<()>,
+}
+impl OwnedTorrent {
+    pub async fn publish(path: &Path) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let mut seeder = tokio::process::Command::new(
+            std::env::var("TORRENT_TEST_SEEDER").expect("owned upstream Go seeder"),
+        )
+        .env("TORRENT_OWNED_SEED_FILE", path)
+        .env("GOMAXPROCS", "2")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::BufReader::new(seeder.stdout.take().unwrap()).read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let description: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let peer_port = u16::try_from(description["peer_port"].as_u64().unwrap()).unwrap();
+        let bare = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            description["metainfo"].as_str().unwrap(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let tracker = format!("{base}/announce");
+        let mut metainfo = format!("d8:announce{}:{}", tracker.len(), tracker).into_bytes();
+        metainfo.extend_from_slice(&bare[1..]);
+        let mut reply = b"d8:intervali30e5:peers6:".to_vec();
+        reply.extend_from_slice(&[127, 0, 0, 1]);
+        reply.extend_from_slice(&peer_port.to_be_bytes());
+        reply.push(b'e');
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = queries.clone();
+        let served = metainfo.clone();
+        let route = axum::Router::new()
+            .route(
+                "/announce",
+                axum::routing::get(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let reply = reply.clone();
+                    async move { reply }
+                }),
+            )
+            .route(
+                "/clip.torrent",
+                axum::routing::get(move || async move { served }),
+            );
+        let http = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+        Self {
+            url: format!("{base}/clip.torrent"),
+            tracker,
+            metainfo,
+            queries,
+            seeder,
+            http,
+        }
+    }
+    pub async fn stop(mut self) {
+        self.http.abort();
+        drop(self.seeder.stdin.take());
+        tokio::time::timeout(Duration::from_secs(2), self.seeder.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 async fn real_torrent_media_fixture(piece_cache_bytes: Option<u64>, client_frame_ack: bool) {
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").expect("FFmpeg fixture path");
     let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").expect("ffprobe fixture path");
@@ -211,62 +294,7 @@ async fn real_torrent_media_fixture(piece_cache_bytes: Option<u64>, client_frame
     if let Some(budget) = piece_cache_bytes {
         assert!(std::fs::metadata(&movie).unwrap().len() > budget * 4);
     }
-    use tokio::io::AsyncBufReadExt;
-    let mut seed = tokio::process::Command::new(
-        std::env::var("TORRENT_TEST_SEEDER").expect("owned upstream Go seeder"),
-    )
-    .env("TORRENT_OWNED_SEED_FILE", &movie)
-    .env("GOMAXPROCS", "2")
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .unwrap();
-    let mut line = String::new();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::io::BufReader::new(seed.stdout.take().unwrap()).read_line(&mut line),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let description: serde_json::Value = serde_json::from_str(&line).unwrap();
-    let peer_port = u16::try_from(description["peer_port"].as_u64().unwrap()).unwrap();
-    let mut metainfo = base64::Engine::decode(
-        &base64::engine::general_purpose::STANDARD,
-        description["metainfo"].as_str().unwrap(),
-    )
-    .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tracker = format!("http://{}/announce", listener.local_addr().unwrap());
-    let mut announced = format!("d8:announce{}:{}", tracker.len(), tracker).into_bytes();
-    announced.extend_from_slice(&metainfo[1..]);
-    metainfo = announced;
-    let mut tracker_reply = b"d8:intervali30e5:peers6:".to_vec();
-    tracker_reply.extend_from_slice(&[127, 0, 0, 1]);
-    tracker_reply.extend_from_slice(&peer_port.to_be_bytes());
-    tracker_reply.push(b'e');
-    let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = queries.clone();
-    let route = axum::Router::new()
-        .route(
-            "/announce",
-            axum::routing::get(move || {
-                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let reply = tracker_reply.clone();
-                async move { reply }
-            }),
-        )
-        .route(
-            "/clip.torrent",
-            axum::routing::get(move || {
-                let bytes = metainfo.clone();
-                async move { bytes }
-            }),
-        );
-    let source_url = format!("http://{}/clip.torrent", listener.local_addr().unwrap());
-    let http = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let published = OwnedTorrent::publish(&movie).await;
     let engine = PlaybackManager::new(playback_engine::Config {
         ffmpeg: ffmpeg.clone().into(),
         ffprobe: ffprobe.clone().into(),
@@ -314,7 +342,6 @@ async fn real_torrent_media_fixture(piece_cache_bytes: Option<u64>, client_frame
             piece_cache_bytes,
             cache_dir: root.path().join("torrent-cache"),
             enable_dht: false,
-            initial_peers: vec![format!("127.0.0.1:{peer_port}").parse().unwrap()],
             idle_timeout: Duration::ZERO,
             ..Default::default()
         },
@@ -337,7 +364,7 @@ async fn real_torrent_media_fixture(piece_cache_bytes: Option<u64>, client_frame
             .unwrap()
             .owned_runtime_budget(root.path().join("rolling-runtime-cache"), budget);
     }
-    let mut request: CreateSession = serde_json::from_value(serde_json::json!({"namespace":"fixture","input":{"url":source_url,"live":false},"output":{"protocol":"hls","conversion":"video","video_codecs":["h264"],"audio_codecs":["aac"],"max_width":640,"max_height":360}})).unwrap();
+    let mut request: CreateSession = serde_json::from_value(serde_json::json!({"namespace":"fixture","input":{"url":published.url,"live":false},"output":{"protocol":"hls","conversion":"video","video_codecs":["h264"],"audio_codecs":["aac"],"max_width":640,"max_height":360}})).unwrap();
     request.client_frame_ack = client_frame_ack;
     let workers = Arc::new(workers);
     let unrelated = tokio::spawn({
@@ -364,7 +391,7 @@ async fn real_torrent_media_fixture(piece_cache_bytes: Option<u64>, client_frame
     assert!(
         result.is_ok(),
         "verified Range stalled; tracker_queries={} runtime={}",
-        queries.load(std::sync::atomic::Ordering::Relaxed),
+        published.queries.load(std::sync::atomic::Ordering::Relaxed),
         held_source.fixture_stats().await
     );
     let response = result.unwrap().unwrap();
@@ -539,12 +566,7 @@ async fn real_torrent_media_fixture(piece_cache_bytes: Option<u64>, client_frame
     assert_eq!(workers.engine.available_output_slots(), 4);
     assert!(workers.input_sources.lock().unwrap().is_empty());
     workers.shutdown().await;
-    http.abort();
-    drop(seed.stdin.take());
-    tokio::time::timeout(Duration::from_secs(2), seed.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    published.stop().await;
 }
 
 async fn assert_seek_frame(ffmpeg: &str, media: &Path, movie: &Path, root: &Path) {

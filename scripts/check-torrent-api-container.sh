@@ -20,8 +20,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 for test_name in standalone_torrent_runtime_off_refuses_before_source_io standalone_enabled_torrent_public_api_shares_seeks_and_reclaims standalone_torrent_crash_reaps_children_releases_locks_and_restarts standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers; do
   args=(--detach --pull=never --init --network none --read-only --no-healthcheck
-    --cap-drop ALL --security-opt no-new-privileges --memory 1g --memory-swap 1g
-    --pids-limit 256 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777)
+    --cap-drop ALL --security-opt no-new-privileges --memory 2g --memory-swap 2g
+    --pids-limit 256 --cpus 2 --tmpfs /tmp:rw,nosuid,nodev,size=1200m,mode=1777)
   if [[ "$test_name" == standalone_torrent_runtime_off_refuses_before_source_io ]]; then
     args+=(--user 10001:10001 --entrypoint /fixtures/service-fixture)
   else
@@ -34,7 +34,7 @@ for test_name in standalone_torrent_runtime_off_refuses_before_source_io standal
         args+=(--entrypoint /fixtures/torrent_cache_failure-fixture
           --env PLAYBACK_TEST_DATA_DIR=/fixture/state
           --tmpfs /fixture/state:rw,nosuid,nodev,size=32m,mode=0700
-          --tmpfs /fixture/state/torrent-cache:rw,noexec,nosuid,nodev,size=2m,mode=0700) ;;
+          --tmpfs /fixture/state/torrent-cache:rw,noexec,nosuid,nodev,size=640m,mode=0700) ;;
       *) args+=(--entrypoint /fixtures/torrent_runtime-fixture) ;;
     esac
   fi

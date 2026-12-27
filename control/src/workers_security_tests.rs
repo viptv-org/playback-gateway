@@ -4,9 +4,6 @@ use crate::{
     credentials::{KeySpec, Quotas},
     protocol::CreateSession,
 };
-use librqbit::{
-    create_torrent, AddTorrent, AddTorrentOptions, CreateTorrentOptions, Session, SessionOptions,
-};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -40,44 +37,12 @@ async fn hostile_playlist(extension: &str, index: Option<u32>) {
     let http = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
     let movie = seed_dir.join(format!("movie.{extension}"));
     std::fs::write(&movie,format!("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6,\nhttp://{sentinel}/private-secret.ts\n#EXT-X-ENDLIST\n")).unwrap();
-    let metainfo = create_torrent(
-        &movie,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let magnet = format!("magnet:?xt=urn:btih:{}", metainfo.info_hash().as_string());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let seed = Session::new_with_opts(
-        seed_dir.clone(),
-        SessionOptions {
-            disable_dht: true,
-            disable_dht_persistence: true,
-            listen_port_range: Some(peer_port..peer_port + 1),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let seeded = seed
-        .add_torrent(
-            AddTorrent::from_bytes(metainfo.as_bytes().unwrap()),
-            Some(AddTorrentOptions {
-                output_folder: Some(seed_dir.to_str().unwrap().into()),
-                overwrite: true,
-                ..Default::default()
-            }),
-        )
-        .await
+    let published = torrent_tests::OwnedTorrent::publish(&movie).await;
+    let hash = librqbit::torrent_from_bytes::<&[u8]>(&published.metainfo)
         .unwrap()
-        .into_handle()
-        .unwrap();
-    seeded.wait_until_initialized().await.unwrap();
+        .info_hash
+        .as_string();
+    let magnet = format!("magnet:?xt=urn:btih:{hash}&tr={}", published.tracker);
     let engine = PlaybackManager::new(playback_engine::Config {
         ffmpeg: ffmpeg.into(),
         ffprobe: ffprobe.into(),
@@ -118,7 +83,6 @@ async fn hostile_playlist(extension: &str, index: Option<u32>) {
             enabled: true,
             cache_dir: root.path().join("torrent-cache"),
             enable_dht: false,
-            initial_peers: vec![format!("127.0.0.1:{peer_port}").parse().unwrap()],
             ..Default::default()
         },
     )
@@ -161,5 +125,5 @@ async fn hostile_playlist(extension: &str, index: Option<u32>) {
     );
     workers.shutdown().await;
     http.abort();
-    seed.cancellation_token().cancel();
+    published.stop().await;
 }

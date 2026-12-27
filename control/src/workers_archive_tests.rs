@@ -4,9 +4,6 @@ use crate::{
     credentials::{KeySpec, Quotas},
     protocol::CreateSession,
 };
-use librqbit::{
-    create_torrent, AddTorrent, AddTorrentOptions, CreateTorrentOptions, Session, SessionOptions,
-};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -24,7 +21,7 @@ async fn real_stored_multivolume_torrent_archive_hls_shares_and_seeks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires real FFmpeg/ffprobe; local compressed torrent fixture"]
-async fn real_compressed_torrent_archive_hls_extracts_before_playback() {
+async fn compressed_torrent_archive_is_refused_and_reclaimed() {
     archive_fixture(false).await;
 }
 
@@ -42,54 +39,7 @@ async fn archive_fixture(stored: bool) {
     } else {
         std::fs::copy(assets().join("compressed.rar"), seed_dir.join("clip.rar")).unwrap();
     }
-    let torrent = create_torrent(
-        &seed_dir,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let metainfo = torrent.as_bytes().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let seed = Session::new_with_opts(
-        seed_dir.clone(),
-        SessionOptions {
-            disable_dht: true,
-            disable_dht_persistence: true,
-            listen_port_range: Some(peer_port..peer_port + 1),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let seeded = seed
-        .add_torrent(
-            AddTorrent::from_bytes(metainfo.clone()),
-            Some(AddTorrentOptions {
-                output_folder: Some(seed_dir.to_str().unwrap().into()),
-                overwrite: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap()
-        .into_handle()
-        .unwrap();
-    seeded.wait_until_initialized().await.unwrap();
-    let route = axum::Router::new().route(
-        "/archive.torrent",
-        axum::routing::get(move || {
-            let bytes = metainfo.clone();
-            async move { bytes }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let source_url = format!("http://{}/archive.torrent", listener.local_addr().unwrap());
-    let http = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let published = torrent_tests::OwnedTorrent::publish(&seed_dir).await;
     let engine = PlaybackManager::new(playback_engine::Config {
         ffmpeg: ffmpeg.clone().into(),
         ffprobe: ffprobe.into(),
@@ -137,43 +87,44 @@ async fn archive_fixture(stored: bool) {
             enabled: true,
             cache_dir: cache.clone(),
             enable_dht: false,
-            initial_peers: vec![format!("127.0.0.1:{peer_port}").parse().unwrap()],
             idle_timeout: Duration::ZERO,
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    let mut request:CreateSession=serde_json::from_value(serde_json::json!({"namespace":"fixture","input":{"url":source_url,"live":false},"output":{"protocol":"hls","conversion":"video","video_codecs":["h264"],"audio_codecs":["aac"],"max_width":320,"max_height":180}})).unwrap();
-    let first = workers
-        .create(&principal, &request, "first", 0)
-        .await
-        .unwrap();
+    let mut request:CreateSession=serde_json::from_value(serde_json::json!({"namespace":"fixture","input":{"url":published.url,"live":false},"output":{"protocol":"hls","conversion":"video","video_codecs":["h264"],"audio_codecs":["aac"],"max_width":320,"max_height":180}})).unwrap();
+    let first = workers.create(&principal, &request, "first", 0).await;
+    if !stored {
+        assert_eq!(first.err(), Some("compressed_archive_unsupported"));
+        settle(&workers).await;
+        assert_eq!(workers.available(&principal, 40).unwrap().inputs, 4);
+        assert_eq!(workers.engine.available_output_slots(), 4);
+        workers.shutdown().await;
+        published.stop().await;
+        return;
+    }
+    let first = first.unwrap();
     let second = workers
         .create(&principal, &request, "second", 1)
         .await
         .unwrap();
     assert_eq!(
         first.job_id, second.job_id,
-        "archive extraction and normalized output must be shared"
+        "archive reads and normalized output must be shared"
     );
-    assert_eq!(workers.input_file(&first).unwrap().name, "clip.mp4");
+    let file = workers.input_file(&first).unwrap();
+    assert_eq!(
+        file.size,
+        std::fs::metadata(assets().join("clip.mp4")).unwrap().len(),
+        "the archived film must be selected, not a volume"
+    );
     let path = output_path(&workers, &first, root.path());
     decode_output(&ffmpeg, &path, root.path(), "first").await;
-    let spools = spool_files(&cache);
-    if stored {
-        assert!(
-            spools.is_empty(),
-            "stored ranges must not create a decoded spool"
-        );
-    } else {
-        assert_eq!(spools.len(), 1, "compressed archive must be extracted once");
-        assert_eq!(
-            std::fs::read(&spools[0]).unwrap(),
-            std::fs::read(assets().join("clip.mp4")).unwrap(),
-            "complete checksum-verified spool must match original media"
-        );
-    }
+    assert!(
+        spool_files(&cache).is_empty(),
+        "stored ranges must not create a decoded spool"
+    );
     request.position_seconds = 3.0;
     let sought = workers
         .create(&principal, &request, "sought", 2)
@@ -183,13 +134,6 @@ async fn archive_fixture(stored: bool) {
     let sought_path = output_path(&workers, &sought, root.path());
     decode_output(&ffmpeg, &sought_path, root.path(), "sought").await;
     assert_seek(&ffmpeg, &sought_path, root.path()).await;
-    if !stored {
-        assert_eq!(
-            spool_files(&cache).len(),
-            1,
-            "different VOD seek must reuse complete archive spool"
-        );
-    }
     for viewer in [&first, &second, &sought] {
         workers
             .sessions
@@ -198,15 +142,25 @@ async fn archive_fixture(stored: bool) {
             .release(&principal, &viewer.id, 4)
             .unwrap();
     }
-    workers.reap(40).await.unwrap();
+    settle(&workers).await;
     assert_eq!(workers.available(&principal, 40).unwrap().inputs, 4);
     assert_eq!(workers.engine.available_output_slots(), 4);
     assert!(workers.input_sources.lock().unwrap().is_empty());
     assert!(spool_files(&cache).is_empty());
     workers.shutdown().await;
-    http.abort();
-    seed.cancellation_token().cancel();
-    println!("Archive fixture: stored={stored}; two viewers shared output; 3s seek decoded; last release reclaimed torrent and spool.");
+    published.stop().await;
+    println!("Stored archive fixture: two viewers shared output; 3s seek decoded; last release reclaimed the torrent.");
+}
+/// A torrent leaves its worker in the background; the service reaps again too.
+async fn settle(workers: &Workers) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Err(pending) = workers.reap(40).await {
+            assert_eq!(pending, "input_cleanup_pending");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the torrent leaves its worker");
 }
 fn output_path(workers: &Workers, viewer: &Viewer, root: &Path) -> PathBuf {
     root.join("media").join(

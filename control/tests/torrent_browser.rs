@@ -1,23 +1,18 @@
 #![cfg(target_os = "linux")]
 //! Actual enabled service binary, public API and HTTP media in network-none Docker.
-use librqbit::{create_torrent, CreateTorrentOptions};
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::{Child, Command},
 };
 const BOOTSTRAP: &str = "torrent-runtime-fixture-bootstrap-not-production";
-#[allow(dead_code)]
-#[path = "support/torrent.rs"]
-mod torrent_fixture;
-use torrent_fixture::{seed_peer_observed, SeedProgress};
-#[allow(dead_code)]
-#[path = "support/magnet.rs"]
-mod magnet_fixture;
 #[path = "../../test-support/servers.rs"]
 mod servers;
 mod support;
+#[allow(dead_code)]
+#[path = "support/torrent.rs"]
+mod torrent_fixture;
 use support::isolated_address;
 
 async fn json_reply(response: reqwest::Response) -> Value {
@@ -163,37 +158,17 @@ async fn standalone_torrent_browser_uid10001() {
         .unwrap();
     assert!(generated.status.success(), "generated clip must encode");
     let movie_size = std::fs::metadata(&movie).unwrap().len();
-    let torrent = create_torrent(
-        &movie,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let metainfo = torrent.as_bytes().unwrap();
-    let info_hash = torrent.info_hash().0;
-    let listener = TcpListener::bind("11.255.255.1:0").await.unwrap();
-    let source_url = format!("http://{}/clip.torrent", listener.local_addr().unwrap());
-    let route_bytes = metainfo.clone();
-    let route = axum::Router::new().route(
-        "/clip.torrent",
-        axum::routing::get(move || {
-            let bytes = route_bytes.clone();
-            async move { bytes }
-        }),
-    );
-    let http = tokio::spawn(async move {
-        let _ = axum::serve(listener, route).await;
-    });
-    struct AbortHttp(tokio::task::JoinHandle<()>);
-    impl Drop for AbortHttp {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _http = AbortHttp(http);
+    let magnet_mode = std::env::var("PLAYBACK_TEST_MAGNET").as_deref() == Ok("true");
+    let peer_count = std::env::var("PLAYBACK_TEST_SWARM_PEERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let (source_url, info_hash, swarm) = if magnet_mode {
+        let delay = Duration::from_millis(if peer_count > 1 { 200 } else { 80 });
+        torrent_fixture::magnet(&movie, peer_count, delay).await
+    } else {
+        torrent_fixture::publish(&movie, Duration::from_millis(80)).await
+    };
     let servers::Gateway {
         mut child, address, ..
     } = servers::gateway(
@@ -206,10 +181,6 @@ async fn standalone_torrent_browser_uid10001() {
         .env("API_KEY", BOOTSTRAP)
         .env("DATA_DIR", root.path().join("state"))
         .env("TORRENT_ENABLED", "true")
-        .env(
-            "TORRENT_LISTEN_PORT",
-            torrent_fixture::PEER_ADDRESS.port().to_string(),
-        )
         .env("FFMPEG_PATH", &ffmpeg)
         .env(
             "FFPROBE_PATH",
@@ -265,60 +236,10 @@ async fn standalone_torrent_browser_uid10001() {
     assert!(reference.status.success());
     assert_eq!(reference.stdout.len(), 320 * 180 * 3);
     std::fs::write(shared.join("expected3.rgb"), reference.stdout).unwrap();
-    let magnet_mode = std::env::var("PLAYBACK_TEST_MAGNET").as_deref() == Ok("true");
-    let peer_count = std::env::var("PLAYBACK_TEST_SWARM_PEERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let swarm = if magnet_mode {
-        Some(
-            magnet_fixture::start(
-                info_hash,
-                metainfo.to_vec(),
-                std::fs::read(&movie).unwrap(),
-                peer_count,
-                Duration::from_millis(if peer_count > 1 { 200 } else { 80 }),
-            )
-            .await,
-        )
-    } else {
-        None
-    };
-    let progress = std::sync::Arc::new(SeedProgress::default());
-    let seed = if magnet_mode {
-        None
-    } else {
-        let bytes = std::fs::read(&movie).unwrap();
-        let seed_progress = progress.clone();
-        Some(tokio::spawn(async move {
-            loop {
-                if TcpStream::connect(torrent_fixture::PEER_ADDRESS)
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            seed_peer_observed(
-                torrent_fixture::PEER_ADDRESS,
-                info_hash,
-                bytes,
-                Duration::from_millis(80),
-                Some(seed_progress),
-            )
-            .await;
-        }))
-    };
     let private_hash = info_hash
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let source_url = if magnet_mode {
-        format!("magnet:?xt=urn:btih:{private_hash}")
-    } else {
-        source_url
-    };
     let socket = tokio::net::UnixListener::bind(shared.join("gateway.sock")).unwrap();
     std::fs::set_permissions(
         shared.join("gateway.sock"),
@@ -362,7 +283,7 @@ async fn standalone_torrent_browser_uid10001() {
                 if p.is_dir() {
                     payloads(&p)
                 } else {
-                    usize::from(p.extension().is_some_and(|x| x == "mkv"))
+                    usize::from(p.extension().is_some_and(|x| x == "piece"))
                 }
             })
             .sum()
@@ -381,28 +302,23 @@ async fn standalone_torrent_browser_uid10001() {
     })
     .await
     .expect("browser fixture deadline");
-    let (seeded_bytes, seeded_millis) = if let Some(swarm) = &swarm {
-        let bytes = swarm
+    let total = |count: fn(&torrent_fixture::Stats) -> &std::sync::atomic::AtomicU64| -> u64 {
+        swarm
             .stats
             .iter()
-            .map(|s| s.payload.load(std::sync::atomic::Ordering::Relaxed))
-            .sum();
-        let elapsed = swarm
-            .stats
-            .iter()
-            .map(|s| s.elapsed_millis.load(std::sync::atomic::Ordering::Relaxed))
-            .max()
-            .unwrap();
-        let metadata: u64 = swarm
-            .stats
-            .iter()
-            .map(|s| s.metadata.load(std::sync::atomic::Ordering::Relaxed))
-            .sum();
-        let queries: u64 = swarm
-            .stats
-            .iter()
-            .map(|s| s.queries.load(std::sync::atomic::Ordering::Relaxed))
-            .sum();
+            .map(|peer| count(peer).load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    };
+    let seeded_bytes = total(|peer| &peer.payload);
+    let seeded_millis = swarm
+        .stats
+        .iter()
+        .map(|s| s.elapsed_millis.load(std::sync::atomic::Ordering::Relaxed))
+        .max()
+        .unwrap();
+    if magnet_mode {
+        let metadata = total(|peer| &peer.metadata);
+        let queries = total(|peer| &peer.queries);
         let contributing = swarm
             .stats
             .iter()
@@ -420,15 +336,7 @@ async fn standalone_torrent_browser_uid10001() {
             "magnet must resolve through actual DHT and BEP9 metadata"
         );
         println!("Controlled magnet bootstrap metadata_bytes={metadata} dht_queries={queries} peers={peer_count}.");
-        (bytes, elapsed)
-    } else {
-        (
-            progress.bytes.load(std::sync::atomic::Ordering::Relaxed),
-            progress
-                .elapsed_millis
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
-    };
+    }
     assert!(
         seeded_bytes > 1024 * 1024,
         "bounded sustained peer must deliver more than one MiB"
@@ -445,14 +353,6 @@ async fn standalone_torrent_browser_uid10001() {
         observed_payloads > 0,
         "active browser playback must allocate a torrent payload"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while payloads(&cache) > 0 {
-            assert!(child.try_wait().unwrap().is_none());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("service default prompt idle-cache eviction after admission reclamation");
     assert!(client
         .get(format!("{base}/ready"))
         .send()
@@ -460,26 +360,10 @@ async fn standalone_torrent_browser_uid10001() {
         .unwrap()
         .status()
         .is_success());
-    if let Some(seed) = seed {
-        tokio::time::timeout(Duration::from_secs(5), seed)
-            .await
-            .expect("idle peer must stop")
-            .expect("peer fixture must not fail");
-    }
-    if let Some(swarm) = &swarm {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while swarm
-                .stats
-                .iter()
-                .any(|s| s.active.load(std::sync::atomic::Ordering::Relaxed) > 0)
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("all controlled swarm transfers must stop");
-    }
-    println!("Active cache payload observed; default service reaper removed idle payload and stopped peer after final release; readiness retained.");
+    swarm.idle().await;
+    println!(
+        "Active cache payload observed; the peer stopped after final release; readiness retained."
+    );
     assert_eq!(
         unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) },
         0
