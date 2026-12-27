@@ -93,22 +93,6 @@ async fn a_source_with_sound_only_has_one_plan_without_a_picture() {
         plans.push(plan);
     }
     assert_eq!(plans[0], plans[1], "a screen size does not split a job without a picture");
-    let past_the_end = manager
-        .prepare_with_selection(
-            "https://fixture.invalid/sound.m4a".into(),
-            HashMap::new(),
-            31.0,
-            None,
-            false,
-            false,
-            None,
-            TrackSelection::default(),
-        )
-        .await;
-    assert_eq!(
-        past_the_end.err().as_deref(),
-        Some("Playback position is past the end of this source")
-    );
     manager.shutdown().await;
 }
 

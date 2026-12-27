@@ -8,6 +8,7 @@ const SOUND_FACTS: &str = r#"{"streams":[{"index":0,"codec_type":"audio","codec_
 struct Job {
     root: tempfile::TempDir,
     manager: Arc<PlaybackManager>,
+    url: String,
     id: String,
     capability: String,
     server: Option<FilmServer>,
@@ -62,16 +63,28 @@ done
             ttl: Duration::from_secs(60),
         });
         let response = manager
-            .start_with_permit(url, HashMap::new(), 0.0, None, false, false, None)
+            .start_with_permit(url.clone(), HashMap::new(), 0.0, None, false, false, None)
             .await
             .unwrap();
         Self {
             root,
             manager,
+            url,
             id: response.id.clone(),
             capability: response.url.split('/').nth(3).unwrap().to_owned(),
             server: None,
         }
+    }
+    /// Opens the film again at `position`; the length told to the viewer.
+    async fn reopen(&mut self, position: f64) -> Result<f64, String> {
+        self.manager.stop(&self.id).await;
+        let response = self
+            .manager
+            .start_with_permit(self.url.clone(), HashMap::new(), position, None, false, false, None)
+            .await?;
+        self.id = response.id.clone();
+        self.capability = response.url.split('/').nth(3).unwrap().to_owned();
+        Ok(response.duration)
     }
     async fn playlist(&self) -> String {
         let response = self
@@ -258,6 +271,67 @@ async fn a_source_that_stops_answering_is_a_cut_and_what_was_made_stays() {
     job.manager.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_past_the_listed_length_is_refused_only_when_nothing_is_there() {
+    const UNREADABLE: &str = "Could not inspect source video safely; try another stream";
+    for (name, reread, expected) in [
+        ("the film goes on", "printf 'packet|pts_time=20.040000\\nformat|size=1000\\n'", Ok(0.0)),
+        ("only what comes before", "printf 'packet|pts_time=19.960000\\nformat|size=1000\\n'", Err(MSG_PAST_THE_END)),
+        ("nothing there", "printf 'format|size=1000\\n'", Err(MSG_PAST_THE_END)),
+        ("refused", "echo '[https @ 0x55d0] HTTP error 403 Forbidden' >&2; exit 1", Err(UNREADABLE)),
+        ("dropped", "printf 'format|size=1000\\n'; echo '[https @ 0x55d0] Stream ends prematurely' >&2", Err(UNREADABLE)),
+    ] {
+        for facts in [FACTS, SOUND_FACTS] {
+            let mut job = Job::scripted_from(facts, Some(10), 5, FINISH, reread).await;
+            assert_eq!(job.reopen(9.0).await, Ok(10.0), "{name}");
+            assert_eq!(job.rereads(), 0, "{name}");
+            assert_eq!(job.reopen(20.0).await, expected.map_err(str::to_owned), "{name}");
+            assert_eq!(job.rereads(), 1, "{name}");
+            job.manager.shutdown().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_length_known_to_be_wrong_is_not_told_again() {
+    let mut job = Job::scripted(Some(10), 5, FINISH, "printf 'packet|pts_time=30.0\\n'").await;
+    assert_eq!(job.reopen(10.0).await, Ok(0.0));
+    assert_eq!(job.reopen(25.0).await, Ok(0.0));
+    assert_eq!(job.reopen(5.0).await, Ok(0.0));
+    assert_eq!(job.rereads(), 1);
+    job.manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_corrected_length_keeps_the_text_beside_sound() {
+    let facts = SOUND_FACTS.replace(
+        r#""channels":2}"#,
+        r#""channels":2},{"index":1,"codec_type":"subtitle","codec_name":"subrip"}"#,
+    );
+    let mut job =
+        Job::scripted_from(&facts, Some(10), 5, FINISH, "printf 'packet|pts_time=30.0\\n'").await;
+    assert_eq!(job.reopen(25.0).await, Ok(0.0));
+    let cached = job.manager.cached_probe_hit(&job.url, "", false, None).await.unwrap();
+    assert_eq!((cached.duration(), cached.streams.len()), (None, 2));
+    job.manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_playlist_that_lists_all_its_parts_is_believed() {
+    let mut job = Job::scripted(Some(10), 5, FINISH, "printf 'packet|pts_time=30.0\\n'").await;
+    let probe = job.root.path().join("probe");
+    let facts = std::fs::read_to_string(&probe).unwrap();
+    crate::scripts::install_script(&probe, facts.replace("matroska,webm", "hls"));
+    job.url = "https://fixture.invalid/film.m3u8".into();
+    assert_eq!(job.reopen(20.0).await, Err(MSG_PAST_THE_END.to_owned()));
+    assert_eq!(job.rereads(), 0);
+    job.manager.shutdown().await;
+}
+
 async fn real_job(film: Film) -> Job {
     let server = film_server(film).await;
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap().into();
@@ -334,4 +408,30 @@ async fn real_film_is_finished_only_when_its_source_was_read_to_the_end() {
     });
     let wrong: Vec<_> = futures::future::join_all(checks).await.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+#[ignore = "requires configured real FFmpeg/ffprobe; local raw HTTP fault fixture only"]
+async fn real_film_opens_past_a_listed_length_that_is_too_short() {
+    let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let film = recovery::matroska_film(root.path(), &ffmpeg, "60", true).await;
+    let mut job = real_job(Film::whole(recovery::listing(&film, 10.0))).await;
+    assert_eq!(job.reopen(5.0).await, Ok(10.0));
+    assert_eq!(job.reopen(70.0).await, Err(MSG_PAST_THE_END.to_owned()));
+    assert_eq!(job.reopen(40.0).await, Ok(0.0));
+    assert_eq!(job.ended(Duration::from_secs(60)).await, source_end::End::Reached);
+    let seconds = listed(&job.playlist().await);
+    job.manager.shutdown().await;
+    assert!((18.0..=22.0).contains(&seconds), "{seconds} s from 40 of 60");
+
+    let sound = recovery::matroska_sound(root.path(), &ffmpeg, "60").await;
+    let mut sound = real_job(Film::whole(recovery::listing(&sound, 10.0))).await;
+    assert_eq!(sound.reopen(70.0).await, Err(MSG_PAST_THE_END.to_owned()));
+    assert_eq!(sound.reopen(40.0).await, Ok(0.0));
+    sound.manager.shutdown().await;
+
+    let mut honest = real_job(Film::whole(film)).await;
+    assert_eq!(honest.reopen(61.0).await, Err(MSG_PAST_THE_END.to_owned()));
+    honest.manager.shutdown().await;
 }
