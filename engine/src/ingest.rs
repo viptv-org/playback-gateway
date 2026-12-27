@@ -171,6 +171,8 @@ const RESUME_MARGIN_SECONDS: f64 = 0.1;
 const RETIRE_WAIT: Duration = Duration::from_secs(5);
 /// How long a replay stays for an output that has not read all of it yet.
 const READ_OUT_WAIT: Duration = Duration::from_secs(30);
+/// For how long the replay of a recording surely still has its first part.
+const RECORDING_BEGINS: Duration = Duration::from_secs(15);
 
 fn reconnect_delay(attempt: u32) -> Duration {
     Duration::from_millis(500 << attempt.min(3))
@@ -559,6 +561,7 @@ pub(super) struct SharedIngest {
     kind: ReplayKind,
     pub(super) captions: Option<Arc<captions::Captions>>,
     initial_segments: BTreeMap<u32, u32>,
+    recording_since: Option<Instant>,
     running: Arc<std::sync::atomic::AtomicBool>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     liveness: Arc<std::sync::Mutex<Liveness>>,
@@ -585,6 +588,12 @@ impl SharedIngest {
     pub(super) fn matroska(&self) -> bool {
         self.kind == ReplayKind::Matroska
     }
+    /// Whether an output that joins now begins with the first part, not near the
+    /// newest one as on a channel.
+    fn begins(&self) -> bool {
+        self.recording_since
+            .is_some_and(|since| since.elapsed() < RECORDING_BEGINS)
+    }
     /// How an output reads this replay. Its process then needs [`Self::feed`].
     pub(super) fn input(&self) -> progressive::ReaderInput<'_> {
         if self.matroska() {
@@ -593,6 +602,7 @@ impl SharedIngest {
             progressive::ReaderInput::Playlist {
                 extensions: self.kind.extensions(),
                 playlist: &self.playlist,
+                from_first: self.begins(),
             }
         }
     }
@@ -607,10 +617,10 @@ impl SharedIngest {
         let (Some(mut stdin), Some(replay)) = (reader.stdin.take(), self.playlist.parent()) else {
             return;
         };
-        let replay = replay.to_owned();
+        let (replay, from_first) = (replay.to_owned(), self.begins());
         tokio::spawn(async move {
             tokio::select! {
-                error = joinable::follow(&replay, &mut stdin) => {
+                error = joinable::follow(&replay, from_first, &mut stdin) => {
                     tracing::debug!(?error, "Matroska replay join ended");
                 }
                 _ = stopped => {}
@@ -1008,6 +1018,7 @@ impl PlaybackManager {
         let upstreams = self.upstreams.clone();
         let reconnects = kind == ReplayKind::Ts && captions.is_none();
         let playlist_source = probe.playlist();
+        let recording_since = start.listing().map(|_| Instant::now());
         let ingest_id = dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -1191,6 +1202,7 @@ impl PlaybackManager {
             kind,
             captions,
             initial_segments,
+            recording_since,
             running,
             closed,
             liveness,

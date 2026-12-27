@@ -226,12 +226,13 @@ async fn listing(dir: &std::path::Path) -> Result<(Vec<u64>, bool), JoinError> {
     Ok((numbers, text.lines().any(|line| line == "#EXT-X-ENDLIST")))
 }
 
-/// Follows the private Matroska replay in `dir` from the live edge (the
-/// second-newest listed segment, a keyframe boundary) and writes the joined
-/// stream to `output`. It never returns success: a live stream has no clean
-/// end, so the replay ending or failing, or the reader stopping, is an error.
+/// Follows the private Matroska replay in `dir` from its first segment or from
+/// the live edge (the second-newest listed one, a keyframe boundary) and writes
+/// the joined stream to `output`. It never returns success: a live stream has no
+/// clean end, so the replay ending or failing, or the reader stopping, is an error.
 pub(super) async fn follow(
     dir: &std::path::Path,
+    from_first: bool,
     output: &mut (impl AsyncWrite + Unpin),
 ) -> JoinError {
     let mut next = None;
@@ -242,7 +243,8 @@ pub(super) async fn follow(
         };
         let header = next.is_none();
         if header {
-            next = numbers.get(numbers.len().saturating_sub(2)).copied();
+            let behind = if from_first { numbers.len() } else { 2 };
+            next = numbers.get(numbers.len().saturating_sub(behind)).copied();
         }
         if let (Some(start), Some(&newest)) = (next.as_mut(), numbers.last()) {
             let mut first = header;
@@ -426,7 +428,7 @@ mod tests {
             .unwrap();
         let (mut writer, mut reader) = tokio::io::duplex(1024 * 1024);
         let dir = root.path().to_owned();
-        let follower = tokio::spawn(async move { follow(&dir, &mut writer).await });
+        let follower = tokio::spawn(async move { follow(&dir, false, &mut writer).await });
         sleep(POLL * 2).await;
         // Two more segments are listed, then the replay ends.
         tokio::fs::write(root.path().join("index.m3u8"), playlist(4..9, true))
@@ -459,6 +461,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follows_a_recording_from_its_first_segment() {
+        let root = tempfile::tempdir().unwrap();
+        for number in 0..4u8 {
+            let file = root.path().join(format!("segment-{number:09}.mkv"));
+            tokio::fs::write(file, segment(number * 2)).await.unwrap();
+        }
+        tokio::fs::write(root.path().join("index.m3u8"), playlist(0..4, true))
+            .await
+            .unwrap();
+        let mut joined = Vec::new();
+        assert_eq!(
+            follow(root.path(), true, &mut joined).await,
+            JoinError::Replay
+        );
+        let mut expected = [ebml(), UNKNOWN_SEGMENT.to_vec(), info(0), tracks(0)].concat();
+        expected.extend((0..8).flat_map(cluster));
+        assert_eq!(joined, expected);
+    }
+
+    #[tokio::test]
     async fn an_evicted_or_vanished_replay_fails_the_join() {
         let root = tempfile::tempdir().unwrap();
         // Listed 3..6 but segment 4 is already gone: never skip media.
@@ -474,14 +496,20 @@ mod tests {
             .await
             .unwrap();
         let mut sink = Vec::new();
-        assert_eq!(follow(root.path(), &mut sink).await, JoinError::Replay);
+        assert_eq!(
+            follow(root.path(), false, &mut sink).await,
+            JoinError::Replay
+        );
         // A torn-down replay directory, or a playlist naming foreign paths.
         let missing = root.path().join("missing");
-        assert_eq!(follow(&missing, &mut sink).await, JoinError::Replay);
+        assert_eq!(follow(&missing, false, &mut sink).await, JoinError::Replay);
         tokio::fs::write(root.path().join("index.m3u8"), "#EXTM3U\n../private.mkv\n")
             .await
             .unwrap();
-        assert_eq!(follow(root.path(), &mut sink).await, JoinError::Replay);
+        assert_eq!(
+            follow(root.path(), false, &mut sink).await,
+            JoinError::Replay
+        );
     }
 
     /// Stands in for every FFmpeg of a live Matroska source: the store gains a
@@ -744,6 +772,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
                 progressive::ReaderInput::Playlist {
                     extensions: "mkv,m3u8",
                     playlist: &replay.join("index.m3u8"),
+                    from_first: false,
                 },
                 Some(1),
                 progressive::Container::Matroska,

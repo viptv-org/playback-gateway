@@ -347,6 +347,21 @@ async fn start(channel: &Channel, file: &str) -> Result<PlaybackResponse, String
 
 #[cfg(unix)]
 #[tokio::test]
+async fn an_output_begins_with_the_first_part_of_a_recording() {
+    let encoder = writes("exec sleep 30").replace("EXTINF:0.2", "EXTINF:1.4");
+    for (closed, begins) in [(true, "0"), (false, "-2")] {
+        let lists = move |_| listing(0, 4, closed);
+        let channel = Channel::new(hls(Some(8.0)), &encoder, lists).await;
+        start(&channel, "channel.m3u8").await.unwrap();
+        let runs = channel.runs();
+        let begins = format!("-live_start_index {begins} -i ");
+        assert!(runs.last().unwrap().contains(&begins), "{runs:?}");
+        channel.close().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_output_slower_than_the_end_of_its_channel_still_starts_and_plays_the_rest() {
     let ingest = writes("sleep 1; exit 0");
     let encoder = format!(

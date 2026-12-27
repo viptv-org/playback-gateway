@@ -246,9 +246,11 @@ timestamps, so outputs see no jump backwards. An HLS channel that closed its
 playlist is read on from the first part it did not list before; while there is
 none, the attempt counts as failed, and after three of those a start that has
 nothing to play yet fails. A playlist that is closed from the start (a recording)
-is read at its own pace, six seconds ahead. After a break it goes on at the part
-it had reached; parts that are gone for good are left out. Once a channel has
-ended, its replay stays for up to 30 seconds until every output has read it.
+is read at its own pace, six seconds ahead; an output of its first 15 seconds
+begins at its beginning, a later one near the place it has reached. After a break
+it goes on at the part it had reached; parts that are gone for good are left out.
+Once a channel has ended, its replay stays for up to 30 seconds until every
+output has read it.
 A new viewer never joins a live
 ingest or output that stopped advancing: it is replaced by a fresh one.
 Independent fallback or VOD output pipelines each consume an input reservation;
