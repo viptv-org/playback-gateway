@@ -160,6 +160,7 @@ async fn a_film_keeps_its_picture_and_sound_whatever_type_its_sound_has() {
     assert_ne!(plan.video_mode, "none");
     assert_eq!((plan.width, plan.height), (1280, 720));
     assert_eq!(plan.audio_track, Some(1));
+    drop(prepared);
     manager.shutdown().await;
 }
 
