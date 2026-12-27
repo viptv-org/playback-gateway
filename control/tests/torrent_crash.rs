@@ -8,6 +8,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
     process::{Child, Command},
 };
+#[path = "../../test-support/servers.rs"]
+mod servers;
 mod support;
 #[path = "support/torrent.rs"]
 mod torrent_fixture;
@@ -223,42 +225,35 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
     let _http = AbortTask(tokio::spawn(async move {
         let _ = axum::serve(listener, route).await;
     }));
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_address = reservation.local_addr().unwrap();
-    drop(reservation);
     let data = root.path().join("state");
-    let spawn = || {
-        Command::new(
-            std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
-                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
-        )
+    let mut command = Command::new(
+        std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+    );
+    command
         .env("API_KEY", BOOTSTRAP)
         .env("DATA_DIR", &data)
-        .env("BIND_ADDRESS", address.to_string())
         .env("TORRENT_ENABLED", "true")
-        .env("TORRENT_LISTEN_PORT", peer_address.port().to_string())
+        .env(
+            "TORRENT_LISTEN_PORT",
+            torrent_fixture::PEER_ADDRESS.port().to_string(),
+        )
         .env("FFMPEG_PATH", &ffmpeg)
         .env(
             "FFPROBE_PATH",
             std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
         )
         .env("MAX_OUTPUTS", "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
-    };
+        .stdout(Stdio::null());
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(25))
         .build()
         .unwrap();
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(&mut command).await;
     let base = format!("http://{address}");
-    let mut child = spawn();
     ready(&mut child, &client, &base).await;
     let issued = reply(client.post(format!("{base}/v1/keys")).bearer_auth(BOOTSTRAP)
         .json(&json!({"label":"synthetic crash fixture","namespaces":["fixture"],
@@ -277,7 +272,7 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
     };
     // A slow synthetic peer keeps the real output child active at the crash.
     let mut seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        peer_address,
+        torrent_fixture::PEER_ADDRESS,
         hash,
         payload.clone(),
         Duration::from_millis(20),
@@ -364,7 +359,10 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         .expect("synthetic peer task must exit without panic");
     assert_locks_released(&data);
     println!("Ready torrent owner SIGKILL interrupted public media/control transport, reaped owned media children, closed the fixture peer and released data/cache locks.");
-    child = spawn();
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(&mut command).await;
+    let base = format!("http://{address}");
     ready(&mut child, &client, &base).await;
     assert!(
         stale_media.iter().all(|p| !p.exists()),
@@ -403,7 +401,7 @@ async fn standalone_torrent_crash_reaps_children_releases_locks_and_restarts() {
         tokio::spawn(async move { session(&client, &base, &key, &source, "after-crash").await })
     };
     let mut fresh_seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        peer_address,
+        torrent_fixture::PEER_ADDRESS,
         hash,
         payload,
         Duration::ZERO,

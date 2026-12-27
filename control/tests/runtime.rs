@@ -33,6 +33,8 @@ mod support;
 use support::isolated_address;
 #[path = "../../test-support/port_probes.rs"]
 mod port_probes;
+#[path = "../../test-support/servers.rs"]
+mod servers;
 
 struct Source {
     url: String,
@@ -253,16 +255,13 @@ async fn decoded_audio_frequency(bytes: &[u8]) -> f64 {
 }
 
 async fn tls_proxy(upstream: std::net::SocketAddr) -> (String, Child) {
-    let reservation = TcpListener::bind("11.255.255.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
     let script = r#"import socket, socketserver, ssl, sys, select
 context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain('/fixtures/subtitle-server.pem','/fixtures/subtitle-key.pem')
 class Handler(socketserver.BaseRequestHandler):
  def handle(self):
   try:
-   with context.wrap_socket(self.request,server_side=True) as client, socket.create_connection((sys.argv[2],int(sys.argv[3])),timeout=5) as upstream:
+   with context.wrap_socket(self.request,server_side=True) as client, socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=5) as upstream:
     upstream.settimeout(None)
     while True:
      ready,_,_=select.select([client,upstream],[],[],1)
@@ -274,27 +273,25 @@ class Handler(socketserver.BaseRequestHandler):
   except (OSError,ssl.SSLError): pass
 class Server(socketserver.ThreadingTCPServer):
  daemon_threads=True
-Server(('11.255.255.1',int(sys.argv[1])),Handler).serve_forever()
+server=Server(('11.255.255.1',0),Handler)
+print(server.server_address[1],flush=True)
+server.serve_forever()
 "#;
-    let child = Command::new("python3")
+    let mut child = Command::new("python3")
         .args(["-c", script])
-        .arg(address.port().to_string())
         .arg(upstream.ip().to_string())
         .arg(upstream.port().to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while TcpStream::connect(address).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    (format!("https://{address}"), child)
+    let (port, _) = servers::opened::<u16>(child.stdout.take().unwrap(), "").await;
+    (format!("https://11.255.255.1:{port}"), child)
+}
+fn subtitle_tls() -> bool {
+    std::env::var("PLAYBACK_TEST_SUBTITLE_TLS").as_deref() == Ok("1")
 }
 struct Fixture {
     root: tempfile::TempDir,
@@ -304,7 +301,8 @@ struct Fixture {
     source: Source,
     client: reqwest::Client,
     key: String,
-    _tls: Vec<Child>,
+    _source_tls: Option<Child>,
+    _tls: Option<Child>,
 }
 impl Fixture {
     async fn new() -> Self {
@@ -494,9 +492,8 @@ impl Fixture {
             );
         }
         let mut source = source(std::fs::read(input).unwrap()).await;
-        let mut tls = Vec::new();
-        let use_tls = std::env::var("PLAYBACK_TEST_SUBTITLE_TLS").as_deref() == Ok("1");
-        if use_tls {
+        let mut source_tls = None;
+        if subtitle_tls() {
             let address = source
                 .url
                 .strip_prefix("http://")
@@ -508,23 +505,14 @@ impl Fixture {
                 .unwrap();
             let (base, proxy) = tls_proxy(address).await;
             source.url = format!("{base}/{}", if captions { "live.mkv" } else { "live.ts" });
-            tls.push(proxy);
+            source_tls = Some(proxy);
         }
-        let port = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = port.local_addr().unwrap();
-        drop(port);
-        let child = Self::spawn(root.path(), address);
-        let base = if use_tls {
-            let (base, proxy) = tls_proxy(address).await;
-            tls.push(proxy);
-            base
-        } else {
-            format!("http://{address}")
-        };
+        let (child, address) = Self::spawn(root.path()).await;
+        let (base, tls) = Self::front(address).await;
         let mut client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(35));
-        if use_tls {
+        if subtitle_tls() {
             client = client.add_root_certificate(
                 reqwest::Certificate::from_pem(
                     &std::fs::read("/fixtures/subtitle-ca.pem").unwrap(),
@@ -541,6 +529,7 @@ impl Fixture {
             source,
             client,
             key: String::new(),
+            _source_tls: source_tls,
             _tls: tls,
         };
         fixture.ready().await;
@@ -554,7 +543,19 @@ impl Fixture {
         fixture.key = value["secret"].as_str().unwrap().into();
         fixture
     }
-    fn spawn(root: &Path, address: std::net::SocketAddr) -> Child {
+    async fn front(address: std::net::SocketAddr) -> (String, Option<Child>) {
+        if !subtitle_tls() {
+            return (format!("http://{address}"), None);
+        }
+        let (base, proxy) = tls_proxy(address).await;
+        (base, Some(proxy))
+    }
+    async fn restart(&mut self) {
+        (self.child, self.address) = Self::spawn(self.root.path()).await;
+        (self.base, self._tls) = Self::front(self.address).await;
+        self.ready().await;
+    }
+    async fn spawn(root: &Path) -> (Child, std::net::SocketAddr) {
         let mut command = Command::new(
             std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
                 .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
@@ -562,7 +563,6 @@ impl Fixture {
         command
             .env("API_KEY", BOOTSTRAP)
             .env("DATA_DIR", state_root(root))
-            .env("BIND_ADDRESS", address.to_string())
             .env(
                 "FFMPEG_PATH",
                 std::env::var("PLAYBACK_TEST_FFMPEG").unwrap(),
@@ -572,13 +572,12 @@ impl Fixture {
                 std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
             )
             .env("MAX_OUTPUTS", if progressive() { "4" } else { "2" })
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stdout(Stdio::null());
         if std::env::var_os("PLAYBACK_TEST_DATA_DIR").is_some() {
             command.uid(10001).gid(10001);
         }
-        command.spawn().unwrap()
+        let servers::Gateway { child, address, .. } = servers::gateway(&mut command).await;
+        (child, address)
     }
     async fn ready(&mut self) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1189,8 +1188,7 @@ async fn real_service_active_and_stalled_media_shutdown_reaps_workers() {
     connections(&fixture.source, 0).await;
     drop(stalled);
     assert!(fixture.media_dirs().is_empty());
-    fixture.child = Fixture::spawn(fixture.root.path(), fixture.address);
-    fixture.ready().await;
+    fixture.restart().await;
     let denied = fixture
         .client
         .get(format!(
@@ -1234,8 +1232,7 @@ async fn real_service_crash_stops_media_children_and_restart_cleans_storage() {
         !fixture.media_dirs().is_empty(),
         "crash leaves recognized media for startup cleanup"
     );
-    fixture.child = Fixture::spawn(fixture.root.path(), fixture.address);
-    fixture.ready().await;
+    fixture.restart().await;
     assert!(fixture.media_dirs().is_empty());
     let fresh = fixture.start("after-crash", 1920).await;
     fixture.segment(&fresh).await;
@@ -1418,8 +1415,7 @@ async fn real_kernel_bounded_media_full_failure_reclaims_capacity_and_restarts()
     assert!(state_root(fixture.root.path())
         .join("instance.lock")
         .exists());
-    fixture.child = Fixture::spawn(fixture.root.path(), fixture.address);
-    fixture.ready().await;
+    fixture.restart().await;
     let fresh = fixture.start("after-storage-restart", 1920).await;
     fixture.segment(&fresh).await;
     fixture.signal("-TERM").await;

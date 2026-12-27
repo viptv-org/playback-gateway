@@ -4,6 +4,10 @@ use tokio::{
     net::TcpStream,
 };
 
+// The isolated network never hands this port out: it is below the kernel's own range.
+pub const PEER_ADDRESS: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 16001);
+
 // A fixture-only BEP 3 seeder keeps its connection open until the downloader
 // requests blocks; a byte-exact handshake supplies deterministic readiness.
 pub async fn seed_peer(

@@ -6,12 +6,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::Command,
 };
 
 #[path = "../../test-support/scripts.rs"]
 mod scripts;
+#[path = "../../test-support/servers.rs"]
+mod servers;
 
 const PASSING_SCRIPT: &str = r#"#!/bin/sh
 if [ "$1 $2" = "-hide_banner -h" ]; then
@@ -70,35 +72,20 @@ async fn request(address: std::net::SocketAddr, path: &str) -> String {
 
 async fn run_gateway(ffmpeg: &Path, ffprobe: &Path) -> (String, String, String) {
     let root = tempfile::tempdir().unwrap();
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_playback-gateway"))
-        .env("API_KEY", "startup-fixture-bootstrap-not-production")
-        .env("DATA_DIR", root.path().join("state"))
-        .env("BIND_ADDRESS", address.to_string())
-        .env("FFMPEG_PATH", ffmpeg)
-        .env("FFPROBE_PATH", ffprobe)
-        .env("TORRENT_ENABLED", "false")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "gateway exited before serving health"
-            );
-            if TcpStream::connect(address).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let servers::Gateway {
+        child,
+        address,
+        log,
+    } = servers::gateway(
+        Command::new(env!("CARGO_BIN_EXE_playback-gateway"))
+            .env("API_KEY", "startup-fixture-bootstrap-not-production")
+            .env("DATA_DIR", root.path().join("state"))
+            .env("FFMPEG_PATH", ffmpeg)
+            .env("FFPROBE_PATH", ffprobe)
+            .env("TORRENT_ENABLED", "false")
+            .stdout(std::process::Stdio::piped()),
+    )
+    .await;
     let health = request(address, "/health").await;
     let ready = request(address, "/ready").await;
     assert_eq!(
@@ -113,7 +100,7 @@ async fn run_gateway(ffmpeg: &Path, ffprobe: &Path) -> (String, String, String) 
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        log.await.unwrap()
     );
     (health, ready, logs)
 }

@@ -21,3 +21,6 @@ mod port_probes;
 #[cfg(all(test, unix))]
 #[path = "../../test-support/scripts.rs"]
 mod scripts;
+#[cfg(all(test, unix))]
+#[path = "../../test-support/servers.rs"]
+mod servers;
