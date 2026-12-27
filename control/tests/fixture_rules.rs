@@ -67,24 +67,6 @@ fn offenders(patterns: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn not_contacted_assertions_ignore_host_port_probes() {
-    let found = offenders(&[".accept().is_ok()", ".accept().is_err()"]);
-    assert!(
-        found.is_empty(),
-        "use port_probes::contacted so a host port scanner is not mistaken for gateway traffic: {found:?}"
-    );
-}
-
-#[test]
-fn tests_take_real_ffmpeg_only_from_the_opt_in_variables() {
-    let found = offenders(&["var(\"FFMPEG_PATH\")", "var(\"FFPROBE_PATH\")"]);
-    assert!(
-        found.is_empty(),
-        "real-FFmpeg tests are #[ignore] and read PLAYBACK_TEST_FFMPEG/PLAYBACK_TEST_FFPROBE: {found:?}"
-    );
-}
-
-#[test]
 fn the_gateway_image_is_built_from_every_crate() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
@@ -105,6 +87,24 @@ fn the_gateway_image_is_built_from_every_crate() {
     members.sort_unstable();
     checked.sort_unstable();
     assert_eq!(members, checked, "the rules in this file read every crate");
+}
+
+#[test]
+fn not_contacted_assertions_ignore_host_port_probes() {
+    let found = offenders(&[".accept().is_ok()", ".accept().is_err()"]);
+    assert!(
+        found.is_empty(),
+        "use port_probes::contacted so a host port scanner is not mistaken for gateway traffic: {found:?}"
+    );
+}
+
+#[test]
+fn tests_take_real_ffmpeg_only_from_the_opt_in_variables() {
+    let found = offenders(&["var(\"FFMPEG_PATH\")", "var(\"FFPROBE_PATH\")"]);
+    assert!(
+        found.is_empty(),
+        "real-FFmpeg tests are #[ignore] and read PLAYBACK_TEST_FFMPEG/PLAYBACK_TEST_FFPROBE: {found:?}"
+    );
 }
 
 async fn send(address: std::net::SocketAddr, bytes: &'static [u8]) -> TcpStream {
