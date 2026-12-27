@@ -164,6 +164,8 @@ const ADOPT_STALL: Duration = Duration::from_secs(6);
 #[cfg(test)]
 const ADOPT_STALL: Duration = Duration::from_millis(1000);
 const INGEST_RECONNECTS: u32 = 5;
+/// Looks without anything new after which a new viewer no longer waits.
+const LOOKS_UNTIL_ENDED: u32 = 3;
 // EXTINF rounds away the last audio frame; keep a resumed clock strictly ahead.
 const RESUME_MARGIN_SECONDS: f64 = 0.1;
 const RETIRE_WAIT: Duration = Duration::from_secs(5);
@@ -559,6 +561,7 @@ pub(super) struct SharedIngest {
     pub(super) captions: Option<Arc<captions::Captions>>,
     initial_segments: BTreeMap<u32, u32>,
     running: Arc<std::sync::atomic::AtomicBool>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
     liveness: Arc<std::sync::Mutex<Liveness>>,
     retire: Arc<tokio::sync::Notify>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
@@ -617,6 +620,11 @@ impl SharedIngest {
     }
     pub(super) fn running(&self) -> bool {
         self.running.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Nothing more comes in: given up, or the channel has closed and lists
+    /// nothing new. A closed one is still looked at and may go on.
+    pub(super) fn ended(&self) -> bool {
+        !self.running() || self.ended.load(std::sync::atomic::Ordering::Acquire)
     }
     pub(super) fn stalled(&self) -> bool {
         self.liveness
@@ -968,6 +976,8 @@ impl PlaybackManager {
         let replay_max_bytes = self.replay_max_bytes;
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive = running.clone();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nothing_new = ended.clone();
         let liveness = Arc::new(std::sync::Mutex::new(Liveness {
             progressed: Instant::now(),
             cadence: progress.cadence(),
@@ -1054,12 +1064,12 @@ impl PlaybackManager {
                 if !reconnects {
                     break "upstream_ended";
                 }
-                let ended = playlist_source && exit.is_some_and(|status| status.success());
+                let closed = playlist_source && exit.is_some_and(|status| status.success());
                 let start = loop {
                     if attempts >= INGEST_RECONNECTS {
                         break Err("reconnects_exhausted");
                     }
-                    let look = ended || had.is_some();
+                    let look = closed || had.is_some();
                     let next = async {
                         sleep(reconnect_delay(attempts)).await;
                         if !look {
@@ -1077,6 +1087,9 @@ impl PlaybackManager {
                     if let Some(start) = start {
                         break Ok(start);
                     }
+                    if attempts >= LOOKS_UNTIL_ENDED {
+                        nothing_new.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     tracing::info!(
                         ingest_id = %ingest_id,
                         attempt = attempts,
@@ -1087,6 +1100,7 @@ impl PlaybackManager {
                     Ok(start) => start,
                     Err(reason) => break reason,
                 };
+                nothing_new.store(false, std::sync::atomic::Ordering::Release);
                 let mut cmd = command.build(
                     session.sanitizer.as_deref(),
                     Some(Resume {
@@ -1133,6 +1147,7 @@ impl PlaybackManager {
             captions,
             initial_segments,
             running,
+            ended,
             liveness,
             retire,
             cancel: Some(cancel),

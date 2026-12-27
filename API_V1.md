@@ -242,7 +242,10 @@ Eligible live replay outputs share one input across differing normalized plans.
 A live ingest that loses its upstream (clean end of response, error or no new
 segment for 10 seconds, longer for long-GOP sources) reconnects in place up to
 five times with backoff; its replay continues the previous sequence and
-timestamps, so outputs see no jump backwards. A new viewer never joins a live
+timestamps, so outputs see no jump backwards. An HLS channel that closed its
+playlist is read on from the first part it did not list before; while there is
+none, the attempt counts as failed, and after three of those a start that has
+nothing to play yet fails. A new viewer never joins a live
 ingest or output that stopped advancing: it is replaced by a fresh one.
 Independent fallback or VOD output pipelines each consume an input reservation;
 viewers joining an identical existing job do not reserve another input. This
