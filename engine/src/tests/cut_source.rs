@@ -3,6 +3,8 @@ use super::*;
 
 const FACTS: &str = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"matroska,webm""#;
 
+const SOUND_FACTS: &str = r#"{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"matroska,webm""#;
+
 struct Job {
     root: tempfile::TempDir,
     manager: Arc<PlaybackManager>,
@@ -13,13 +15,16 @@ struct Job {
 impl Job {
     /// An encoder that lists `segments` of two seconds each and then does `ending`.
     async fn scripted(duration: Option<u32>, segments: u32, ending: &str, reread: &str) -> Self {
+        Self::scripted_from(FACTS, duration, segments, ending, reread).await
+    }
+    async fn scripted_from(facts: &str, duration: Option<u32>, segments: u32, ending: &str, reread: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let (encoder, probe) = (root.path().join("encoder"), root.path().join("probe"));
         let duration = duration.map_or(String::new(), |seconds| format!(r#","duration":"{seconds}""#));
         crate::scripts::install_script(
             &probe,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n*packet=pts_time,dts_time:format=size*)\nprintf '%s\\n' \"$*\" >> \"$0.reread\"\n{reread}\n;;\n*) printf '%s' '{FACTS}{duration}}}}}' ;;\nesac\n"
+                "#!/bin/sh\ncase \"$*\" in\n*packet=pts_time,dts_time:format=size*)\nprintf '%s\\n' \"$*\" >> \"$0.reread\"\n{reread}\n;;\n*) printf '%s' '{facts}{duration}}}}}' ;;\nesac\n"
             ),
         );
         crate::scripts::install_script(
@@ -160,6 +165,18 @@ async fn a_job_that_stops_short_is_finished_only_when_nothing_follows() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_source_with_sound_only_is_read_on_for_its_sound() {
+    for (facts, stream) in [(FACTS, "-select_streams V:0 "), (SOUND_FACTS, "-select_streams a:0 ")] {
+        let job = Job::scripted_from(facts, Some(60), 5, FINISH, "printf 'packet|pts_time=35.0\\nformat|size=1000\\n'").await;
+        assert_eq!(job.ended(Duration::from_secs(10)).await, source_end::End::Cut, "{stream}");
+        let asked = std::fs::read_to_string(job.root.path().join("probe.reread")).unwrap();
+        assert!(asked.contains(stream), "{asked}");
+        job.manager.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_job_that_came_to_the_end_asks_the_source_nothing_more() {
     let whole = Job::scripted(Some(60), 27, FINISH, "exit 1").await;
     assert_eq!(whole.ended(Duration::from_secs(10)).await, source_end::End::Reached);
@@ -259,6 +276,7 @@ async fn real_film_is_finished_only_when_its_source_was_read_to_the_end() {
     let root = tempfile::tempdir().unwrap();
     let film = recovery::matroska_film(root.path(), &ffmpeg, "60", true).await;
     let unlisted = recovery::matroska_film(root.path(), &ffmpeg, "60", false).await;
+    let sound = recovery::matroska_sound(root.path(), &ffmpeg, "60").await;
     let half = film.len() / 2;
     let short_listed = recovery::listing(&film, 10.0);
     let mut damaged = film.to_vec();
@@ -302,6 +320,8 @@ async fn real_film_is_finished_only_when_its_source_was_read_to_the_end() {
         ("no length, refused half way", refused(&unlisted), Cut, 25.0..=35.0),
         ("listed shorter than it is", Film::whole(short_listed.clone()), Reached, 58.0..=61.0),
         ("listed shorter, refused half way", refused(&short_listed), Cut, 25.0..=35.0),
+        ("sound only", Film::whole(sound.clone()), Reached, 58.0..=61.0),
+        ("sound only, refused half way", refused(&sound), Cut, 20.0..=35.0),
     ];
     let checks = cases.into_iter().map(|(name, film, expected, seconds)| async move {
         let job = real_job(film).await;

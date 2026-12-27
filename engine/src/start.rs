@@ -1181,6 +1181,7 @@ impl PlaybackManager {
                         headers: header_block.clone(),
                         sanitizer: sanitizer.clone(),
                         playlist: probe.playlist(),
+                        sound_only,
                         origin: probe.start_time(),
                         position,
                         duration,

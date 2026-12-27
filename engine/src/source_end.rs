@@ -23,6 +23,7 @@ pub(super) struct Source {
     pub(super) headers: String,
     pub(super) sanitizer: Option<Arc<sanitize::HlsSanitizer>>,
     pub(super) playlist: bool,
+    pub(super) sound_only: bool,
     pub(super) origin: f64,
     pub(super) position: f64,
     pub(super) duration: Option<f64>,
@@ -138,7 +139,8 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
         source.sanitizer.as_deref(),
         Reconnect::OnDemandBrief,
     );
-    cmd.args(["-select_streams", "V:0", "-read_intervals"])
+    let stream = if source.sound_only { "a:0" } else { "V:0" };
+    cmd.args(["-select_streams", stream, "-read_intervals"])
         .arg(format!("{:.3}%", source.origin + reached + ahead))
         .args([
             "-show_entries",
