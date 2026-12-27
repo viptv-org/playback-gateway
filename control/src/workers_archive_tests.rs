@@ -97,7 +97,7 @@ async fn archive_fixture(stored: bool) {
     let first = workers.create(&principal, &request, "first", 0).await;
     if !stored {
         assert_eq!(first.err(), Some("compressed_archive_unsupported"));
-        workers.reap(40).await.unwrap();
+        settle(&workers).await;
         assert_eq!(workers.available(&principal, 40).unwrap().inputs, 4);
         assert_eq!(workers.engine.available_output_slots(), 4);
         workers.shutdown().await;
@@ -142,7 +142,7 @@ async fn archive_fixture(stored: bool) {
             .release(&principal, &viewer.id, 4)
             .unwrap();
     }
-    workers.reap(40).await.unwrap();
+    settle(&workers).await;
     assert_eq!(workers.available(&principal, 40).unwrap().inputs, 4);
     assert_eq!(workers.engine.available_output_slots(), 4);
     assert!(workers.input_sources.lock().unwrap().is_empty());
@@ -150,6 +150,17 @@ async fn archive_fixture(stored: bool) {
     workers.shutdown().await;
     published.stop().await;
     println!("Stored archive fixture: two viewers shared output; 3s seek decoded; last release reclaimed the torrent.");
+}
+/// A torrent leaves its worker in the background; the service reaps again too.
+async fn settle(workers: &Workers) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Err(pending) = workers.reap(40).await {
+            assert_eq!(pending, "input_cleanup_pending");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the torrent leaves its worker");
 }
 fn output_path(workers: &Workers, viewer: &Viewer, root: &Path) -> PathBuf {
     root.join("media").join(
