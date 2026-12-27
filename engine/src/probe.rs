@@ -91,9 +91,7 @@ pub(super) fn needs_hls_sanitizer(url: &str, headers: &str) -> bool {
 }
 
 fn hls_field_order_missing(probe: &Probe) -> bool {
-    probe.format["format_name"]
-        .as_str()
-        .is_some_and(|f| f.split(',').any(|f| f == "hls"))
+    probe.playlist()
         && probe.video().is_ok_and(|v| {
             v.codec_name.as_deref() == Some("h264")
                 && matches!(v.field_order.as_deref(), None | Some("unknown"))

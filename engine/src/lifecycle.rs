@@ -51,6 +51,17 @@ impl PlaybackManager {
             {
                 return false;
             }
+            let all_fetched = match &session.stream {
+                Some(stream) => stream.delivered(),
+                None => session.throttle.all_fetched(),
+            };
+            if session
+                .source_end
+                .as_mut()
+                .is_some_and(|end| end.spent(all_fetched))
+            {
+                return false;
+            }
             if session.touched.elapsed() < self.config.ttl {
                 session.touched = Instant::now();
                 if let (Some(stream), Some(position)) = (&session.stream, position) {
@@ -60,6 +71,16 @@ impl PlaybackManager {
             }
         }
         false
+    }
+    /// The source of this on-demand job broke off before its end. What was made
+    /// so far stays readable, but no further viewer may join it.
+    pub async fn source_cut(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .and_then(|session| session.source_end.as_ref())
+            .is_some_and(source_end::SourceEnd::cut)
     }
     pub async fn live_output_stalled(&self, id: &str) -> bool {
         let mut sessions = self.sessions.lock().await;
@@ -190,6 +211,9 @@ impl PlaybackManager {
             Some(s) => {
                 if s.direct.is_some() {
                     return true;
+                }
+                if s.source_end.as_ref().is_some_and(source_end::SourceEnd::cut) {
+                    return false;
                 }
                 s.dir.clone()
             }
@@ -416,6 +440,7 @@ impl PlaybackManager {
             av_deleted_below,
             audio_deleted_below,
             fmp4_hls,
+            ended,
         ) = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
@@ -441,6 +466,10 @@ impl PlaybackManager {
                 session.throttle.deleted_below(),
                 session.throttle.audio_deleted_below(),
                 session.fmp4_hls,
+                session
+                    .source_end
+                    .as_ref()
+                    .is_none_or(|end| end.verdict() == Some(source_end::End::Reached)),
             )
         };
         if let Some((captions, track)) = shared_caption {
@@ -534,6 +563,9 @@ impl PlaybackManager {
             let mut bytes = tokio::fs::read(&path)
                 .await
                 .map_err(|_| "Media not found".to_owned())?;
+            if mime == "application/vnd.apple.mpegurl" && !ended {
+                bytes = hls::without_end(bytes);
+            }
             if mime == "application/vnd.apple.mpegurl" && on_demand && file != "master.m3u8" {
                 let first_retained = if file == "audio.m3u8" {
                     audio_deleted_below

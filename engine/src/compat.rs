@@ -369,9 +369,7 @@ impl Probe {
     /// no audio: a segment with an image disguise prefix that FFmpeg
     /// typefound as the image instead of the media behind it.
     pub(super) fn image_only_hls(&self) -> bool {
-        self.format["format_name"]
-            .as_str()
-            .is_some_and(|names| names.split(',').any(|name| name == "hls"))
+        self.playlist()
             && !self.streams.is_empty()
             && self.streams.iter().all(|stream| {
                 stream.codec_type.as_deref() == Some("video")
@@ -461,6 +459,18 @@ impl Probe {
         v.as_f64()
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
             .filter(|d| d.is_finite() && *d > 0.0 && *d <= 604800.0)
+    }
+    pub(super) fn start_time(&self) -> f64 {
+        self.format["start_time"]
+            .as_str()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    }
+    pub(super) fn playlist(&self) -> bool {
+        self.format["format_name"]
+            .as_str()
+            .is_some_and(|names| names.split(',').any(|name| name == "hls"))
     }
     /// Prefer the selected video rate. Matroska often reports it as a BPS
     /// tag instead of bit_rate; container facts provide a conservative fallback.

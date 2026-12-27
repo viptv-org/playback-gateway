@@ -48,6 +48,7 @@ pub(super) struct Session {
     pub(super) permits: Arc<InputPermits>,
     pub(super) cleanup_tasks: CleanupTasks,
     pub(super) upstream: Option<upstream::Upstream>,
+    pub(super) source_end: Option<source_end::SourceEnd>,
 }
 impl Session {
     pub(super) async fn cleanup(mut self) {

@@ -380,8 +380,15 @@ teardown. When no suitable slot is available the gateway returns `429` with
 
 An on-demand source that drops its connection or answers 500, 502, 504 or
 520-524 is asked again at the byte reached for up to 26 seconds, and playback
-goes on from there. A source without range support is not taken up again: its
-output keeps what was made up to the break.
+goes on from there. A source without range support is not taken up again.
+
+An on-demand playlist gets its end tag only when the source was read to its end.
+When a job stops short of the listed length, or its source had network trouble
+and lists none or one that playback has passed, the gateway reads the source once more behind the place reached.
+If the source goes on there or does not answer, it was cut: what was made stays
+readable without an end tag, no further viewer joins the job, and once its
+viewers have played it out the session fails with `source_unavailable`. A new
+session for the same source starts a new job at the requested place.
 
 Startup timeout is `504`. Worker
 and source preparation failures currently use safe generic `502` codes. More

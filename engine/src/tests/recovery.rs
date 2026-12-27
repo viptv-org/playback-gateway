@@ -636,31 +636,57 @@ async fn real_http_premature_body_recovery() {
     }
 }
 
-struct GapServer {
-    url: String,
+pub(super) struct FilmServer {
+    pub(super) url: String,
     requests: Arc<std::sync::Mutex<Vec<usize>>>,
     task: tokio::task::JoinHandle<()>,
 }
-impl Drop for GapServer {
+impl Drop for FilmServer {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-/// Drops the film at its middle. With ranges it answers 502 for `away` and then goes
-/// on; without ranges every answer starts at the first byte and drops there again.
-async fn gap_server(film: Arc<Vec<u8>>, ranges: bool, away: Duration) -> GapServer {
+#[derive(Clone)]
+pub(super) struct Film {
+    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) ranges: bool,
+    /// Where the source drops. Asked for what follows it answers `status`, until `away`
+    /// has passed. Without ranges every answer starts at the first byte and drops there.
+    pub(super) cut: Option<usize>,
+    pub(super) status: u16,
+    pub(super) away: Duration,
+}
+impl Film {
+    pub(super) fn whole(bytes: Arc<Vec<u8>>) -> Self {
+        Self {
+            bytes,
+            ranges: true,
+            cut: None,
+            status: 502,
+            away: Duration::ZERO,
+        }
+    }
+}
+
+pub(super) async fn film_server(film: Film) -> FilmServer {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/film.mkv", listener.local_addr().unwrap());
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
-    let cut = film.len() / 2;
-    let dropped = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let Film {
+        bytes: film,
+        ranges,
+        cut,
+        status,
+        away,
+    } = film;
+    let missed = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         while let Ok((mut socket, _)) = listener.accept().await {
-            let (film, seen, dropped) = (film.clone(), seen.clone(), dropped.clone());
+            let (film, seen, missed) = (film.clone(), seen.clone(), missed.clone());
             connections.spawn(async move {
                 let Ok(Some(request)) = timeout(
                     Duration::from_secs(3),
@@ -683,10 +709,12 @@ async fn gap_server(film: Arc<Vec<u8>>, ranges: bool, away: Duration) -> GapServ
                     .unwrap_or((0, film.len()));
                 let end = end.min(film.len());
                 seen.lock().unwrap().push(start);
-                let gone = *dropped.lock().unwrap();
-                if ranges && gone.is_some_and(|at| at.elapsed() < away) {
+                if ranges
+                    && cut.is_some_and(|cut| start >= cut)
+                    && missed.lock().unwrap().get_or_insert_with(Instant::now).elapsed() < away
+                {
                     let _ = socket
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .write_all(format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
                         .await;
                     return;
                 }
@@ -702,12 +730,11 @@ async fn gap_server(film: Arc<Vec<u8>>, ranges: bool, away: Duration) -> GapServ
                     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", film.len());
                     (head, 0, film.len())
                 };
-                let stop = if (start..end).contains(&cut) && (!ranges || gone.is_none()) {
-                    *dropped.lock().unwrap() = Some(Instant::now());
-                    cut
-                } else {
-                    end
-                };
+                let back = ranges
+                    && missed.lock().unwrap().is_some_and(|at| at.elapsed() >= away);
+                let stop = cut
+                    .filter(|cut| !back && (start..end).contains(cut))
+                    .unwrap_or(end);
                 let head = format!("{head}Content-Type: video/x-matroska\r\nConnection: close\r\n\r\n");
                 if socket.write_all(head.as_bytes()).await.is_ok() {
                     let _ = socket.write_all(&film[start..stop]).await;
@@ -716,27 +743,41 @@ async fn gap_server(film: Arc<Vec<u8>>, ranges: bool, away: Duration) -> GapServ
             });
         }
     });
-    GapServer {
+    FilmServer {
         url,
         requests,
         task,
     }
 }
 
-async fn matroska_film(root: &std::path::Path, ffmpeg: &str) -> Arc<Vec<u8>> {
-    let path = root.join("film.mkv");
+pub(super) async fn matroska_film(
+    root: &std::path::Path,
+    ffmpeg: &str,
+    seconds: &str,
+    lists_its_length: bool,
+) -> Arc<Vec<u8>> {
+    let path = root.join(format!("film-{lists_its_length}.mkv"));
     let output = Command::new(ffmpeg)
         .kill_on_drop(true)
         .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
-        .args(["testsrc2=size=640x360:rate=25", "-t", "12", "-c:v"])
+        .args(["testsrc2=size=640x360:rate=25", "-t", seconds, "-c:v"])
         .args(["libx264", "-threads", "2", "-preset", "ultrafast"])
-        .args(["-g", "25"])
+        .args(["-g", "25", "-live"])
+        .arg(if lists_its_length { "0" } else { "1" })
         .arg(&path)
         .output()
         .await
         .unwrap();
     assert!(output.status.success(), "fixture generation failed");
     Arc::new(tokio::fs::read(path).await.unwrap())
+}
+
+pub(super) fn listing(film: &[u8], seconds: f64) -> Arc<Vec<u8>> {
+    const DURATION: &[u8] = &[0x44, 0x89, 0x88];
+    let mut film = film.to_vec();
+    let at = film.windows(3).position(|bytes| bytes == DURATION).unwrap() + DURATION.len();
+    film[at..at + 8].copy_from_slice(&(seconds * 1000.0).to_be_bytes());
+    Arc::new(film)
 }
 
 fn copied_seconds(output: &std::process::Output) -> f64 {
@@ -763,9 +804,14 @@ fn copy_film(ffmpeg: &str, url: &str, reconnect: Reconnect) -> Command {
 async fn real_on_demand_film_goes_on_after_a_gap() {
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
     let root = tempfile::tempdir().unwrap();
-    let film = matroska_film(root.path(), &ffmpeg).await;
+    let film = matroska_film(root.path(), &ffmpeg, "12", true).await;
     let cut = film.len() / 2;
-    let server = gap_server(film, true, Duration::from_secs(8)).await;
+    let server = film_server(Film {
+        cut: Some(cut),
+        away: Duration::from_secs(8),
+        ..Film::whole(film)
+    })
+    .await;
     let output = timeout(
         Duration::from_secs(40),
         copy_film(&ffmpeg, &server.url, Reconnect::OnDemand).output(),
@@ -783,9 +829,14 @@ async fn real_on_demand_film_goes_on_after_a_gap() {
 async fn real_film_without_ranges_never_starts_over_in_its_middle() {
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
     let root = tempfile::tempdir().unwrap();
-    let film = matroska_film(root.path(), &ffmpeg).await;
+    let film = matroska_film(root.path(), &ffmpeg, "12", true).await;
+    let film = Film {
+        ranges: false,
+        cut: Some(film.len() / 2),
+        ..Film::whole(film)
+    };
     for reconnect in [Reconnect::OnDemand, Reconnect::OnDemandBrief] {
-        let server = gap_server(film.clone(), false, Duration::ZERO).await;
+        let server = film_server(film.clone()).await;
         let output = timeout(
             Duration::from_secs(20),
             copy_film(&ffmpeg, &server.url, reconnect).output(),
@@ -797,7 +848,7 @@ async fn real_film_without_ranges_never_starts_over_in_its_middle() {
         assert!((4.0..=8.0).contains(&seconds), "copied {seconds} s of 6");
         assert_eq!(*server.requests.lock().unwrap(), [0], "{reconnect:?}");
     }
-    let server = gap_server(film, false, Duration::ZERO).await;
+    let server = film_server(film).await;
     let mut live = copy_film(&ffmpeg, &server.url, Reconnect::Live)
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -351,6 +351,7 @@ impl PlaybackManager {
                         permits,
                         cleanup_tasks: self.cleanup_tasks.clone(),
                         upstream: None,
+                        source_end: None,
                     },
                 );
                 tracing::info!(
@@ -726,6 +727,7 @@ impl PlaybackManager {
                                 permits,
                                 cleanup_tasks: self.cleanup_tasks.clone(),
                                 upstream: None,
+                                source_end: None,
                             },
                         );
                         tracing::info!(
@@ -889,10 +891,7 @@ impl PlaybackManager {
                 validated.as_str(),
                 &header_block,
                 requested_position,
-                probe.format["start_time"]
-                    .as_str()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(0.0),
+                probe.start_time(),
                 permits.clone(),
                 sanitizer.as_deref(),
             )
@@ -1138,7 +1137,7 @@ impl PlaybackManager {
                 ingest: None,
                 stream: None,
                 _source_probe: Some(probe.clone()),
-                sanitizer,
+                sanitizer: sanitizer.clone(),
                 direct: None,
                 capability: capability.clone(),
                 dir: dir.clone(),
@@ -1160,6 +1159,17 @@ impl PlaybackManager {
                 permits,
                 cleanup_tasks: self.cleanup_tasks.clone(),
                 upstream: None,
+                source_end: (!live).then(|| {
+                    source_end::SourceEnd::new(source_end::Source {
+                        url: validated.as_str().to_owned(),
+                        headers: header_block.clone(),
+                        sanitizer: sanitizer.clone(),
+                        playlist: probe.playlist(),
+                        origin: probe.start_time(),
+                        position,
+                        duration,
+                    })
+                }),
             };
             tokio::fs::create_dir(&dir)
                 .await
