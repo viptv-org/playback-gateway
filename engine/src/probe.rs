@@ -554,9 +554,6 @@ impl PlaybackManager {
             .probe_source(url, headers, permits.clone(), sample_original_audio)
             .await?;
         probe.sound_only = self.sound_only(&probe, url, headers, permits).await.ok()?;
-        if probe.sound_only {
-            probe.drop_text_tracks();
-        }
         let probe = Arc::new(probe);
         self.store_probe_cache(url, headers, live, scope, probe.clone())
             .await;

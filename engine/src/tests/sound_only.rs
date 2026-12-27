@@ -27,6 +27,25 @@ fn converting(reason: &str) -> TrackSelection {
     }
 }
 
+async fn original_track(manager: &PlaybackManager, source: &str, file: &str) -> Vec<u8> {
+    let direct = direct::Direct::prepare_with(
+        crate::validate_url(source).unwrap(),
+        &HashMap::new(),
+        "auto",
+        None,
+    )
+    .await
+    .unwrap();
+    let response = manager
+        .serve_tracks(direct, file, axum::http::Method::GET, axum::http::HeaderMap::new())
+        .await
+        .unwrap();
+    axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_source_with_sound_only_has_one_plan_without_a_picture() {
@@ -129,6 +148,42 @@ async fn text_beside_sound_without_a_picture_is_not_offered() {
     .await;
     assert_eq!(picked.err().as_deref(), Some("Requested input subtitle track is unavailable"));
     manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn text_beside_sound_stays_listed_for_the_file_itself() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = scripted_probe(
+        root.path(),
+        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"},{"index":1,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}],"format":{"format_name":"matroska,webm","duration":"30"}}'"#,
+    );
+    tokio::fs::write(root.path().join("sound.mkv"), [0; 64]).await.unwrap();
+    let (base, server) = fixture_server(root.path()).await;
+    let source = format!("{base}/sound.mkv");
+    let prepared = manager
+        .prepare_with_selection(
+            source.clone(),
+            HashMap::new(),
+            0.0,
+            None,
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan.as_ref().unwrap().video_mode, "none");
+    drop(prepared);
+    let tracks = original_track(&manager, &source, "tracks.json").await;
+    let tracks: serde_json::Value = serde_json::from_slice(&tracks).unwrap();
+    assert_eq!(tracks["audio"].as_array().unwrap().len(), 1);
+    assert_eq!(tracks["subtitles"].as_array().unwrap().len(), 1);
+    assert_eq!(tracks["subtitles"][0]["language"], "eng");
+    assert_eq!(std::fs::read(root.path().join("probe.sh.count")).unwrap().len(), 1);
+    manager.shutdown().await;
+    server.abort();
 }
 
 #[cfg(unix)]
@@ -244,6 +299,28 @@ async fn a_radio_channel_starts_from_its_only_upstream_connection() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_radio_channel_with_text_is_shared_without_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, plan) = scripted_live(
+        root.path(),
+        "  Stream #0:3[0x101]: Audio: aac (LC), 48000 Hz, stereo\\n  Stream #0:4[0x102](eng): Subtitle: subrip\\n",
+        RADIO_REPLAY,
+        r#"{"streams":[{"index":3,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"},{"index":4,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}],"format":{"format_name":"mpegts"}}"#,
+    )
+    .await;
+    let plan = plan.unwrap();
+    assert_eq!((plan.video_mode.as_str(), plan.subtitle_track), ("none", None));
+    assert!(plan.shared_ingest);
+    let cached = manager
+        .cached_probe_hit("https://fixture.invalid/radio.ts", "", true, Some("scope"))
+        .await
+        .unwrap();
+    assert_eq!(cached.streams.len(), 2);
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_channel_whose_picture_is_unreadable_stays_refused() {
     let root = tempfile::tempdir().unwrap();
     let (manager, plan) = scripted_live(
@@ -306,6 +383,15 @@ impl Tools {
 
     async fn sound(&self) {
         self.make("tone.m4a", &["-f", "lavfi", "-i", TONES, "-ac", "2", "-c:a", "aac"]).await;
+    }
+
+    async fn lines(&self) {
+        tokio::fs::write(
+            self.path("lines.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nBefore.\n\n2\n00:00:10,000 --> 00:00:12,000\nAfter.\n",
+        )
+        .await
+        .unwrap();
     }
 
     async fn film(&self, file: &str, codec: &str) {
@@ -570,12 +656,7 @@ async fn real_sound_only_fits_receivers_that_ask_for_a_certain_output() {
 async fn real_sound_with_text_plays_all_of_its_sound() {
     let tools = Tools::new();
     tools.sound().await;
-    tokio::fs::write(
-        tools.path("lines.srt"),
-        "1\n00:00:01,000 --> 00:00:02,000\nBefore.\n\n2\n00:00:10,000 --> 00:00:12,000\nAfter.\n",
-    )
-    .await
-    .unwrap();
+    tools.lines().await;
     tools
         .make("text.mkv", &["-i", "tone.m4a", "-i", "lines.srt", "-c:a", "copy", "-c:s", "srt", "-metadata:s:s:0", "language=eng"])
         .await;
@@ -602,6 +683,10 @@ async fn real_sound_with_text_plays_all_of_its_sound() {
     let playlist = finished_playlist(&manager, &output).await;
     assert!((length(&playlist) - 8.0).abs() < 0.3, "{playlist}");
     tools.plays_tone(&manager, &output, 880.0).await;
+    let text = original_track(&manager, &format!("{base}/text.mkv"), "subtitle-1.vtt").await;
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("00:01.000 --> 00:02.000\nBefore."), "{text}");
+    assert!(text.contains("00:10.000 --> 00:12.000\nAfter."), "{text}");
     manager.shutdown().await;
     server.abort();
 }
@@ -697,6 +782,10 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
     tools
         .make("radio.ts", &["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-ac", "2", "-c:a", "aac", "-b:a", "128k"])
         .await;
+    tools.lines().await;
+    tools
+        .make("radio-text.mkv", &["-i", "radio.ts", "-i", "lines.srt", "-c:a", "copy", "-c:s", "srt"])
+        .await;
     tools.film("film.ts", "mpeg2video").await;
     tools.edited("film.ts", "sections.ts", |ts| set_stream_type(ts, MPEG2_VIDEO, 0x05)).await;
     tools.edited("film.ts", "unknown.ts", |ts| hide_picture(ts, 0x34, NOISE)).await;
@@ -754,6 +843,14 @@ async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_i
     assert_eq!(second.video_mode, "none");
     assert_eq!(manager.source_upstream_connections(&format!("{base}/radio.ts")), 1);
     assert!(manager.stop(&radio.id).await && manager.stop(&second.id).await);
+
+    let text = start("radio-text.mkv", Capabilities::default()).await.unwrap();
+    assert_eq!(text.video_mode, "none");
+    assert!(text.subtitle_tracks.is_empty() && !text.subtitles_supported);
+    tools.plays_tone(&manager, &text, 440.0).await;
+    let joined = start("radio-text.mkv", Capabilities::default()).await.unwrap();
+    assert_eq!(manager.source_upstream_connections(&format!("{base}/radio-text.mkv")), 1);
+    assert!(manager.stop(&text.id).await && manager.stop(&joined.id).await);
 
     let sections = start("sections.ts", Capabilities::default()).await.unwrap();
     assert_eq!(sections.video_mode, "none");
