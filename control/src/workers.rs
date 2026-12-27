@@ -358,6 +358,7 @@ impl Workers {
         {
             return Err("source_preparation_cancelled");
         }
+        self.mark_cut_jobs().await?;
         let cached = {
             let mut sessions = self
                 .sessions
@@ -609,6 +610,7 @@ impl Workers {
         let timestamp = now.saturating_add(started.elapsed().as_secs());
         self.require_active(principal, timestamp).await?;
         self.retire_unjoinable_live_job(request, plan, timestamp).await?;
+        self.mark_cut_jobs().await?;
         let reclaimed = self
             .sessions
             .lock()
@@ -1038,22 +1040,24 @@ impl Workers {
                     .revoke(&owner, now);
             }
         }
-        let active: Vec<_> = self
-            .active
-            .lock()
-            .map_err(|_| "session_store_unavailable")?
-            .iter()
-            .map(|(job, response)| (job.clone(), response.id.clone()))
-            .collect();
-        for (job, id) in active {
+        self.mark_cut_jobs().await?;
+        for (job, id) in self.active_jobs()? {
             let health = service_telemetry::observe(service_telemetry::Operation::EngineHealth);
             let alive = self.engine.heartbeat(&id).await;
+            let cut = !alive && self.engine.source_cut(&id).await;
             health.finish(if alive {
                 service_telemetry::Outcome::Success
+            } else if cut {
+                service_telemetry::Outcome::Failed(service_telemetry::Failure::Source)
             } else {
                 service_telemetry::Outcome::Failed(service_telemetry::Failure::Decode)
             });
-            if !alive {
+            if cut {
+                self.sessions
+                    .lock()
+                    .map_err(|_| "session_store_unavailable")?
+                    .fail(&job, Failure::SourceUnavailable, now);
+            } else if !alive {
                 tracing::warn!(job_tag = %crate::diagnostics::tag(&job), engine_tag = %crate::diagnostics::tag(&id), "Output engine heartbeat lost; failing viewers");
                 self.sessions
                     .lock()
@@ -1077,6 +1081,28 @@ impl Workers {
         let outputs = self.finish_stops(jobs, &in_flight).await;
         let sources = self.sources.reap().await;
         outputs.and(sources)
+    }
+
+    fn active_jobs(&self) -> Result<Vec<(String, String)>, &'static str> {
+        Ok(self
+            .active
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .iter()
+            .map(|(job, response)| (job.clone(), response.id.clone()))
+            .collect())
+    }
+
+    async fn mark_cut_jobs(&self) -> Result<(), &'static str> {
+        for (job, id) in self.active_jobs()? {
+            if self.engine.source_cut(&id).await {
+                self.sessions
+                    .lock()
+                    .map_err(|_| "session_store_unavailable")?
+                    .source_cut(&job);
+            }
+        }
+        Ok(())
     }
 
     async fn release_reclaimed(&self, jobs: Vec<String>) {
@@ -3721,6 +3747,36 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
         assert_eq!(workers.engine.active_count().await, 0);
         assert_eq!(workers.sessions.lock().unwrap().job_count(), 0);
         workers.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn opening_a_film_again_after_its_source_was_cut_starts_a_new_job() {
+        let (root, workers, p) = fixture_with_outputs(false, 3).await;
+        crate::scripts::install_script(&root.path().join("probe"), r#"#!/bin/sh
+case "$*" in *packet=pts_time:format=size*) exit 1 ;; esac
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2}],"format":{"format_name":"mpegts","duration":"60"}}'
+"#);
+        let encoder = root.path().join("encoder");
+        let script = std::fs::read_to_string(&encoder).unwrap();
+        crate::scripts::install_script(&encoder, script.replace("exec sleep 30", "exit 0"));
+        let mut film = request(1920);
+        film.input.live = false;
+        let first = workers.create(&p, &film, "first", 0).await.unwrap();
+        let engine_id = workers.active.lock().unwrap()[&first.job_id].id.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !workers.engine.source_cut(&engine_id).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let again = workers.create(&p, &film, "again", 1).await.unwrap();
+        assert_eq!(again.status, Status::Ready);
+        assert_ne!(again.job_id, first.job_id);
+        workers.reap(2).await.unwrap();
+        let playing = workers.sessions.lock().unwrap().get(&p, &first.id, 2).unwrap();
+        assert_eq!(playing.status, Status::Ready, "its viewer plays on");
+        workers.shutdown().await;
     }
 
     #[tokio::test]

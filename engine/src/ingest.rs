@@ -1144,6 +1144,7 @@ impl PlaybackManager {
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         };
         let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut startup = StartingIngest {
@@ -1486,6 +1487,7 @@ impl PlaybackManager {
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         };
         let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut startup = StartingIngest {

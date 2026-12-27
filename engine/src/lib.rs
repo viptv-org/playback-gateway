@@ -48,6 +48,8 @@ mod sanitize;
 #[cfg(feature = "media")]
 mod sound_only;
 #[cfg(feature = "media")]
+mod source_end;
+#[cfg(feature = "media")]
 mod start;
 #[cfg(feature = "media")]
 mod startup;

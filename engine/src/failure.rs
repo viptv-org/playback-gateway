@@ -28,9 +28,18 @@ impl StderrTail {
         Some(Self { buffer, task })
     }
     pub(super) async fn reason(&mut self) -> Reason {
-        let _ = timeout(DRAIN_WAIT, &mut self.task).await;
+        classify(&self.drained().await)
+    }
+    pub(super) async fn network_trouble(&mut self) -> bool {
+        network_trouble(&self.drained().await)
+    }
+    async fn drained(&mut self) -> Vec<u8> {
+        // A finished JoinHandle panics when it is polled again.
+        if !self.task.is_finished() {
+            let _ = timeout(DRAIN_WAIT, &mut self.task).await;
+        }
         let tail = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        classify(&tail.iter().copied().collect::<Vec<_>>())
+        tail.iter().copied().collect()
     }
 }
 impl Drop for StderrTail {
@@ -106,6 +115,26 @@ pub(super) fn classify(stderr: &[u8]) -> Reason {
         category: if lines.is_empty() { "silent" } else { "unclassified" },
         detail: lines.last().map(|line| sanitize_line(line)).unwrap_or_default(),
     }
+}
+
+/// Reads who logged a line, never what it says: FFmpeg's messages change
+/// between versions, its component prefix does not.
+pub(super) fn network_trouble(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .split(['\n', '\r'])
+        .any(|line| {
+            let mut tokens = line.split_whitespace();
+            while let Some(name) = tokens.next().and_then(|token| token.strip_prefix('[')) {
+                if tokens.next() != Some("@") {
+                    break;
+                }
+                if matches!(name, "http" | "https" | "httpproxy" | "tls" | "tcp" | "crypto") {
+                    return true;
+                }
+                tokens.next();
+            }
+            false
+        })
 }
 
 fn component(token: &str) -> Option<&str> {
@@ -184,6 +213,26 @@ Authorization: Bearer abc123SECRETtoken\n";
         assert!(reason.detail.starts_with("[hls] A HLS playlist item <redacted> referred to an external file <redacted>"), "{}", reason.detail);
         for leaked in ["provider", "example", "secret", "user", "10.0.0.7", "var", "segment-", "0x55", "abc123", "Bearer"] {
             assert!(!reason.detail.contains(leaked), "{leaked} leaked: {}", reason.detail);
+        }
+    }
+
+    #[test]
+    fn network_trouble_is_told_by_who_logged_it() {
+        for line in [
+            "[https @ 0x55d0c0a1b2c0] HTTP error 403 Forbidden",
+            "[http @ 0x55d0c0a1b2c0] in words nobody has seen yet",
+            "[in#0/matroska,webm @ 0x55d0c0a1b2c0] [tls @ 0x55d0c0a1b2c1] Error in the pull function.",
+            "frame=1\r[tcp @ 0x55d0c0a1b2c0] Connection timed out",
+        ] {
+            assert!(network_trouble(line.as_bytes()), "{line}");
+        }
+        for line in [
+            "",
+            "[h264 @ 0x55d0c0a1b2c0] error while decoding MB 53 20, bytestream -7",
+            "[matroska,webm @ 0x55d0c0a1b2c0] File ended prematurely at pos. 9 (0x9)",
+            "[hls @ 0x55d0c0a1b2c0] Opening 'https://fixture.invalid/[http @ 0x1]' for reading",
+        ] {
+            assert!(!network_trouble(line.as_bytes()), "{line}");
         }
     }
 

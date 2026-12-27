@@ -447,9 +447,16 @@ impl PlaybackManager {
             let mut sessions = self.sessions.lock().await;
             let mut ids = Vec::new();
             for (id, session) in sessions.iter_mut() {
+                let broken_off = session
+                    .source_end
+                    .as_ref()
+                    .is_some_and(source_end::SourceEnd::cut);
                 let (running, failed) = match session.child.as_mut().map(Child::try_wait) {
+                    Some(Ok(Some(_))) if broken_off => (false, false),
                     Some(Ok(Some(status))) => {
-                        if let Some(stream) = &session.stream {
+                        if status.success() && session.source_end.is_some() {
+                            self.settle_source_end(session).await;
+                        } else if let Some(stream) = &session.stream {
                             stream.complete(status.success());
                         }
                         if !status.success() || session.ingest.is_some() {
@@ -462,8 +469,21 @@ impl PlaybackManager {
                     None => (false, false),
                 };
                 // A suspended encoder is idle by design, not stalled.
-                let require_progress =
+                let mut require_progress =
                     running && !session.supervised_live && !session.throttle.holding();
+                if require_progress && session.stream.is_none() {
+                    if let Some(end) = session.source_end.as_mut() {
+                        require_progress = false;
+                        if !hls::progressing(&session.dir, hls::ON_DEMAND_STALL_LIMIT).await {
+                            tracing::warn!(engine_id = %id, "On-demand source stopped answering");
+                            end.break_off();
+                            if let Some(child) = session.child.as_mut() {
+                                let _ = child.start_kill();
+                            }
+                            session.upstream.take();
+                        }
+                    }
+                }
                 let stall_limit = require_progress.then_some(if session.throttle.enabled {
                     hls::ON_DEMAND_STALL_LIMIT
                 } else {
@@ -504,6 +524,39 @@ impl PlaybackManager {
                 log_reason(&id, status, &reason);
             }
         }
+    }
+
+    async fn settle_source_end(&self, session: &mut Session) {
+        let Some(end) = session.source_end.as_mut().filter(|end| !end.settling()) else {
+            return;
+        };
+        let (seconds, trouble) = match (&session.stream, session.diagnostics.as_mut()) {
+            (Some(stream), _) => (stream.times().0, stream.network_trouble()),
+            (None, tail) => (
+                hls::listed_seconds(&session.dir).await,
+                match tail {
+                    Some(tail) => tail.network_trouble().await,
+                    None => false,
+                },
+            ),
+        };
+        session.upstream.take();
+        let stream = session.stream.clone();
+        end.settle(
+            seconds,
+            trouble,
+            || source_end::Reader {
+                ffprobe: self.config.ffprobe.clone(),
+                permits: session.permits.clone(),
+                cleanup_tasks: self.cleanup_tasks.clone(),
+                upstreams: self.upstreams.clone(),
+            },
+            move |end| {
+                if let Some(stream) = stream {
+                    stream.complete(end == source_end::End::Reached);
+                }
+            },
+        );
     }
 
     pub(super) async fn available_filters(&self) -> Result<&HashSet<String>, String> {

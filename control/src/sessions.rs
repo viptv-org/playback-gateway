@@ -66,6 +66,7 @@ struct Job {
     reservations: BTreeSet<String>,
     plan: ExecutionPlan,
     live: bool,
+    source_cut: bool,
 }
 impl Job {
     fn encodes_video(&self) -> bool {
@@ -511,6 +512,7 @@ impl Sessions {
             .filter_map(|viewer| self.jobs.get(&viewer.view.job_id))
             .find(|job| {
                 job.state == JobState::Ready
+                    && !job.source_cut
                     && job.reservations.contains(&principal.key.id)
                     && job
                         .idle_since
@@ -677,7 +679,10 @@ impl Sessions {
         } else {
             shared_fingerprint
         };
-        let existing = self.jobs.values().find(|j| j.fingerprint == fingerprint);
+        let existing = self
+            .jobs
+            .values()
+            .find(|job| job.fingerprint == fingerprint && !job.source_cut);
         if existing.is_some_and(|job| job.state == JobState::Stopping) {
             return Err("input_cleanup_pending");
         }
@@ -747,7 +752,7 @@ impl Sessions {
         let existing = self
             .jobs
             .values()
-            .find(|job| job.fingerprint == fingerprint);
+            .find(|job| job.fingerprint == fingerprint && !job.source_cut);
         let (job_id, start_job) = existing
             .map(|job| (job.id.clone(), false))
             .unwrap_or_else(|| (format!("job_{}", random_hex(16)), true));
@@ -764,6 +769,7 @@ impl Sessions {
             reservations: BTreeSet::new(),
             plan: plan.clone(),
             live: request.input.live,
+            source_cut: false,
         });
         let view = Viewer {
             id: id.clone(),
@@ -992,6 +998,12 @@ impl Sessions {
             return Err(denied);
         }
         Ok(viewer.view.job_id.clone())
+    }
+    /// Its viewers play what was made before the cut; nobody else joins it.
+    pub fn source_cut(&mut self, id: &str) {
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.source_cut = true;
+        }
     }
     /// Mark all viewers failed immediately, but keep capacity reserved until
     /// the worker has stopped and calls finish_stop. Returns true once only.
@@ -1719,6 +1731,37 @@ mod tests {
             .is_err());
         assert!(sessions.finish_stop(&viewers[0].viewer.job_id));
         assert_eq!(sessions.job_count(), 0);
+    }
+    #[test]
+    fn a_job_whose_source_was_cut_is_left_to_its_viewers() {
+        let p = principal("one", "family");
+        let mut sessions = Sessions::default();
+        let mut input = request("family");
+        input.input.live = false;
+        let cut = sessions.reserve(&p, &input, &plan(), "cut", 0).unwrap();
+        assert!(sessions.ready(&cut.viewer.job_id, 1));
+        let joined = sessions.rejoin_vod(&p, &input, "joined", 2, None).unwrap();
+        assert_eq!(joined.unwrap().viewer.job_id, cut.viewer.job_id);
+
+        sessions.source_cut(&cut.viewer.job_id);
+        assert!(sessions
+            .rejoin_vod(&p, &input, "again", 3, None)
+            .unwrap()
+            .is_none());
+        let again = sessions.reserve(&p, &input, &plan(), "again", 3).unwrap();
+        assert!(again.start_job);
+        assert_ne!(again.viewer.job_id, cut.viewer.job_id);
+        assert_eq!(
+            sessions.get(&p, &cut.viewer.id, 3).unwrap().status,
+            Status::Ready
+        );
+
+        assert!(sessions.fail(&cut.viewer.job_id, Failure::SourceUnavailable, 4));
+        let failed = sessions.get(&p, &cut.viewer.id, 4).unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.error_code.as_deref(), Some("source_unavailable"));
+        let third = sessions.reserve(&p, &input, &plan(), "third", 4).unwrap();
+        assert_eq!(third.viewer.job_id, again.viewer.job_id);
     }
     #[test]
     fn live_jobs_stop_when_their_last_viewer_leaves_and_stalled_lookups_find_them() {
