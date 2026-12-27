@@ -41,7 +41,8 @@ outputs start from retained keyframe segments, with verified source-to-replay
 track indices. Releasing or failing one output preserves the other outputs.
 
 Verified FFV1 video or FLAC audio selects private Matroska segments with a rolling
-M3U8 index instead of TS. This is a tested internal FFmpeg adapter, not public
+M3U8 index instead of TS. The gateway joins those segments into one Matroska
+stream on each output's stdin. This is a tested internal adapter, not public
 Matroska HLS: client HLS output remains TS/fMP4. Gateway-owned eviction retains
 12 listed segments, three old segments for active readers and an open new file.
 See [live format qualification](docs/LIVE_SHARING_FORMATS.md).

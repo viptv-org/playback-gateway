@@ -560,7 +560,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","wi
             ..Capabilities::default()
         };
         let continuous = Capabilities {
-            browser: Some(BrowserCapabilities {
+            browser: Some(crate::types::BrowserCapabilities {
                 version: 1,
                 inspect_original: true,
                 local_remux: true,
