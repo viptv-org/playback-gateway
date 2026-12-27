@@ -58,7 +58,7 @@ impl HlsSanitizer {
         permits: Option<Arc<InputPermits>>,
     ) -> Result<Arc<Self>, String> {
         let url = validate_url(url)?;
-        let direct = direct::Direct::prepare_with(url, headers, "hls", permits).await?;
+        let direct = direct::Direct::prepare_with(url, headers, "hls", permits, false).await?;
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| "Media sanitizer unavailable")?;

@@ -33,6 +33,7 @@ async fn original_track(manager: &PlaybackManager, source: &str, file: &str) -> 
         &HashMap::new(),
         "auto",
         None,
+        false,
     )
     .await
     .unwrap();

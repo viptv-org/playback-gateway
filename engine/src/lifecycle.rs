@@ -36,12 +36,12 @@ impl PlaybackManager {
             {
                 return false;
             }
-            if session.ingest.is_some()
-                && !matches!(
-                    session.child.as_mut().map(|child| child.try_wait()),
-                    Some(Ok(None))
-                )
-            {
+            let live_ended = match session.child.as_mut().map(|child| child.try_wait()) {
+                Some(Ok(None)) => false,
+                Some(_) => session.source_end.is_none(),
+                None => session.ingest.is_some(),
+            };
+            if live_ended || session.direct.as_ref().is_some_and(|direct| direct.over()) {
                 return false;
             }
             if session
@@ -469,7 +469,7 @@ impl PlaybackManager {
                 session
                     .source_end
                     .as_ref()
-                    .is_none_or(|end| end.verdict() == Some(source_end::End::Reached)),
+                    .is_some_and(|end| end.verdict() == Some(source_end::End::Reached)),
             )
         };
         if let Some((captions, track)) = shared_caption {
@@ -482,6 +482,7 @@ impl PlaybackManager {
                 if av.len() > 4 * 1024 * 1024 {
                     return Err("Invalid HLS output".into());
                 }
+                let av = if ended { av } else { hls::without_end(av) };
                 let mut playlist = String::new();
                 for line in av.lines() {
                     if let Some(number) = hls::segment_number(line) {
@@ -564,7 +565,9 @@ impl PlaybackManager {
                 .await
                 .map_err(|_| "Media not found".to_owned())?;
             if mime == "application/vnd.apple.mpegurl" && !ended {
-                bytes = hls::without_end(bytes);
+                bytes = String::from_utf8(bytes)
+                    .map(|playlist| hls::without_end(playlist).into_bytes())
+                    .map_err(|_| "Invalid HLS output")?;
             }
             if mime == "application/vnd.apple.mpegurl" && on_demand && file != "master.m3u8" {
                 let first_retained = if file == "audio.m3u8" {

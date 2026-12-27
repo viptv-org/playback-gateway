@@ -138,7 +138,10 @@ impl Direct {
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        let output = Bytes::from(output);
+        let output = Bytes::from(match &self.live {
+            Some(live) => live.follow(output),
+            None => output,
+        });
         let mut playlists = self.playlists.lock().await;
         playlists.retain(|_, (at, _)| at.elapsed() < PLAYLIST_TTL);
         if playlists.values().map(|(_, b)| b.len()).sum::<usize>() + output.len()
