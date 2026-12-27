@@ -97,7 +97,7 @@ async fn tone_source(
     );
 }
 
-async fn fixture_server(dir: &std::path::Path) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn fixture_server(dir: &std::path::Path) -> (String, tokio::task::JoinHandle<()>) {
     let dir = dir.to_path_buf();
     let router = axum::Router::new().route(
         "/:file",
@@ -148,7 +148,7 @@ async fn fixture_server(dir: &std::path::Path) -> (String, tokio::task::JoinHand
     (base, server)
 }
 
-fn stereo_caps() -> Capabilities {
+pub(super) fn stereo_caps() -> Capabilities {
     Capabilities {
         stereo_aac: true,
         direct_play: true,
@@ -164,7 +164,7 @@ fn stereo_caps() -> Capabilities {
     }
 }
 
-fn stereo_ts_receiver() -> Receiver {
+pub(super) fn stereo_ts_receiver() -> Receiver {
     Receiver {
         hls_ts_only: true,
         video: vec![ReceiverVideo {
@@ -180,7 +180,7 @@ fn stereo_ts_receiver() -> Receiver {
     }
 }
 
-async fn served(manager: &PlaybackManager, response: &PlaybackResponse, file: &str) -> Vec<u8> {
+pub(super) async fn served(manager: &PlaybackManager, response: &PlaybackResponse, file: &str) -> Vec<u8> {
     let token = response.url.split('/').nth(3).unwrap();
     axum::body::to_bytes(
         manager
@@ -195,7 +195,7 @@ async fn served(manager: &PlaybackManager, response: &PlaybackResponse, file: &s
     .to_vec()
 }
 
-async fn rendition(
+pub(super) async fn rendition(
     manager: &PlaybackManager,
     response: &PlaybackResponse,
     playlist: &str,
@@ -219,7 +219,7 @@ async fn rendition(
     bytes
 }
 
-async fn decoded_tone(ffmpeg: &std::path::Path, path: &std::path::Path, frequency: f64) {
+pub(super) async fn decoded_tone(ffmpeg: &std::path::Path, path: &std::path::Path, frequency: f64) {
     let output = timeout(
         Duration::from_secs(10),
         Command::new(ffmpeg)

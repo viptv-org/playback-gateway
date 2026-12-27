@@ -11,6 +11,8 @@ pub(super) struct Probe {
     /// one, because probe copies outlive the reader that needed it.
     #[serde(skip)]
     pub(super) disguised_hls: bool,
+    #[serde(skip)]
+    pub(super) sound_only: bool,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -36,6 +38,7 @@ pub(super) struct ProbeStream {
     pub(super) tags: HashMap<String, String>,
     pub(super) codec_type: Option<String>,
     pub(super) codec_name: Option<String>,
+    pub(super) codec_tag: Option<String>,
     pub(super) start_time: Option<String>,
     pub(super) duration: Option<String>,
     #[serde(skip)]
@@ -385,6 +388,12 @@ impl Probe {
             .find(|s| s.is_video())
             .ok_or_else(|| "Source has no supported video stream".to_owned())
     }
+    pub(super) fn picture(&self) -> Result<Option<&ProbeStream>, String> {
+        if self.sound_only {
+            return Ok(None);
+        }
+        self.video().map(Some)
+    }
     pub(super) fn interlaced(&self) -> bool {
         self.video().is_ok_and(|video| {
             matches!(
@@ -415,13 +424,14 @@ impl Probe {
     /// no metadata refuses playback.
     pub(super) fn hdr_transfer(&self) -> Result<Option<&str>, String> {
         Ok(self
-            .video()?
-            .color_transfer
-            .as_deref()
+            .picture()?
+            .and_then(|video| video.color_transfer.as_deref())
             .filter(|transfer| matches!(*transfer, "smpte2084" | "arib-std-b67")))
     }
     pub(super) fn hdr_kind(&self) -> Result<HdrKind, String> {
-        let video = self.video()?;
+        let Some(video) = self.picture()? else {
+            return Ok(HdrKind::Sdr);
+        };
         let dovi = video.side_data_list.iter().find(|item| {
             item.side_data_type
                 .as_deref()

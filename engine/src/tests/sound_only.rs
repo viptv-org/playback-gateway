@@ -1,0 +1,641 @@
+use super::audio_policy::{
+    decoded_tone, fixture_server, rendition, served, stereo_caps, stereo_ts_receiver,
+};
+use super::*;
+
+const NO_PICTURE: &str = "Source has no supported video stream";
+const SECONDS: f64 = 16.0;
+/// 440 Hz, and 880 Hz from the eighth second on.
+const TONES: &str = "aevalsrc='0.4*sin(880*PI*t*(1+gte(t,8)))':s=48000:d=16";
+const PICTURE: &str = "testsrc2=size=160x90:rate=25:duration=16";
+const COVER: &str = "color=red:size=64x64:rate=1:duration=1";
+
+fn converting(reason: &str) -> TrackSelection {
+    TrackSelection {
+        conversion_reason: Some(reason.into()),
+        ..TrackSelection::default()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_with_sound_only_has_one_plan_without_a_picture() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = scripted_probe(
+        root.path(),
+        r#"printf '%s' '{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"},{"index":1,"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,"disposition":{"attached_pic":1}}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"30"}}'"#,
+    );
+    let screen = |max_width, max_height| Capabilities {
+        max_width,
+        max_height,
+        ..Capabilities::default()
+    };
+    let mut plans = Vec::new();
+    for (case, caps, position, selection, audio_mode) in [
+        ("a small screen", screen(640, 360), 0.0, TrackSelection::default(), "copy"),
+        ("a large screen", screen(3840, 2160), 0.0, TrackSelection::default(), "copy"),
+        ("a place in the middle", screen(640, 360), 12.5, TrackSelection::default(), "copy"),
+        ("only the sound converted", screen(640, 360), 12.5, converting("audio-codec"), "encode"),
+        ("an absent picture converted", screen(640, 360), 0.0, converting("video-codec"), "copy"),
+    ] {
+        let force = selection.conversion_reason.is_some();
+        let prepared = manager
+            .prepare_with_selection(
+                "https://fixture.invalid/sound.m4a".into(),
+                HashMap::new(),
+                position,
+                Some(caps),
+                force,
+                false,
+                None,
+                selection,
+            )
+            .await
+            .unwrap();
+        let plan = prepared.plan.clone().expect(case);
+        assert_eq!(plan.format, "hls", "{case}");
+        assert_eq!(plan.video_mode, "none", "{case}");
+        assert_eq!(plan.audio_mode, audio_mode, "{case}");
+        assert_eq!(plan.audio_codec.as_deref(), Some("aac"), "{case}");
+        assert_eq!(plan.mode, if audio_mode == "copy" { "remux" } else { "transcode" }, "{case}");
+        assert_eq!(plan.position_micros, (position * 1e6) as u64, "{case}");
+        assert_eq!((plan.width, plan.height), (0, 0), "{case}");
+        assert!(plan.video_codec.is_empty() && plan.shareable, "{case}");
+        plans.push(plan);
+    }
+    assert_eq!(plans[0], plans[1], "a screen size does not split a job without a picture");
+    let past_the_end = manager
+        .prepare_with_selection(
+            "https://fixture.invalid/sound.m4a".into(),
+            HashMap::new(),
+            31.0,
+            None,
+            false,
+            false,
+            None,
+            TrackSelection::default(),
+        )
+        .await;
+    assert_eq!(
+        past_the_end.err().as_deref(),
+        Some("Playback position is past the end of this source")
+    );
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn scripted_live(
+    root: &std::path::Path,
+    input_lines: &str,
+    replay: &str,
+    source: &str,
+) -> (Arc<PlaybackManager>, Result<OutputPlan, String>) {
+    let probe = root.join("probe");
+    crate::scripts::install_script(
+        &probe,
+        format!(
+            "#!/bin/sh\nfor arg do [ \"$arg\" = pipe:0 ] && {{ printf '%s' '{replay}'; exit 0; }}; done\nprintf x >> \"$0.sources\"\nprintf '%s' '{source}'\n"
+        ),
+    );
+    let ffmpeg = root.join("encoder");
+    crate::scripts::install_script(
+        &ffmpeg,
+        format!(
+            r#"#!/bin/sh
+printf '%b' 'Input #0, mpegts, from fixture:\n{input_lines}Stream mapping:\n  Stream #0:3 -> #0:0 (copy)\n' >&2
+for last do :; done
+dir=${{last%/*}}
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
+for n in 000000000 000000001 000000002; do
+    printf 'fixture' > "$dir/segment-$n.ts"
+    printf '#EXTINF:2,\nsegment-%s.ts\n' "$n" >> "$last.tmp"
+done
+mv "$last.tmp" "$last"
+exec sleep 30
+"#
+        ),
+    );
+    let manager = PlaybackManager::new(Config {
+        ffmpeg,
+        ffprobe: probe,
+        root: root.join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let plan = manager
+        .prepare_shared_with_selection(
+            "https://fixture.invalid/radio.ts".into(),
+            HashMap::new(),
+            0.0,
+            None,
+            false,
+            true,
+            TrackSelection::default(),
+            "scope".into(),
+        )
+        .await
+        .map(|prepared| prepared.plan.clone().unwrap());
+    (manager, plan)
+}
+
+const RADIO_REPLAY: &str = r#"{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"}],"format":{"format_name":"mpegts"}}"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_radio_channel_starts_from_its_only_upstream_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, plan) = scripted_live(
+        root.path(),
+        "  Stream #0:3[0x101]: Audio: aac (LC), 48000 Hz, stereo\\n",
+        RADIO_REPLAY,
+        RADIO_REPLAY,
+    )
+    .await;
+    let plan = plan.unwrap();
+    assert_eq!(plan.video_mode, "none");
+    assert_eq!(plan.audio_mode, "copy");
+    assert_eq!(plan.audio_track, Some(3));
+    assert!(plan.shared_ingest);
+    assert_eq!(manager.upstream_connections(), 1);
+    assert!(!root.path().join("probe.sources").exists());
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_channel_whose_picture_is_unreadable_stays_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, plan) = scripted_live(
+        root.path(),
+        "  Stream #0:0[0x100]: Unknown: none (4[0][0][0] / 0x0034)\\n  Stream #0:3[0x101]: Audio: aac (LC), 48000 Hz, stereo\\n",
+        RADIO_REPLAY,
+        r#"{"streams":[{"index":0,"codec_tag":"0x0034"},{"index":3,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"}],"format":{"format_name":"mpegts"}}"#,
+    )
+    .await;
+    assert_eq!(plan.err().as_deref(), Some(NO_PICTURE));
+    assert!(root.path().join("probe.sources").exists());
+    manager.shutdown().await;
+}
+
+struct Tools {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    root: tempfile::TempDir,
+}
+
+impl Tools {
+    fn new() -> Self {
+        Self {
+            ffmpeg: std::env::var("PLAYBACK_TEST_FFMPEG").unwrap().into(),
+            ffprobe: std::env::var("PLAYBACK_TEST_FFPROBE").unwrap().into(),
+            root: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.root.path().join(file)
+    }
+
+    fn manager(&self, max_sessions: usize) -> Arc<PlaybackManager> {
+        PlaybackManager::new(Config {
+            ffmpeg: self.ffmpeg.clone(),
+            ffprobe: self.ffprobe.clone(),
+            root: self.path("media"),
+            max_sessions,
+            ttl: Duration::from_secs(60),
+        })
+    }
+
+    async fn make(&self, file: &str, args: &[&str]) {
+        let output = timeout(
+            Duration::from_secs(30),
+            Command::new(&self.ffmpeg)
+                .kill_on_drop(true)
+                .current_dir(self.root.path())
+                .args(["-v", "error", "-nostdin", "-y"])
+                .args(args)
+                .arg(file)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    async fn sound(&self) {
+        self.make("tone.m4a", &["-f", "lavfi", "-i", TONES, "-ac", "2", "-c:a", "aac"]).await;
+    }
+
+    async fn film(&self, file: &str, codec: &str) {
+        self.make(
+            file,
+            &["-f", "lavfi", "-i", PICTURE, "-i", "tone.m4a", "-c:v", codec, "-c:a", "copy"],
+        )
+        .await;
+    }
+
+    async fn edited(&self, from: &str, to: &str, edit: impl FnOnce(&mut Vec<u8>)) {
+        let mut bytes = tokio::fs::read(self.path(from)).await.unwrap();
+        edit(&mut bytes);
+        tokio::fs::write(self.path(to), bytes).await.unwrap();
+    }
+
+    async fn plays_tone(
+        &self,
+        manager: &PlaybackManager,
+        response: &PlaybackResponse,
+        frequency: f64,
+    ) {
+        let sample = self.path("sample");
+        tokio::fs::write(&sample, rendition(manager, response, "index.m3u8", 3).await)
+            .await
+            .unwrap();
+        decoded_tone(&self.ffmpeg, &sample, frequency).await;
+        let streams = Command::new(&self.ffprobe)
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+            .arg(&sample)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&streams.stdout).trim(), "audio");
+    }
+}
+
+fn replace_all(bytes: &mut [u8], from: &[u8], to: &[u8]) {
+    let mut found = 0;
+    for start in 0..=bytes.len() - from.len() {
+        if &bytes[start..start + from.len()] == from {
+            bytes[start..start + from.len()].copy_from_slice(to);
+            found += 1;
+        }
+    }
+    assert!(found > 0);
+}
+
+fn set_picture_stream_type(ts: &mut [u8], to: u8) {
+    const PMT_PID: u16 = 0x1000;
+    const MPEG2_VIDEO: u8 = 0x02;
+    let length = |high: u8, low: u8| usize::from(u16::from_be_bytes([high & 0x0f, low]));
+    let mut found = 0;
+    for packet in ts.as_chunks_mut::<188>().0 {
+        if u16::from_be_bytes([packet[1] & 0x1f, packet[2]]) != PMT_PID || packet[1] & 0x40 == 0 {
+            continue;
+        }
+        let start = 5 + usize::from(packet[4]);
+        let end = start + 3 + length(packet[start + 1], packet[start + 2]);
+        let section = &mut packet[start..end];
+        let checksum = section.len() - 4;
+        let mut stream = 12 + length(section[10], section[11]);
+        while stream < checksum {
+            if section[stream] == MPEG2_VIDEO {
+                section[stream] = to;
+                found += 1;
+            }
+            stream += 5 + length(section[stream + 3], section[stream + 4]);
+        }
+        let crc = section[..checksum].iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ (u32::from(*byte) << 24), |crc, _| {
+                (crc << 1) ^ if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 }
+            })
+        });
+        section[checksum..].copy_from_slice(&crc.to_be_bytes());
+    }
+    assert!(found > 0);
+}
+
+async fn finished_playlist(manager: &PlaybackManager, response: &PlaybackResponse) -> String {
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let playlist = served(manager, response, "index.m3u8").await;
+            let playlist = String::from_utf8(playlist).unwrap();
+            if playlist.contains("#EXT-X-ENDLIST") {
+                return playlist;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the playlist must end with its source")
+}
+
+fn length(playlist: &str) -> f64 {
+    playlist
+        .lines()
+        .filter_map(|line| line.strip_prefix("#EXTINF:")?.split(',').next()?.parse::<f64>().ok())
+        .sum()
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_files_with_sound_only_play_from_the_place_asked_for_to_their_end() {
+    let tools = Tools::new();
+    tools.sound().await;
+    let cover = ["-i", "tone.m4a", "-f", "lavfi", "-i", COVER, "-map", "0:a", "-map", "1:v"];
+    let picture = ["-c:v", "mjpeg", "-frames:v", "1", "-disposition:v:0", "attached_pic"];
+    tokio::fs::write(
+        tools.path("chapters.txt"),
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=8\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1\nSTART=8\nEND=16\ntitle=Two\n",
+    )
+    .await
+    .unwrap();
+    tools.make("plain.mkv", &["-i", "tone.m4a", "-c", "copy"]).await;
+    tools.make("plain.ts", &["-i", "tone.m4a", "-c", "copy"]).await;
+    tools.make("cover.m4a", &[&cover[..], &picture, &["-c:a", "copy"]].concat()).await;
+    tools.make("cover.flac", &[&cover[..], &picture, &["-c:a", "flac"]].concat()).await;
+    tools
+        .make(
+            "chapters.m4b",
+            &["-i", "tone.m4a", "-i", "chapters.txt", "-map_metadata", "1", "-c", "copy", "-f", "mp4"],
+        )
+        .await;
+    tools.make("list.m3u8", &["-i", "tone.m4a", "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0"]).await;
+    tokio::fs::write(
+        tools.path("master.m3u8"),
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=140000,CODECS=\"mp4a.40.2\"\nlist.m3u8\n",
+    )
+    .await
+    .unwrap();
+    tools.film("film.ts", "mpeg2video").await;
+    tools.edited("film.ts", "sections.ts", |ts| set_picture_stream_type(ts, 0x05)).await;
+    let mut silence = [0; 417];
+    silence[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    tokio::fs::write(tools.path("silence.mp3"), silence.repeat(613)).await.unwrap();
+
+    let (base, server) = fixture_server(tools.root.path()).await;
+    let manager = tools.manager(1);
+    for (file, position, audio_mode, tone) in [
+        ("plain.mkv", 0.0, "copy", Some(440.0)),
+        ("plain.mkv", 8.0, "copy", Some(880.0)),
+        ("plain.ts", 8.0, "copy", Some(880.0)),
+        ("cover.m4a", 0.0, "copy", Some(440.0)),
+        ("cover.m4a", 8.0, "copy", Some(880.0)),
+        ("cover.flac", 8.0, "encode", Some(880.0)),
+        ("chapters.m4b", 8.0, "copy", Some(880.0)),
+        ("list.m3u8", 0.0, "copy", Some(440.0)),
+        ("master.m3u8", 8.0, "copy", Some(880.0)),
+        ("sections.ts", 0.0, "copy", Some(440.0)),
+        ("silence.mp3", 8.0, "encode", None),
+    ] {
+        let case = format!("{file} from {position}");
+        let output = manager
+            .start(format!("{base}/{file}"), HashMap::new(), position, None, false)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(output.format, "hls", "{case}");
+        assert_eq!(output.video_mode, "none", "{case}");
+        assert_eq!(output.audio_mode, audio_mode, "{case}");
+        assert_eq!(output.position, position, "{case}");
+        assert_eq!(output.selected_audio.as_ref().unwrap().output_stream_index, 0, "{case}");
+        assert!((output.duration - SECONDS).abs() < 0.2, "{case}: {}", output.duration);
+        let playlist = finished_playlist(&manager, &output).await;
+        let rest = length(&playlist);
+        assert!((rest - (SECONDS - position)).abs() < 0.3, "{case}: {rest} in {playlist}");
+        if let Some(frequency) = tone {
+            tools.plays_tone(&manager, &output, frequency).await;
+        }
+        assert!(manager.stop(&output.id).await);
+    }
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_sound_only_fits_receivers_that_ask_for_a_certain_output() {
+    let tools = Tools::new();
+    tools.sound().await;
+    tools.make("plain.mkv", &["-i", "tone.m4a", "-c", "copy"]).await;
+    let (base, server) = fixture_server(tools.root.path()).await;
+    let manager = tools.manager(1);
+    let mpeg_ts = Capabilities {
+        receiver: Some(stereo_ts_receiver()),
+        ..stereo_caps()
+    };
+    for (case, caps, reason, fmp4, audio_mode) in [
+        ("MPEG-TS only", mpeg_ts, None, false, "copy"),
+        ("sound apart from the picture", stereo_caps(), None, true, "copy"),
+        ("only the sound converted", stereo_caps(), Some("audio-codec"), true, "encode"),
+    ] {
+        let output = manager
+            .start_with_selection(
+                format!("{base}/plain.mkv"),
+                HashMap::new(),
+                8.0,
+                Some(caps),
+                reason.is_some(),
+                false,
+                None,
+                reason.map(converting).unwrap_or_default(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(output.video_mode, "none", "{case}");
+        assert_eq!(output.audio_mode, audio_mode, "{case}");
+        assert!(output.url.ends_with("/index.m3u8"), "{case}: {}", output.url);
+        let playlist = finished_playlist(&manager, &output).await;
+        assert_eq!(playlist.contains("#EXT-X-MAP:"), fmp4, "{case}: {playlist}");
+        tools.plays_tone(&manager, &output, 880.0).await;
+        assert!(manager.stop(&output.id).await);
+    }
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_sound_with_text_keeps_both_on_one_clock() {
+    let tools = Tools::new();
+    tools.sound().await;
+    tokio::fs::write(
+        tools.path("lines.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nBefore.\n\n2\n00:00:10,000 --> 00:00:12,000\nAfter.\n",
+    )
+    .await
+    .unwrap();
+    tools
+        .make("text.mkv", &["-i", "tone.m4a", "-i", "lines.srt", "-c:a", "copy", "-c:s", "srt"])
+        .await;
+    let (base, server) = fixture_server(tools.root.path()).await;
+    let manager = tools.manager(1);
+    let output = manager
+        .start_with_selection(
+            format!("{base}/text.mkv"),
+            HashMap::new(),
+            8.0,
+            None,
+            false,
+            false,
+            None,
+            TrackSelection {
+                subtitle_track_index: Some(1),
+                ..TrackSelection::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.video_mode, "none");
+    assert!(output.url.ends_with("/master.m3u8"));
+    finished_playlist(&manager, &output).await;
+    tools.plays_tone(&manager, &output, 880.0).await;
+    let master = String::from_utf8(served(&manager, &output, "master.m3u8").await).unwrap();
+    let list = master.split("URI=\"").nth(1).and_then(|rest| rest.split('"').next()).expect(&master);
+    let text = String::from_utf8(rendition(&manager, &output, list, usize::MAX).await).unwrap();
+    assert!(!text.contains("Before."), "{text}");
+    let cue = text.lines().zip(text.lines().skip(1)).find(|(_, line)| *line == "After.").expect(&text);
+    assert!(cue.0.starts_with("00:02.0") || cue.0.starts_with("00:00:02.0"), "{text}");
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_source_whose_picture_is_unreadable_stays_refused() {
+    let tools = Tools::new();
+    tools.sound().await;
+    for (file, codec) in [("film.ts", "mpeg2video"), ("film.mkv", "mpeg2video"), ("film.mp4", "mpeg4")] {
+        tools.film(file, codec).await;
+    }
+    for (file, stream_type) in [("unknown.ts", 0x34), ("private.ts", 0x06)] {
+        tools.edited("film.ts", file, |ts| set_picture_stream_type(ts, stream_type)).await;
+    }
+    tools.edited("film.mkv", "unknown.mkv", |bytes| replace_all(bytes, b"V_MPEG2", b"V_MPEG9")).await;
+    tools.edited("film.mp4", "unknown.mp4", |bytes| replace_all(bytes, b"mp4v", b"mp9v")).await;
+    tools.make("sound.m3u8", &["-i", "tone.m4a", "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0"]).await;
+    tokio::fs::write(tools.path("empty.m3u8"), "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n")
+        .await
+        .unwrap();
+    tokio::fs::write(
+        tools.path("lost.m3u8"),
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"avc1.42c00c,mp4a.40.2\",RESOLUTION=160x90,AUDIO=\"a\"\nempty.m3u8\n",
+    )
+    .await
+    .unwrap();
+    let (base, server) = fixture_server(tools.root.path()).await;
+    let manager = tools.manager(1);
+    for file in ["unknown.ts", "private.ts", "unknown.mkv", "unknown.mp4", "lost.m3u8"] {
+        let answer = manager
+            .start(format!("{base}/{file}"), HashMap::new(), 0.0, None, false)
+            .await;
+        let error = answer.map(|output| output.video_mode).expect_err(file);
+        eprintln!("{file}: {error}");
+        if file.ends_with(".ts") || file.ends_with(".m3u8") {
+            assert_eq!(error, NO_PICTURE, "{file}");
+        }
+    }
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_long_sound_waits_for_its_listener() {
+    let tools = Tools::new();
+    tools.sound().await;
+    tools.make("low.m4a", &["-i", "tone.m4a", "-ac", "1", "-c:a", "aac", "-b:a", "24k"]).await;
+    tools
+        .make("hours.m4a", &["-stream_loop", "449", "-i", "low.m4a", "-c", "copy", "-movflags", "faststart"])
+        .await;
+    let (base, server) = fixture_server(tools.root.path()).await;
+    let manager = tools.manager(1);
+    let output = manager
+        .start(format!("{base}/hours.m4a"), HashMap::new(), 0.0, None, false)
+        .await
+        .unwrap();
+    assert!((output.duration - 7200.0).abs() < 20.0, "{}", output.duration);
+    let dir = tools.path("media").join(&output.id);
+    let paused = timeout(Duration::from_secs(20), async {
+        loop {
+            let before = newest_segment(&dir).await.unwrap_or(0);
+            sleep(Duration::from_millis(1500)).await;
+            let after = newest_segment(&dir).await.unwrap_or(0);
+            if after > HLS_THROTTLE_AHEAD_SEGMENTS && after == before {
+                return after;
+            }
+        }
+    })
+    .await
+    .expect("sound must pause ahead of an idle listener");
+    assert!(
+        paused < u64::from(HLS_WINDOW_SECONDS / HLS_SEGMENT_SECONDS),
+        "the listener's first segment must still be listed: {paused}"
+    );
+    assert!(cache_safe(&dir, None).await);
+    assert!(manager.input_running(&output.id).await);
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires real FFmpeg and ffprobe; loopback fixtures only"]
+async fn real_radio_channel_is_shared_and_a_channel_with_an_unreadable_picture_is_refused() {
+    const BYTES_AT_ONCE: usize = 188 * 1024;
+    let tools = Tools::new();
+    tools.sound().await;
+    tools
+        .make("radio.ts", &["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-ac", "2", "-c:a", "aac", "-b:a", "128k"])
+        .await;
+    tools.film("film.ts", "mpeg2video").await;
+    tools.edited("film.ts", "sections.ts", |ts| set_picture_stream_type(ts, 0x05)).await;
+    tools.edited("film.ts", "unknown.ts", |ts| set_picture_stream_type(ts, 0x34)).await;
+    let dir = tools.root.path().to_path_buf();
+    let router = axum::Router::new().route(
+        "/:file",
+        axum::routing::get(move |axum::extract::Path(file): axum::extract::Path<String>| async move {
+            let bytes = tokio::fs::read(dir.join(file)).await.unwrap();
+            axum::body::Body::from_stream(async_stream::stream! {
+                let (burst, rest) = bytes.split_at(bytes.len().min(BYTES_AT_ONCE));
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(burst));
+                for chunk in rest.chunks(188 * 20) {
+                    sleep(Duration::from_millis(100)).await;
+                    yield Ok(axum::body::Bytes::copy_from_slice(chunk));
+                }
+                std::future::pending::<()>().await;
+            })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let manager = tools.manager(3);
+    let start = |file: &str, caps: Capabilities| {
+        let (manager, source) = (manager.clone(), format!("{base}/{file}"));
+        async move {
+            let prepared = manager
+                .prepare_shared_with_selection(
+                    source,
+                    HashMap::new(),
+                    0.0,
+                    Some(caps),
+                    false,
+                    true,
+                    TrackSelection::default(),
+                    "scope".into(),
+                )
+                .await?;
+            let started: Result<_, String> = prepared.start().await;
+            started
+        }
+    };
+    let radio = start("radio.ts", Capabilities::default()).await.unwrap();
+    assert!(radio.live && radio.duration == 0.0);
+    assert_eq!((radio.video_mode.as_str(), radio.audio_mode.as_str()), ("none", "copy"));
+    tools.plays_tone(&manager, &radio, 440.0).await;
+    let receiver = Capabilities {
+        receiver: Some(stereo_ts_receiver()),
+        ..stereo_caps()
+    };
+    let second = start("radio.ts", receiver).await.unwrap();
+    assert_eq!(second.video_mode, "none");
+    assert_eq!(manager.source_upstream_connections(&format!("{base}/radio.ts")), 1);
+    assert!(manager.stop(&radio.id).await && manager.stop(&second.id).await);
+
+    let sections = start("sections.ts", Capabilities::default()).await.unwrap();
+    assert_eq!(sections.video_mode, "none");
+    assert!(manager.stop(&sections.id).await);
+
+    let unknown = start("unknown.ts", Capabilities::default()).await;
+    assert_eq!(unknown.map(|output| output.video_mode).expect_err("refused"), NO_PICTURE);
+    manager.shutdown().await;
+    server.abort();
+}
