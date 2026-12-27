@@ -74,9 +74,9 @@ pub(super) const HLS_THROTTLE_AHEAD_SEGMENTS: u64 = HLS_WINDOW_SEGMENTS / 3;
 #[cfg(test)]
 pub(super) const HLS_THROTTLE_RESUME_SEGMENTS: u64 = HLS_WINDOW_SEGMENTS / 6;
 pub(super) const HLS_THROTTLE_TICK: Duration = Duration::from_millis(100);
-// A resumed input may first reconnect upstream; the stall watchdog waits this
-// long after a resume before it expects playlist progress again.
-const HLS_THROTTLE_RESUME_GRACE: Duration = Duration::from_secs(20);
+/// Longer than `Reconnect::OnDemand` waits for a source that comes back.
+pub(super) const ON_DEMAND_STALL_LIMIT: Duration = Duration::from_secs(45);
+pub(super) const LIVE_STALL_LIMIT: Duration = Duration::from_secs(20);
 
 /// Consumption-paced on-demand encoding. Live inputs are never suspended:
 /// they arrive in realtime and an upstream socket must keep being read.
@@ -309,7 +309,7 @@ impl Throttle {
         self.paused
             || self
                 .resumed
-                .is_some_and(|at| at.elapsed() < HLS_THROTTLE_RESUME_GRACE)
+                .is_some_and(|at| at.elapsed() < ON_DEMAND_STALL_LIMIT)
     }
     /// Some(true) to suspend, Some(false) to resume, for the newest listed segment.
     #[cfg(test)]
@@ -835,7 +835,7 @@ pub(super) fn media_type(file: &str) -> Option<&'static str> {
 // HLS list_size bounds completed segments, NOT an open segment waiting for a
 // keyframe. Poll even while leases are refreshed. These are watchdog limits,
 // not hard disk quotas: deploy the media root on a quota-limited filesystem.
-pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) -> bool {
+pub(super) async fn cache_safe(dir: &std::path::Path, stall_limit: Option<Duration>) -> bool {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return false;
     };
@@ -866,13 +866,13 @@ pub(super) async fn cache_safe(dir: &std::path::Path, require_progress: bool) ->
             return false;
         }
     }
-    if require_progress {
+    if let Some(limit) = stall_limit {
         let fresh = tokio::fs::metadata(dir.join("index.m3u8"))
             .await
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age <= Duration::from_secs(20));
+            .is_some_and(|age| age <= limit);
         if !fresh {
             tracing::warn!("Playback playlist stalled; closing session");
             return false;

@@ -395,7 +395,7 @@ async fn subtitle_enabled_vod_stays_inside_the_cache_watchdog_during_long_consum
         throttle.observe(&format!("segment-{consumed:09}.ts"));
         hls::reclaim_vod_prefix(dir.path(), &mut throttle).await;
         assert!(
-            cache_safe(dir.path(), false).await,
+            cache_safe(dir.path(), None).await,
             "AV/VTT cache exceeded the unchanged watchdog at segment {consumed}"
         );
         assert!(
@@ -480,7 +480,7 @@ async fn byte_pressure_trims_watched_av_prefix_to_budget_without_touching_tail_o
         );
     }
     assert!(remaining_bytes <= hls::HLS_CACHE_TRIM_BYTES);
-    assert!(cache_safe(dir.path(), false).await);
+    assert!(cache_safe(dir.path(), None).await);
     assert!(!dir.path().join("segment-000000000.ts").exists());
     for i in 18..30u64 {
         assert!(
@@ -540,5 +540,5 @@ async fn byte_pressure_stops_at_min_delete_grace_under_80mbps_load() {
     }
     assert!(remaining_bytes > hls::HLS_CACHE_TRIM_BYTES);
     assert!(remaining_bytes < hls::HLS_CACHE_MAX_BYTES);
-    assert!(cache_safe(dir.path(), false).await);
+    assert!(cache_safe(dir.path(), None).await);
 }

@@ -464,6 +464,11 @@ impl PlaybackManager {
                 // A suspended encoder is idle by design, not stalled.
                 let require_progress =
                     running && !session.supervised_live && !session.throttle.holding();
+                let stall_limit = require_progress.then_some(if session.throttle.enabled {
+                    hls::ON_DEMAND_STALL_LIMIT
+                } else {
+                    hls::LIVE_STALL_LIMIT
+                });
                 if session.touched.elapsed() >= self.config.ttl
                     || failed
                     || (session.direct.is_none()
@@ -471,7 +476,7 @@ impl PlaybackManager {
                         // and no encoder: only its TTL retires it, and every
                         // heartbeat renews that TTL.
                         && !session.dir.as_os_str().is_empty()
-                        && !cache_safe(&session.dir, require_progress).await)
+                        && !cache_safe(&session.dir, stall_limit).await)
                 {
                     tracing::warn!(engine_id = %id, ttl_expired = session.touched.elapsed() >= self.config.ttl, process_failed = failed, require_progress, idle_ms = session.touched.elapsed().as_millis() as u64, "Playback engine reaped");
                     ids.push(id.clone());

@@ -327,7 +327,7 @@ async fn real_text_subtitle_hls_selection_seek_and_sparse_startup() {
                 total <= retained * 2 + 3 && captions > 0 && captions <= retained,
                 "VTT segments leaked past rolling retention"
             );
-            assert!(cache_safe(&rolling, false).await);
+            assert!(cache_safe(&rolling, None).await);
         }
         let bytes = tokio::fs::read(&fixture).await.unwrap();
         let router = axum::Router::new().route(

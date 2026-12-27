@@ -57,7 +57,13 @@ impl PlaybackManager {
             sanitize::for_reader(&probe, &url, &source_headers, permits.clone()).await?;
         let mut command = Command::new(&self.config.ffmpeg);
         command.args(["-v", "error", "-nostdin"]);
-        let input = source_input(&mut command, &url, &source_headers, sanitizer.as_deref());
+        let input = source_input(
+            &mut command,
+            &url,
+            &source_headers,
+            sanitizer.as_deref(),
+            Reconnect::OnDemandBrief,
+        );
         command
             .args([
                 "-ss",

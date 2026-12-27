@@ -382,7 +382,13 @@ impl PlaybackManager {
         }
         let mut cmd = Command::new(&self.config.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        let input = source_input(&mut cmd, url, headers, sanitizer);
+        let input = source_input(
+            &mut cmd,
+            url,
+            headers,
+            sanitizer,
+            Reconnect::OnDemandBrief,
+        );
         cmd.args([
             "-analyzeduration",
             "1000000",
@@ -749,7 +755,7 @@ impl PlaybackManager {
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
         cmd.args(["-v", "error"]);
-        let input = source_input(&mut cmd, url, headers, sanitizer);
+        let input = source_input(&mut cmd, url, headers, sanitizer, Reconnect::Live);
         // The reduced form keeps every field the delivery decision needs, including
         // SDR/HDR transfer evidence, while shrinking a response that failed to parse.
         let entries = if reduced {

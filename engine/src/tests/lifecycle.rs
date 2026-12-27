@@ -18,13 +18,13 @@ async fn open_segment_growth_and_stalled_leased_process_are_reaped() {
         .unwrap();
     segment.set_len(32 * 1024 * 1024 + 1).await.unwrap();
     assert!(
-        !cache_safe(&dir, false).await,
+        !cache_safe(&dir, None).await,
         "open segments must be counted"
     );
     segment.set_len(1).await.unwrap();
-    assert!(cache_safe(&dir, false).await);
+    assert!(cache_safe(&dir, None).await);
     assert!(
-        !cache_safe(&dir, true).await,
+        !cache_safe(&dir, Some(hls::LIVE_STALL_LIMIT)).await,
         "active writer with no playlist has stalled"
     );
     let child = Command::new("/bin/sleep")
@@ -231,6 +231,7 @@ fn private_egress_is_an_input_option_not_an_upstream_header() {
     input_args(
         &mut cmd,
         "x-playback-egress-proxy: http://warp:8899\r\nUser-Agent: VIPTV\r\n",
+        Reconnect::OnDemand,
     );
     let args = cmd
         .as_std()
@@ -264,7 +265,7 @@ fn private_egress_is_an_input_option_not_an_upstream_header() {
 #[test]
 fn input_protocols_allow_network_crypto_but_not_local_files() {
     let mut cmd = Command::new("ffmpeg");
-    input_args(&mut cmd, "");
+    input_args(&mut cmd, "", Reconnect::Live);
     let args: Vec<_> = cmd
         .as_std()
         .get_args()
@@ -292,6 +293,44 @@ fn input_protocols_allow_network_crypto_but_not_local_files() {
     assert!(!whitelist
         .split(',')
         .any(|p| matches!(p, "file" | "pipe" | "concat" | "subfile")));
+}
+
+#[test]
+fn only_a_live_input_is_taken_up_again_without_ranges() {
+    let args = |reconnect| {
+        let mut cmd = Command::new("ffmpeg");
+        input_args(&mut cmd, "", reconnect);
+        cmd.as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let value = |args: &[String], key: &str| {
+        let index = args.iter().position(|arg| arg == key)?;
+        args.get(index + 1).cloned()
+    };
+    let live = args(Reconnect::Live);
+    assert_eq!(value(&live, "-reconnect_streamed").as_deref(), Some("1"));
+    for reconnect in [Reconnect::OnDemand, Reconnect::OnDemandBrief] {
+        let args = args(reconnect);
+        assert_eq!(value(&args, "-reconnect").as_deref(), Some("1"));
+        assert!(!args.iter().any(|arg| arg == "-reconnect_streamed"));
+        assert!(!args.iter().any(|arg| arg == "-reconnect_at_eof"));
+    }
+    let output = args(Reconnect::OnDemand);
+    let retried = value(&output, "-reconnect_on_http_error").unwrap();
+    assert!(retried.split(',').all(|status| status.starts_with('5')));
+    assert!(!retried.contains("503") && !retried.contains("509"));
+    let longest: u64 = value(&output, "-reconnect_delay_max")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let gap = (1..)
+        .map(|attempt| (1u64 << attempt) - 1)
+        .take_while(|delay| *delay <= longest)
+        .sum::<u64>();
+    assert_eq!(gap, 26);
+    assert!(Duration::from_secs(gap) < hls::ON_DEMAND_STALL_LIMIT);
 }
 
 #[test]
