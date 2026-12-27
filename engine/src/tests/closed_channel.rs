@@ -306,6 +306,17 @@ async fn a_recording_goes_past_parts_that_are_gone_and_ends() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_recording_that_always_breaks_off_in_the_same_part_ends() {
+    let limit = Duration::from_secs(30);
+    let encoder = writes("exit 1");
+    let watched = watch(hls(Some(8.0)), &encoder, 9, limit, |_| listing(0, 4, true)).await;
+    assert!(!watched.running);
+    assert_eq!(watched.runs.len(), 6, "{:?}", watched.runs);
+    assert!(watched.runs.iter().all(|run| !run.contains("-ss ")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_open_channel_with_a_length_is_not_a_recording() {
     let encoder = writes("exec sleep 30");
     let watched = watch(hls(Some(8.0)), &encoder, 1, Duration::from_secs(5), |_| {

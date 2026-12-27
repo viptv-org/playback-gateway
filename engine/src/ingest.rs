@@ -1021,6 +1021,7 @@ impl PlaybackManager {
             let started = Instant::now();
             let mut last_progress = Instant::now();
             let mut attempts = 0u32;
+            let mut attempts_before = 0;
             let mut had = None;
             let mut started_at = 0.0;
             let reason = loop {
@@ -1092,6 +1093,10 @@ impl PlaybackManager {
                 let told = told.and_then(Result::ok).unwrap_or_default();
                 let read = progress.produced_seconds - started_at;
                 let goes_on = start.after(read, &told, without_error);
+                // A part that always breaks off brings something every time.
+                if goes_on.as_ref() == Some(&start) {
+                    attempts = attempts.max(attempts_before);
+                }
                 if goes_on.is_none() {
                     had = start.listing().cloned().or(had);
                 }
@@ -1131,6 +1136,7 @@ impl PlaybackManager {
                     Err(reason) => break reason,
                 };
                 started_at = progress.produced_seconds;
+                attempts_before = attempts;
                 let nothing_left = goes_on.is_some() && attempts > LOOKS_UNTIL_ENDED;
                 nothing_new.store(nothing_left, std::sync::atomic::Ordering::Release);
                 let mut cmd = command.build(
