@@ -164,7 +164,8 @@ checks that runtime without changing the default generic image.
 `/health` reports `503 unhealthy` when the configured FFmpeg or ffprobe rejects a
 media option the gateway passes; `/ready` reflects startup checks, that media
 option check and the reaper. SIGTERM and Ctrl-C stop accepting requests, drain
-in-flight requests and stop workers.
+in-flight requests and stop workers; during the startup checks they end the
+gateway at once.
 HTTP draining has a five-second grace bound so an unread response cannot defer
 worker shutdown indefinitely. Linux media children also terminate with their
 creating parent thread after abrupt owner death; other host platforms are not

@@ -7,7 +7,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    process::Command,
+    process::{Child, Command},
 };
 
 #[path = "../../test-support/scripts.rs"]
@@ -185,4 +185,66 @@ async fn accepted_media_options_keep_health_and_readiness_green() {
     assert!(health.contains(r#""status":"ok""#), "{health}");
     assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
     assert!(!logs.contains("rejected option"), "{logs}");
+}
+
+fn gateway_with(tools: &Path, data: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_playback-gateway"));
+    command
+        .env("API_KEY", "startup-fixture-bootstrap-not-production")
+        .env("DATA_DIR", data)
+        .env("FFMPEG_PATH", tools.join("ffmpeg"))
+        .env("FFPROBE_PATH", tools.join("ffprobe"))
+        .env("TORRENT_ENABLED", "false")
+        .stdout(std::process::Stdio::null());
+    command
+}
+
+async fn terminated(mut child: Child) -> std::process::ExitStatus {
+    let pid = child.id().expect("the gateway must still run") as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("the gateway must stop")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stop_right_after_the_start_is_orderly() {
+    let root = tempfile::tempdir().unwrap();
+    write_script(&root.path().join("ffmpeg"), PASSING_SCRIPT);
+    write_script(&root.path().join("ffprobe"), PASSING_SCRIPT);
+    let stops = (0..20).map(|n| {
+        let mut command = gateway_with(root.path(), &root.path().join(format!("state-{n}")));
+        async move {
+            let gateway = servers::gateway(&mut command).await;
+            terminated(gateway.child).await
+        }
+    });
+    let ended = futures::future::join_all(stops).await;
+    assert!(ended.iter().all(|status| status.success()), "{ended:?}");
+}
+
+#[tokio::test]
+async fn a_stop_during_the_start_does_not_wait_for_the_media_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let asked = root.path().join("asked");
+    write_script(
+        &root.path().join("ffmpeg"),
+        &format!("#!/bin/sh\n: > '{}'\nexec sleep 60\n", asked.display()),
+    );
+    write_script(&root.path().join("ffprobe"), PASSING_SCRIPT);
+    let child = gateway_with(root.path(), &root.path().join("state"))
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !asked.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the gateway must ask ffmpeg");
+    let status = terminated(child).await;
+    assert!(status.success(), "{status}");
 }
