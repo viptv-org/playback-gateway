@@ -59,6 +59,7 @@ pub(super) struct Direct {
     pub closed: AtomicBool,
     pub failed: AtomicBool,
     pub waiting_consumers: std::sync::atomic::AtomicUsize,
+    live: Option<LiveRelay>,
     progress: Mutex<Option<String>>,
     size: Option<u64>,
     pub(super) format: String,
@@ -66,6 +67,31 @@ pub(super) struct Direct {
     // A gateway-internal reader (the ingest sanitizer) may have no admission
     // of its own; its FFmpeg child holds the caller's reservations instead.
     permits: Option<Arc<InputPermits>>,
+}
+
+/// The playlists of a channel that is passed through to its viewers.
+#[derive(Default)]
+struct LiveRelay {
+    advancing: AtomicBool,
+    closed: std::sync::OnceLock<Instant>,
+}
+impl LiveRelay {
+    /// A channel that closes its playlist while it plays keeps it open for the
+    /// viewer. One that was closed from the start is a recording.
+    fn follow(&self, playlist: String) -> String {
+        if !playlist.contains("#EXTINF:") {
+            return playlist;
+        }
+        if !playlist.contains("#EXT-X-ENDLIST") {
+            self.advancing.store(true, Ordering::Release);
+            return playlist;
+        }
+        if !self.advancing.load(Ordering::Acquire) {
+            return playlist;
+        }
+        self.closed.get_or_init(Instant::now);
+        hls::without_end(playlist)
+    }
 }
 
 /// Response extension: the disguise prefix length removed from a whole
@@ -106,22 +132,31 @@ impl Direct {
             self.permits.clone(),
         )
     }
+    /// The channel has ended and its viewers had the time to play what was left.
+    pub(super) fn over(&self) -> bool {
+        self.live
+            .as_ref()
+            .and_then(|live| live.closed.get())
+            .is_some_and(|closed| closed.elapsed() >= hls::LIVE_STALL_LIMIT)
+    }
     pub(super) async fn root_playlist(&self) -> Result<Bytes, String> {
         self.playlist(self.root.clone()).await
     }
+    #[cfg(test)]
     pub async fn prepare(
         url: Url,
         headers: &HashMap<String, String>,
         format: &str,
         permits: Arc<InputPermits>,
     ) -> Result<Arc<Self>, String> {
-        Self::prepare_with(url, headers, format, Some(permits)).await
+        Self::prepare_with(url, headers, format, Some(permits), false).await
     }
     pub(super) async fn prepare_with(
         url: Url,
         headers: &HashMap<String, String>,
         format: &str,
         permits: Option<Arc<InputPermits>>,
+        live: bool,
     ) -> Result<Arc<Self>, String> {
         let mut public = HeaderMap::new();
         for (name, value) in headers {
@@ -181,6 +216,7 @@ impl Direct {
             closed: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             waiting_consumers: std::sync::atomic::AtomicUsize::new(0),
+            live: live.then(LiveRelay::default),
             progress: Mutex::new(None),
             size: None,
             format: format.to_owned(),
@@ -474,6 +510,7 @@ impl Direct {
                     drop(waiting);
                 }
                 self.failed.store(true, Ordering::Release);
+                if self.live.is_some() { Err(std::io::Error::other("Media source ended"))?; }
             };
             return builder
                 .body(Body::from_stream(futures::StreamExt::map(

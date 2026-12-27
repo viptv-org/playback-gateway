@@ -394,6 +394,13 @@ An on-demand source that drops its connection or answers 500, 502, 504 or
 520-524 is asked again at the byte reached for up to 26 seconds, and playback
 goes on from there. A source without range support is not taken up again.
 
+A live playlist never gets an end tag and a live continuous body never ends
+cleanly. When the channel's source or its output ends, the session fails with
+`processing_failed`; start a new viewer session to go on at the live edge. A
+channel that is passed through keeps its last pieces for 20 seconds before the
+session fails. Only a playlist that was already closed when the session started
+is passed through with its end tag, as a recording.
+
 An on-demand playlist gets its end tag only when the source was read to its end.
 When a job stops short of the listed length, or its source had network trouble
 and lists none or one that playback has passed, the gateway reads the source

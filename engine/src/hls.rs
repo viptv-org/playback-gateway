@@ -631,16 +631,12 @@ pub(super) fn vod_start_playlist(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// A player takes the end tag as the end of the film, so it only goes out once
-/// the source is known to have been read to its end.
-pub(super) fn without_end(bytes: Vec<u8>) -> Vec<u8> {
-    match String::from_utf8(bytes) {
-        Ok(playlist) => playlist
-            .split_inclusive('\n')
-            .filter(|line| line.trim_end() != "#EXT-X-ENDLIST")
-            .collect::<String>()
-            .into_bytes(),
-        Err(error) => error.into_bytes(),
-    }
+/// the source is known to have been read to its end, and never for a channel.
+pub(super) fn without_end(playlist: String) -> String {
+    playlist
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end() != "#EXT-X-ENDLIST")
+        .collect()
 }
 
 pub(super) async fn listed_seconds(dir: &std::path::Path) -> f64 {

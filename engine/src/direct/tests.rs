@@ -677,6 +677,35 @@ async fn playlist_polls_hit_the_ttl_cache_instead_of_the_origin() {
     task.abort();
 }
 #[tokio::test]
+async fn an_ended_channel_is_over_once_its_viewers_had_time_to_play_the_rest() {
+    let (base, _, task) = fixture().await;
+    let direct = Direct::prepare_with(
+        base.join("/live.m3u8").unwrap(),
+        &HashMap::new(),
+        "hls",
+        Some(permits()),
+        true,
+    )
+    .await
+    .unwrap();
+    let live = direct.live.as_ref().unwrap();
+    let ended = "#EXTM3U\n#EXTINF:6,\nsegment.ts\n#EXT-X-ENDLIST\n".to_owned();
+    assert_eq!(
+        live.follow(ended.clone()),
+        "#EXTM3U\n#EXTINF:6,\nsegment.ts\n"
+    );
+    assert!(!direct.over());
+    let live = LiveRelay {
+        advancing: AtomicBool::new(true),
+        closed: Instant::now().checked_sub(hls::LIVE_STALL_LIMIT).unwrap().into(),
+    };
+    assert!(!live.follow(ended).contains("#EXT-X-ENDLIST"));
+    let mut direct = Arc::try_unwrap(direct).unwrap_or_else(|_| panic!("one owner"));
+    direct.live = Some(live);
+    assert!(direct.over());
+    task.abort();
+}
+#[tokio::test]
 async fn immutable_resources_cache_while_live_playlists_revalidate() {
     let (base, _, task) = fixture().await;
     let live = Direct::prepare(

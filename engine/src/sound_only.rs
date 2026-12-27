@@ -134,6 +134,7 @@ impl PlaybackManager {
             &sanitize::header_map(headers),
             "hls",
             permits,
+            false,
         )
         .await?;
         let playlist = source.root_playlist().await?;

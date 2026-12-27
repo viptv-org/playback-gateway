@@ -10,6 +10,20 @@ use axum::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{mpsc, watch};
 
+/// Who a body is for. A live output has no successful end, so a live body
+/// always ends with an error, even when its producer exits cleanly.
+#[derive(Clone, Copy)]
+pub(super) enum Viewer {
+    OnDemand,
+    /// `evict_after` bounds how long the viewer may leave the bounded channel
+    /// full. One that stays full that long is evicted: the producer stops
+    /// reading its child, and the heartbeat reports the output failed so the
+    /// coordinator tears it down. Other viewers never wait on it.
+    Live {
+        evict_after: Option<Duration>,
+    },
+}
+
 pub(super) struct Stream {
     receiver: Mutex<Option<mpsc::Receiver<Result<Bytes, std::io::Error>>>>,
     ready: watch::Receiver<bool>,
@@ -35,6 +49,7 @@ impl Stream {
         progress: tokio::process::ChildStderr,
         origin: f64,
         permits: Arc<InputPermits>,
+        viewer: Viewer,
     ) -> Arc<Self> {
         Self::with_transport(
             output,
@@ -42,22 +57,16 @@ impl Stream {
             origin,
             permits,
             ("stream.mp4", "video/mp4"),
-            None,
+            viewer,
         )
     }
-    /// `live_evict_after` marks a live reader and bounds how long it may leave
-    /// the bounded channel full. A live reader that stays full that long is
-    /// evicted: the producer stops reading its child, and the heartbeat reports
-    /// the output failed so the coordinator tears it down. Other viewers never
-    /// wait on it. A live output has no successful end, so its body always ends
-    /// with an error, even when the reader process itself exits cleanly.
     pub(super) fn with_transport(
         mut output: impl tokio::io::AsyncRead + Send + Unpin + 'static,
         mut progress: impl tokio::io::AsyncRead + Send + Unpin + 'static,
         origin: f64,
         permits: Arc<InputPermits>,
         (file, content_type): (&'static str, &'static str),
-        live_evict_after: Option<Duration>,
+        viewer: Viewer,
     ) -> Arc<Self> {
         let (send, receiver) = mpsc::channel(32); // 32 * 64 KiB, plus one reader block.
         let (ready, ready_rx) = watch::channel(false);
@@ -118,7 +127,8 @@ impl Stream {
                                 break;
                             }
                         }
-                        if *completion.borrow() == Some(true) && live_evict_after.is_none() {
+                        if *completion.borrow() == Some(true) && matches!(viewer, Viewer::OnDemand)
+                        {
                             // Published before `send` drops, so the consumer
                             // sees it once the channel reports closed.
                             succeeded.store(true, Ordering::Release);
@@ -133,9 +143,11 @@ impl Stream {
                         blocked.store(send.capacity() == 0, Ordering::Release);
                         let chunk = Ok(Bytes::copy_from_slice(&bytes[..n]));
                         let sent = async {
-                            match live_evict_after {
-                                Some(limit) => timeout(limit, send.send(chunk)).await.ok(),
-                                None => Some(send.send(chunk).await),
+                            match viewer {
+                                Viewer::Live {
+                                    evict_after: Some(limit),
+                                } => timeout(limit, send.send(chunk)).await.ok(),
+                                _ => Some(send.send(chunk).await),
                             }
                         };
                         tokio::select! {

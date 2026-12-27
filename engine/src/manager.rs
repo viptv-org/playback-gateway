@@ -459,7 +459,7 @@ impl PlaybackManager {
                         } else if let Some(stream) = &session.stream {
                             stream.complete(status.success());
                         }
-                        if !status.success() || session.ingest.is_some() {
+                        if !status.success() || session.source_end.is_none() {
                             exits.insert(id.clone(), status);
                         }
                         (false, !status.success())
