@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 mod headers;
-mod playlist;
+pub(super) mod playlist;
 #[cfg(test)]
 mod real_tests;
 mod sniff;
@@ -105,6 +105,9 @@ impl Direct {
             header_block(&headers).unwrap_or_default(),
             self.permits.clone(),
         )
+    }
+    pub(super) async fn root_playlist(&self) -> Result<Bytes, String> {
+        self.playlist(self.root.clone()).await
     }
     pub async fn prepare(
         url: Url,

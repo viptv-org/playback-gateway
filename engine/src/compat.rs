@@ -11,6 +11,8 @@ pub(super) struct Probe {
     /// one, because probe copies outlive the reader that needed it.
     #[serde(skip)]
     pub(super) disguised_hls: bool,
+    #[serde(skip)]
+    pub(super) sound_only: bool,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -36,6 +38,7 @@ pub(super) struct ProbeStream {
     pub(super) tags: HashMap<String, String>,
     pub(super) codec_type: Option<String>,
     pub(super) codec_name: Option<String>,
+    pub(super) codec_tag: Option<String>,
     pub(super) start_time: Option<String>,
     pub(super) duration: Option<String>,
     #[serde(skip)]
@@ -369,9 +372,7 @@ impl Probe {
     /// no audio: a segment with an image disguise prefix that FFmpeg
     /// typefound as the image instead of the media behind it.
     pub(super) fn image_only_hls(&self) -> bool {
-        self.format["format_name"]
-            .as_str()
-            .is_some_and(|names| names.split(',').any(|name| name == "hls"))
+        self.playlist()
             && !self.streams.is_empty()
             && self.streams.iter().all(|stream| {
                 stream.codec_type.as_deref() == Some("video")
@@ -386,6 +387,12 @@ impl Probe {
             .iter()
             .find(|s| s.is_video())
             .ok_or_else(|| "Source has no supported video stream".to_owned())
+    }
+    pub(super) fn picture(&self) -> Result<Option<&ProbeStream>, String> {
+        if self.sound_only {
+            return Ok(None);
+        }
+        self.video().map(Some)
     }
     pub(super) fn interlaced(&self) -> bool {
         self.video().is_ok_and(|video| {
@@ -417,13 +424,14 @@ impl Probe {
     /// no metadata refuses playback.
     pub(super) fn hdr_transfer(&self) -> Result<Option<&str>, String> {
         Ok(self
-            .video()?
-            .color_transfer
-            .as_deref()
+            .picture()?
+            .and_then(|video| video.color_transfer.as_deref())
             .filter(|transfer| matches!(*transfer, "smpte2084" | "arib-std-b67")))
     }
     pub(super) fn hdr_kind(&self) -> Result<HdrKind, String> {
-        let video = self.video()?;
+        let Some(video) = self.picture()? else {
+            return Ok(HdrKind::Sdr);
+        };
         let dovi = video.side_data_list.iter().find(|item| {
             item.side_data_type
                 .as_deref()
@@ -461,6 +469,18 @@ impl Probe {
         v.as_f64()
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
             .filter(|d| d.is_finite() && *d > 0.0 && *d <= 604800.0)
+    }
+    pub(super) fn start_time(&self) -> f64 {
+        self.format["start_time"]
+            .as_str()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    }
+    pub(super) fn playlist(&self) -> bool {
+        self.format["format_name"]
+            .as_str()
+            .is_some_and(|names| names.split(',').any(|name| name == "hls"))
     }
     /// Prefer the selected video rate. Matroska often reports it as a BPS
     /// tag instead of bit_rate; container facts provide a conservative fallback.

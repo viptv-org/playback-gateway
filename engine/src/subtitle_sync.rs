@@ -542,6 +542,7 @@ mod fixture_tests {
                 }),
                 cleanup_tasks: manager.cleanup_tasks.clone(),
                 upstream: None,
+                source_end: None,
             },
         );
     }

@@ -10,7 +10,9 @@ mod probe;
 mod receiver;
 mod recovery;
 mod remux;
+mod cut_source;
 mod selection;
+mod sound_only;
 mod throttle;
 mod vaapi;
 

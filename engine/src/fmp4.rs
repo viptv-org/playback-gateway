@@ -24,6 +24,8 @@ pub(super) struct Stream {
     /// other end (failure, eviction, release, a live reader stopping) aborts
     /// the body so a client never mistakes it for a complete stream.
     clean_end: Arc<AtomicBool>,
+    network_trouble: Arc<AtomicBool>,
+    delivered: AtomicBool,
     pub(super) file: &'static str,
     content_type: &'static str,
 }
@@ -63,6 +65,8 @@ impl Stream {
         let (completed, mut completion) = watch::channel(None);
         let produced = Arc::new(AtomicU64::new(0));
         let position = produced.clone();
+        let network_trouble = Arc::new(AtomicBool::new(false));
+        let troubled = network_trouble.clone();
         let mut stop_progress = closed.subscribe();
         tokio::spawn(async move {
             let mut buffer = [0; 4096];
@@ -81,6 +85,9 @@ impl Stream {
                             .and_then(|value| value.parse::<u64>().ok())
                         {
                             position.fetch_max(value, Ordering::Relaxed);
+                        }
+                        if failure::network_trouble(&line) {
+                            troubled.store(true, Ordering::Release);
                         }
                         line.clear();
                     } else if line.len() < 256 {
@@ -163,6 +170,8 @@ impl Stream {
             backpressured,
             evicted,
             clean_end,
+            network_trouble,
+            delivered: AtomicBool::new(false),
             file,
             content_type,
         })
@@ -170,6 +179,13 @@ impl Stream {
     /// A slow reader exceeded its bound and no longer receives media.
     pub(super) fn evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
+    }
+    pub(super) fn network_trouble(&self) -> bool {
+        self.network_trouble.load(Ordering::Acquire)
+    }
+    /// The viewer has received everything that was produced.
+    pub(super) fn delivered(&self) -> bool {
+        self.delivered.load(Ordering::Acquire)
     }
     pub(super) async fn ready(&self) -> Result<(), String> {
         let mut ready = self.ready.clone();
@@ -235,7 +251,9 @@ impl Stream {
             loop {
                 if *closed.borrow() { Err(std::io::Error::other("Media access revoked"))?; }
                 let next = tokio::select! { next = receive.recv() => Ok(next), _ = closed.changed() => Err(std::io::Error::other("Media access revoked")) };
-                let Some(chunk) = next? else {
+                let next = next?;
+                if !matches!(next, Some(Ok(_))) { self.delivered.store(true, Ordering::Release); }
+                let Some(chunk) = next else {
                     if self.evicted() { Err(std::io::Error::other("Media reader evicted"))?; }
                     // The producer can stop (release, failure, a live reader
                     // exiting) before this loop observes `closed`; only a

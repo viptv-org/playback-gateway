@@ -59,6 +59,7 @@ async fn open_segment_growth_and_stalled_leased_process_are_reaped() {
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         },
     );
     assert!(manager.heartbeat("id").await);
@@ -507,6 +508,7 @@ async fn capabilities_expiry_and_cleanup_are_enforced() {
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         },
     );
     assert_eq!(manager.active_count().await, 1);
@@ -628,6 +630,7 @@ async fn shutdown_reaps_children_and_cancelled_start_artifacts() {
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         };
         if index == 0 {
             manager.sessions.lock().await.insert("id".into(), session);
@@ -701,6 +704,7 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         }),
         cleanup_tasks: manager.cleanup_tasks.clone(),
         upstream: None,
+        source_end: None,
     };
     manager.sessions.lock().await.insert("gop".into(), session);
     assert!(manager.serve("gop", "capability", "index.m3u8").await.is_ok());
@@ -751,6 +755,7 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         }),
         cleanup_tasks: manager.cleanup_tasks.clone(),
         upstream: None,
+        source_end: None,
     };
     manager.sessions.lock().await.insert("vod-gop".into(), vod_session);
     let served = String::from_utf8(
@@ -896,6 +901,7 @@ async fn timeline_origin_requires_segment_zero_on_disk() {
         }),
         cleanup_tasks: manager.cleanup_tasks.clone(),
         upstream: None,
+        source_end: None,
     };
     manager.sessions.lock().await.insert("origin".into(), session);
     assert!(!manager.timeline_origin_available("origin").await);
@@ -968,6 +974,7 @@ async fn sparse_subtitle_gop_never_trips_the_video_gop_gate() {
         }),
         cleanup_tasks: manager.cleanup_tasks.clone(),
         upstream: None,
+        source_end: None,
     };
     manager.sessions.lock().await.insert("captions".into(), session);
     let response = manager
@@ -1041,6 +1048,7 @@ async fn fmp4_subtitles_do_not_inject_the_mpegts_timestamp_map() {
             }),
             cleanup_tasks: manager.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         };
         manager.sessions.lock().await.insert(id.into(), session);
         let response = manager

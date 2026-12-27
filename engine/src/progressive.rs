@@ -286,6 +286,7 @@ impl PlaybackManager {
             permits,
             cleanup_tasks: self.cleanup_tasks.clone(),
             upstream: None,
+            source_end: None,
         };
         stream.ready().await?;
         self.sessions.lock().await.insert(id.clone(), session);

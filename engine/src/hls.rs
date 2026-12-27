@@ -291,6 +291,9 @@ impl Throttle {
     pub(super) fn ahead(&self) -> f64 {
         self.last_ahead
     }
+    pub(super) fn all_fetched(&self) -> bool {
+        self.last_segment.is_none_or(|last| self.requested >= last)
+    }
     /// Prefix segment files ready to reclaim; names come from the producer's
     /// own playlist and the caller still rejects path separators.
     pub(super) fn take_pending_deletions(&mut self) -> Vec<String> {
@@ -627,6 +630,29 @@ pub(super) fn vod_start_playlist(bytes: Vec<u8>) -> Vec<u8> {
     playlist.into_bytes()
 }
 
+/// A player takes the end tag as the end of the film, so it only goes out once
+/// the source is known to have been read to its end.
+pub(super) fn without_end(bytes: Vec<u8>) -> Vec<u8> {
+    match String::from_utf8(bytes) {
+        Ok(playlist) => playlist
+            .split_inclusive('\n')
+            .filter(|line| line.trim_end() != "#EXT-X-ENDLIST")
+            .collect::<String>()
+            .into_bytes(),
+        Err(error) => error.into_bytes(),
+    }
+}
+
+pub(super) async fn listed_seconds(dir: &std::path::Path) -> f64 {
+    tokio::fs::read_to_string(dir.join("index.m3u8"))
+        .await
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("#EXTINF:")?.split(',').next()?.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .sum()
+}
+
 fn segment_tag(line: &str) -> bool {
     line.starts_with("#EXTINF:")
         || line.starts_with("#EXT-X-BYTERANGE:")
@@ -867,18 +893,21 @@ pub(super) async fn cache_safe(dir: &std::path::Path, stall_limit: Option<Durati
         }
     }
     if let Some(limit) = stall_limit {
-        let fresh = tokio::fs::metadata(dir.join("index.m3u8"))
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age <= limit);
-        if !fresh {
+        if !progressing(dir, limit).await {
             tracing::warn!("Playback playlist stalled; closing session");
             return false;
         }
     }
     true
+}
+
+pub(super) async fn progressing(dir: &std::path::Path, limit: Duration) -> bool {
+    tokio::fs::metadata(dir.join("index.m3u8"))
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= limit)
 }
 
 pub(super) struct DemuxedAudioMeta {
