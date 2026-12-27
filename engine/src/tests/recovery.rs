@@ -756,15 +756,22 @@ pub(super) async fn matroska_film(
     seconds: &str,
     lists_its_length: bool,
 ) -> Arc<Vec<u8>> {
-    let path = root.join(format!("film-{lists_its_length}.mkv"));
+    let video = ["testsrc2=size=640x360:rate=25", "-t", seconds, "-c:v", "libx264", "-threads", "2"];
+    let pace = ["-preset", "ultrafast", "-g", "25", "-live", if lists_its_length { "0" } else { "1" }];
+    matroska(&root.join(format!("film-{lists_its_length}.mkv")), ffmpeg, &[&video[..], &pace[..]].concat()).await
+}
+
+pub(super) async fn matroska_sound(root: &std::path::Path, ffmpeg: &str, seconds: &str) -> Arc<Vec<u8>> {
+    let sound = ["sine=frequency=440:sample_rate=48000", "-t", seconds, "-c:a", "aac", "-b:a", "256k"];
+    matroska(&root.join("sound.mkv"), ffmpeg, &sound).await
+}
+
+async fn matroska(path: &std::path::Path, ffmpeg: &str, made_from: &[&str]) -> Arc<Vec<u8>> {
     let output = Command::new(ffmpeg)
         .kill_on_drop(true)
         .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
-        .args(["testsrc2=size=640x360:rate=25", "-t", seconds, "-c:v"])
-        .args(["libx264", "-threads", "2", "-preset", "ultrafast"])
-        .args(["-g", "25", "-live"])
-        .arg(if lists_its_length { "0" } else { "1" })
-        .arg(&path)
+        .args(made_from)
+        .arg(path)
         .output()
         .await
         .unwrap();

@@ -131,7 +131,7 @@ fn uri_kind(line: &str) -> Option<bool> {
     .find_map(|(tag, kind)| line.starts_with(tag).then_some(*kind))
 }
 // HLS attribute values may contain commas (notably CODECS and rendition names).
-fn attributes(mut text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn attributes(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if text.is_empty() {
             return None;
@@ -151,7 +151,7 @@ fn attributes(mut text: &str) -> impl Iterator<Item = &str> {
         Some(value)
     })
 }
-fn quoted_attribute<'a>(attribute: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn quoted_attribute<'a>(attribute: &'a str, key: &str) -> Option<&'a str> {
     attribute
         .strip_prefix(key)?
         .strip_prefix("=\"")?

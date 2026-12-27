@@ -31,6 +31,7 @@ pub(super) struct Source {
     pub(super) headers: String,
     pub(super) sanitizer: Option<Arc<sanitize::HlsSanitizer>>,
     pub(super) playlist: bool,
+    pub(super) sound_only: bool,
     pub(super) origin: f64,
     pub(super) position: f64,
     pub(super) duration: Option<f64>,
@@ -138,7 +139,7 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
     }
 }
 
-/// Reads the source from `at` on for a picture later than `past`.
+/// Reads the source from `at` on for a picture, or sound where there is none, later than `past`.
 async fn look(source: &Source, at: f64, past: f64, reader: Reader) -> Beyond {
     let mut cmd = Command::new(&reader.ffprobe);
     cmd.kill_on_drop(true)
@@ -154,7 +155,8 @@ async fn look(source: &Source, at: f64, past: f64, reader: Reader) -> Beyond {
         source.sanitizer.as_deref(),
         Reconnect::OnDemandBrief,
     );
-    cmd.args(["-select_streams", "V:0", "-read_intervals"])
+    let stream = if source.sound_only { "a:0" } else { "V:0" };
+    cmd.args(["-select_streams", stream, "-read_intervals"])
         .arg(format!("{:.3}%", source.origin + at))
         .args([
             "-show_entries",
@@ -238,6 +240,7 @@ impl PlaybackManager {
             headers: headers.to_owned(),
             sanitizer: None,
             playlist: probe.playlist(),
+            sound_only: probe.sound_only,
             origin: probe.start_time(),
             position,
             duration: None,
