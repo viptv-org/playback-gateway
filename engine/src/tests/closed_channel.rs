@@ -498,15 +498,20 @@ async fn seconds_of_a_real_recording(gone: std::ops::Range<usize>, down: [f64; 2
     })
     .await
     .expect("the recording ends");
-    let replay = std::fs::read_to_string(&ingest.playlist).unwrap();
+    let (mut seconds, mut length) = (0.0, 0.0);
+    for line in std::fs::read_to_string(&ingest.playlist).unwrap().lines() {
+        if let Some(listed) = line.strip_prefix("#EXTINF:") {
+            length = listed.trim_end_matches(',').parse::<f64>().unwrap();
+        } else if !line.starts_with('#') {
+            // A read that got nothing leaves an empty part.
+            let part = std::fs::metadata(ingest.playlist.with_file_name(line)).unwrap();
+            seconds += if part.len() > 0 { length } else { 0.0 };
+        }
+    }
     drop(ingest);
     manager.shutdown().await;
     server.abort();
-    let lengths = replay.lines().filter_map(|line| {
-        let length = line.strip_prefix("#EXTINF:")?;
-        length.trim_end_matches(',').parse::<f64>().ok()
-    });
-    lengths.sum()
+    seconds
 }
 
 #[cfg(unix)]
