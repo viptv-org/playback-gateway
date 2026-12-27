@@ -281,11 +281,11 @@ async fn a_recording_goes_past_parts_that_are_gone_and_ends() {
     };
     let in_the_middle =
         writes(&format!("{}; sleep 1", skips("1"))).replace("EXTINF:0.2", "EXTINF:2");
-    // FFmpeg lists an empty part when nothing is left to read.
     let at_the_end = format!(
-        "case \"$*\" in *-ss*) seconds=0 ;; *) seconds=1.4 ;; esac\n{}",
-        writes(&format!("{}; [ $seconds = 0 ] || sleep 1", skips("2 3")))
-            .replace("EXTINF:0.2,\\n%s\\n' ", "EXTINF:%s,\\n%s\\n' \"$seconds\" ")
+        "case \"$*\" in *-ss*) got= ;; *) got=fixture ;; esac\n{}",
+        writes(&format!("{}; [ -z \"$got\" ] || sleep 1", skips("2 3")))
+            .replace("EXTINF:0.2", "EXTINF:1.4")
+            .replace("printf fixture", "printf \"$got\"")
     );
     let recording = |encoder, runs| {
         let limit = Duration::from_secs(30);

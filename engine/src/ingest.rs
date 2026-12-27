@@ -502,7 +502,7 @@ struct ReplayProgress {
     longest_seconds: f64,
 }
 impl ReplayProgress {
-    fn apply(&mut self, playlist: &str) -> bool {
+    fn apply(&mut self, playlist: &str, dir: &std::path::Path) -> bool {
         let mut duration = 0.0;
         let mut advanced = false;
         for line in playlist.lines() {
@@ -521,9 +521,13 @@ impl ReplayProgress {
                 if let Some(number) = number.filter(|n| self.newest.is_none_or(|newest| *n > newest)) {
                     self.newest = Some(number);
                     self.segments += 1;
+                    // When FFmpeg gets nothing at all it lists an empty part with
+                    // the length of the one before.
+                    if std::fs::metadata(dir.join(line)).is_ok_and(|part| part.len() == 0) {
+                        duration = 0.0;
+                    }
                     self.produced_seconds += duration;
                     self.longest_seconds = self.longest_seconds.max(duration);
-                    // FFmpeg also lists a part when it got nothing at all.
                     advanced |= duration > 0.0;
                 }
                 duration = 0.0;
@@ -1040,7 +1044,7 @@ impl PlaybackManager {
                 // Before the playlist: an encoder lists its last segment as it exits.
                 let status = session.child.as_mut().map(|child| child.try_wait());
                 if let Ok(text) = tokio::fs::read_to_string(&command.playlist).await {
-                    if progress.apply(&text) {
+                    if progress.apply(&text, &session.dir) {
                         last_progress = Instant::now();
                         attempts = 0;
                         had = None;
@@ -1379,7 +1383,7 @@ impl PlaybackManager {
                         return None;
                     }
                     if let Ok(text) = tokio::fs::read_to_string(&playlist).await {
-                        progress.apply(&text);
+                        progress.apply(&text, &dir);
                     }
                     if playback_ready(&dir, None).await {
                         return Some(true);
@@ -1694,7 +1698,7 @@ impl PlaybackManager {
                     return false;
                 }
                 if let Ok(text) = tokio::fs::read_to_string(&playlist).await {
-                    progress.apply(&text);
+                    progress.apply(&text, &dir);
                 }
                 let ready = match kind {
                     ReplayKind::Ts => playback_ready(&dir, None).await,
@@ -1996,12 +2000,16 @@ mod tests {
 
     #[test]
     fn replay_progress_counts_each_generated_segment_once_across_window_slides() {
+        let dir = tempfile::tempdir().unwrap();
         let mut progress = ReplayProgress::default();
-        assert!(progress.apply("#EXTM3U\n#EXTINF:2.000000,\nsegment-000000000.ts\n#EXTINF:4.5,\nsegment-000000001.ts\n"));
-        assert!(!progress.apply("#EXTM3U\n#EXTINF:2.000000,\nsegment-000000000.ts\n#EXTINF:4.5,\nsegment-000000001.ts\n"));
-        assert!(progress.apply("#EXTM3U\n#EXTINF:4.5,\nsegment-000000001.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nsegment-000000002.mkv\n"));
-        assert!(!progress.apply("#EXTM3U\n#EXTINF:2,\n../segment-000000009.ts\n"));
-        assert_eq!(progress.segments, 3);
+        let mut apply = |playlist| progress.apply(playlist, dir.path());
+        assert!(apply("#EXTM3U\n#EXTINF:2.000000,\nsegment-000000000.ts\n#EXTINF:4.5,\nsegment-000000001.ts\n"));
+        assert!(!apply("#EXTM3U\n#EXTINF:2.000000,\nsegment-000000000.ts\n#EXTINF:4.5,\nsegment-000000001.ts\n"));
+        assert!(apply("#EXTM3U\n#EXTINF:4.5,\nsegment-000000001.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nsegment-000000002.mkv\n"));
+        assert!(!apply("#EXTM3U\n#EXTINF:2,\n../segment-000000009.ts\n"));
+        std::fs::write(dir.path().join("segment-000000003.ts"), "").unwrap();
+        assert!(!apply("#EXTM3U\n#EXTINF:2,\nsegment-000000003.ts\n"));
+        assert_eq!(progress.segments, 4);
         assert_eq!(progress.produced_seconds, 8.5);
         assert_eq!(progress.cadence(), Duration::from_millis(4500));
     }
