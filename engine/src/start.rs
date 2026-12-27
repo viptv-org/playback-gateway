@@ -542,12 +542,13 @@ impl PlaybackManager {
                 .map(|t| t.title.clone())
                 .unwrap_or_default(),
         });
-        let probe = if live {
-            probe.clone()
+        let cached_probe = if live {
+            cached_probe
         } else {
-            self.facts_at(position, &probe, validated.as_str(), &header_block, scope.as_deref(), &permits)
+            self.facts_at(position, &cached_probe, validated.as_str(), &header_block, scope.as_deref(), &permits)
                 .await?
         };
+        let probe = cached_probe.for_output();
         if progressive_request {
             let Some(container) =
                 progressive::container(&probe, &caps, selected_input, &selection, live)

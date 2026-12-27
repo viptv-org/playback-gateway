@@ -306,6 +306,21 @@ async fn a_length_known_to_be_wrong_is_not_told_again() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_corrected_length_keeps_the_text_beside_sound() {
+    let facts = SOUND_FACTS.replace(
+        r#""channels":2}"#,
+        r#""channels":2},{"index":1,"codec_type":"subtitle","codec_name":"subrip"}"#,
+    );
+    let mut job =
+        Job::scripted_from(&facts, Some(10), 5, FINISH, "printf 'packet|pts_time=30.0\\n'").await;
+    assert_eq!(job.reopen(25.0).await, Ok(0.0));
+    let cached = job.manager.cached_probe_hit(&job.url, "", false, None).await.unwrap();
+    assert_eq!((cached.duration(), cached.streams.len()), (None, 2));
+    job.manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_playlist_that_lists_all_its_parts_is_believed() {
     let mut job = Job::scripted(Some(10), 5, FINISH, "printf 'packet|pts_time=30.0\\n'").await;
     let probe = job.root.path().join("probe");
