@@ -999,14 +999,14 @@ impl Sessions {
         }
         Ok(viewer.view.job_id.clone())
     }
-    /// Mark all viewers failed immediately, but keep capacity reserved until
-    /// the worker has stopped and calls finish_stop. Returns true once only.
     /// Its viewers play what was made before the cut; nobody else joins it.
     pub fn source_cut(&mut self, id: &str) {
         if let Some(job) = self.jobs.get_mut(id) {
             job.source_cut = true;
         }
     }
+    /// Mark all viewers failed immediately, but keep capacity reserved until
+    /// the worker has stopped and calls finish_stop. Returns true once only.
     pub fn fail(&mut self, id: &str, failure: Failure, now: u64) -> bool {
         let Some(job) = self.jobs.get_mut(id) else {
             return false;
