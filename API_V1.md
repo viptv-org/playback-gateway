@@ -391,6 +391,11 @@ viewer joins the job, and once its viewers have played it out the session fails
 with `source_unavailable`. A new session for the same source starts a new job at
 the requested place.
 
+A start at or past the listed length is looked up in the source before it is
+refused. If the source goes on there, the session starts and its delivery says
+`"duration": 0`, which means unknown. So do later ones while the gateway still
+remembers what it read about that source.
+
 Startup timeout is `504`. Worker
 and source preparation failures currently use safe generic `502` codes. More
 specific upstream failure classification remains an acceptance item.

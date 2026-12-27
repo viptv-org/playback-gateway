@@ -539,13 +539,12 @@ impl PlaybackManager {
                 .map(|t| t.title.clone())
                 .unwrap_or_default(),
         });
-        if !live
-            && probe
-                .duration()
-                .is_some_and(|duration| position >= duration)
-        {
-            return Err("Playback position is past the end of this source".into());
-        }
+        let probe = if live {
+            probe.clone()
+        } else {
+            self.facts_at(position, &probe, validated.as_str(), &header_block, scope.as_deref(), &permits)
+                .await?
+        };
         if progressive_request {
             let Some(container) =
                 progressive::container(&probe, &caps, selected_input, &selection, live)
@@ -818,12 +817,6 @@ impl PlaybackManager {
         let automatic_deinterlace = probe.frame_interlace_detection_needed();
         let deinterlace_needed = interlaced || automatic_deinterlace;
         let duration = if live { None } else { probe.duration() };
-        if duration.is_some_and(|duration| position >= duration) {
-            if audio_only {
-                return Ok(PreparedPlayback::unsupported("Playback position is past the end of this source"));
-            }
-            return Err("Playback position is past the end of this source".into());
-        }
         // Sharing replaces original HLS transport, not the native decoder gate.
         // Preserve previously compatible native HEVC instead of forcing H264.
         let native_hevc_copy = shared_scope.is_some()

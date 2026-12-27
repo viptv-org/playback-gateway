@@ -1,7 +1,8 @@
 //! Whether an on-demand job read its source to the end. FFmpeg exits
 //! successfully for a source that broke off as well as for a finished one, so a
 //! job that stops short of the listed length is only finished once reading the
-//! source again shows nothing beyond the place it reached.
+//! source again shows nothing beyond the place it reached. A start at or past
+//! the listed length is looked up the same way before it is refused.
 use super::*;
 use std::sync::OnceLock;
 use tokio::io::AsyncBufReadExt;
@@ -15,6 +16,13 @@ const PLAYER_BUFFER: Duration = Duration::from_secs(60);
 pub(super) enum End {
     Reached,
     Cut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beyond {
+    More,
+    Nothing,
+    Unsure,
 }
 
 #[derive(Clone)]
@@ -124,6 +132,14 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
     let ahead = source
         .duration
         .map_or(SHORT_SECONDS, |duration| (duration - reached) / 2.0);
+    match look(source, reached + ahead, reached + SHORT_SECONDS / 2.0, reader).await {
+        Beyond::Nothing => End::Reached,
+        Beyond::More | Beyond::Unsure => End::Cut,
+    }
+}
+
+/// Reads the source from `at` on for a picture later than `past`.
+async fn look(source: &Source, at: f64, past: f64, reader: Reader) -> Beyond {
     let mut cmd = Command::new(&reader.ffprobe);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -139,7 +155,7 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
         Reconnect::OnDemandBrief,
     );
     cmd.args(["-select_streams", "V:0", "-read_intervals"])
-        .arg(format!("{:.3}%", source.origin + reached + ahead))
+        .arg(format!("{:.3}%", source.origin + at))
         .args([
             "-show_entries",
             "packet=pts_time,dts_time:format=size",
@@ -149,7 +165,7 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
             &input,
         ]);
     let Ok(child) = cmd.spawn() else {
-        return End::Cut;
+        return Beyond::Unsure;
     };
     let mut owned = ProbeChild {
         child: Some(child),
@@ -157,43 +173,107 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
         cleanup_tasks: reader.cleanup_tasks,
         upstream: Some(reader.upstreams.open(&source.url, "end_probe")),
     };
-    let end = timeout(REREAD_LIMIT, read_on(source, reached, &mut owned))
+    let beyond = timeout(REREAD_LIMIT, read_on(source, past, &mut owned))
         .await
         .ok()
         .flatten();
     owned.reap().await;
-    end.unwrap_or(End::Cut)
+    beyond.unwrap_or(Beyond::Unsure)
 }
 
-/// `Some(Reached)` only after an undisturbed read with nothing beyond `reached`.
-async fn read_on(source: &Source, reached: f64, owned: &mut ProbeChild) -> Option<End> {
+/// `Nothing` only after an undisturbed read to the end.
+async fn read_on(source: &Source, past: f64, owned: &mut ProbeChild) -> Option<Beyond> {
     let child = owned.child.as_mut()?;
     let mut lines = tokio::io::BufReader::new(child.stdout.take()?).lines();
     let stderr = child.stderr.take()?;
     let packets = async {
         let (mut sized, mut timed, mut untimed) = (false, false, false);
-        while let Some(line) = lines.next_line().await.ok()? {
+        while let Some(line) = lines.next_line().await.map_err(|_| Beyond::Unsure)? {
             let number = |name: &str| {
                 line.split('|')
                     .find_map(|field| field.strip_prefix(name)?.parse::<f64>().ok())
             };
             let time = number("pts_time=").or_else(|| number("dts_time="));
-            if time.is_some_and(|time| time - source.origin > reached + SHORT_SECONDS / 2.0) {
-                return None;
+            if time.is_some_and(|time| time - source.origin > past) {
+                return Err(Beyond::More);
             }
             timed |= time.is_some();
             untimed |= line.starts_with("packet|") && time.is_none();
             sized |= number("size=").is_some();
         }
-        (timed || !untimed).then_some(sized)
+        (timed || !untimed).then_some(sized).ok_or(Beyond::Unsure)
     };
-    let (sized, errors) = tokio::try_join!(
-        async { packets.await.ok_or(()) },
-        async { probe_output(stderr, 64 * 1024).await.map_err(|_| ()) },
-    )
-    .ok()?;
+    let errors = async {
+        probe_output(stderr, 64 * 1024)
+            .await
+            .map_err(|_| Beyond::Unsure)
+    };
+    let (sized, errors) = match tokio::try_join!(packets, errors) {
+        Ok(read) => read,
+        Err(beyond) => return Some(beyond),
+    };
     (child.wait().await.ok()?.success()
         && (sized || source.playlist)
         && !failure::network_trouble(&errors))
-    .then_some(End::Reached)
+    .then_some(Beyond::Nothing)
+}
+
+impl PlaybackManager {
+    /// The facts a start at `position` goes by. A film that goes on past its
+    /// listed length has no known length.
+    pub(super) async fn facts_at(
+        &self,
+        position: f64,
+        probe: &Arc<Probe>,
+        url: &str,
+        headers: &str,
+        scope: Option<&str>,
+        permits: &Arc<InputPermits>,
+    ) -> Result<Arc<Probe>, String> {
+        if probe.duration().is_none_or(|duration| position < duration) {
+            return Ok(probe.clone());
+        }
+        let source = Source {
+            url: url.to_owned(),
+            headers: headers.to_owned(),
+            sanitizer: None,
+            playlist: probe.playlist(),
+            origin: probe.start_time(),
+            position,
+            duration: None,
+        };
+        let beyond = if source.playlist {
+            Beyond::Nothing
+        } else {
+            look(&source, position, position, self.source_reader(permits)).await
+        };
+        tracing::info!(
+            position,
+            listed = probe.duration(),
+            beyond = ?beyond,
+            "On-demand start at or past the listed length"
+        );
+        match beyond {
+            Beyond::Nothing => Err(MSG_PAST_THE_END.to_owned()),
+            Beyond::Unsure => {
+                Err("Could not inspect source video safely; try another stream".to_owned())
+            }
+            Beyond::More => {
+                let mut facts = Probe::clone(probe);
+                facts.format["duration"] = serde_json::Value::Null;
+                let facts = Arc::new(facts);
+                self.store_probe_cache(url, headers, false, scope, facts.clone())
+                    .await;
+                Ok(facts)
+            }
+        }
+    }
+    pub(super) fn source_reader(&self, permits: &Arc<InputPermits>) -> Reader {
+        Reader {
+            ffprobe: self.config.ffprobe.clone(),
+            permits: permits.clone(),
+            cleanup_tasks: self.cleanup_tasks.clone(),
+            upstreams: self.upstreams.clone(),
+        }
+    }
 }

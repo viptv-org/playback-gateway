@@ -545,12 +545,7 @@ impl PlaybackManager {
         end.settle(
             seconds,
             trouble,
-            || source_end::Reader {
-                ffprobe: self.config.ffprobe.clone(),
-                permits: session.permits.clone(),
-                cleanup_tasks: self.cleanup_tasks.clone(),
-                upstreams: self.upstreams.clone(),
-            },
+            || self.source_reader(&session.permits),
             move |end| {
                 if let Some(stream) = stream {
                     stream.complete(end == source_end::End::Reached);

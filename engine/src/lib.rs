@@ -148,6 +148,8 @@ use uuid::Uuid;
 #[cfg(feature = "media")]
 pub const MSG_PLAYBACK_CAPACITY: &str = "Playback capacity reached";
 #[cfg(feature = "media")]
+pub const MSG_PAST_THE_END: &str = "Playback position is past the end of this source";
+#[cfg(feature = "media")]
 pub const MSG_INGEST_CAPACITY: &str = "Live ingest capacity reached";
 /// Copied-HLS GOP growth message that controls wire behavior: the control plane
 /// maps it to HTTP 406 so clients escalate seamlessly to compatible delivery
