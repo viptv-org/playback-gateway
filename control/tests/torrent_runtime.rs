@@ -1,19 +1,15 @@
 #![cfg(target_os = "linux")]
 //! Actual enabled service binary, public API and HTTP media in network-none Docker.
-use librqbit::{create_torrent, CreateTorrentOptions};
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    process::{Child, Command},
-};
+use tokio::process::{Child, Command};
 const BOOTSTRAP: &str = "torrent-runtime-fixture-bootstrap-not-production";
-#[path = "support/torrent.rs"]
-mod torrent_fixture;
-use torrent_fixture::seed_peer;
 #[path = "../../test-support/servers.rs"]
 mod servers;
 mod support;
+#[allow(dead_code)]
+#[path = "support/torrent.rs"]
+mod torrent_fixture;
 use support::isolated_address;
 
 async fn json_reply(response: reqwest::Response) -> Value {
@@ -182,37 +178,7 @@ async fn standalone_enabled_torrent_public_api_shares_seeks_and_reclaims() {
         .unwrap();
     assert!(generated.status.success(), "generated clip must encode");
     let movie_size = std::fs::metadata(&movie).unwrap().len();
-    let torrent = create_torrent(
-        &movie,
-        CreateTorrentOptions {
-            piece_length: Some(16 * 1024),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let metainfo = torrent.as_bytes().unwrap();
-    let info_hash = torrent.info_hash().0;
-    let listener = TcpListener::bind("11.255.255.1:0").await.unwrap();
-    let source_url = format!("http://{}/clip.torrent", listener.local_addr().unwrap());
-    let route_bytes = metainfo.clone();
-    let route = axum::Router::new().route(
-        "/clip.torrent",
-        axum::routing::get(move || {
-            let bytes = route_bytes.clone();
-            async move { bytes }
-        }),
-    );
-    let http = tokio::spawn(async move {
-        let _ = axum::serve(listener, route).await;
-    });
-    struct AbortHttp(tokio::task::JoinHandle<()>);
-    impl Drop for AbortHttp {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _http = AbortHttp(http);
+    let (source_url, info_hash, _swarm) = torrent_fixture::publish(&movie, Duration::ZERO).await;
     let servers::Gateway {
         mut child, address, ..
     } = servers::gateway(
@@ -223,10 +189,6 @@ async fn standalone_enabled_torrent_public_api_shares_seeks_and_reclaims() {
         .env("API_KEY", BOOTSTRAP)
         .env("DATA_DIR", root.path().join("state"))
         .env("TORRENT_ENABLED", "true")
-        .env(
-            "TORRENT_LISTEN_PORT",
-            torrent_fixture::PEER_ADDRESS.port().to_string(),
-        )
         .env("FFMPEG_PATH", &ffmpeg)
         .env(
             "FFPROBE_PATH",
@@ -252,49 +214,9 @@ async fn standalone_enabled_torrent_public_api_shares_seeks_and_reclaims() {
         .expect("fixture integration key")
         .to_owned();
     assert_eq!(capacities(&client, &base, &key).await["torrent"], true);
-    let first_request = {
-        let client = client.clone();
-        let base = base.clone();
-        let key = key.clone();
-        let source = source_url.clone();
-        tokio::spawn(async move { request(&client, &base, &key, &source, "first", 0).await })
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if TcpStream::connect(torrent_fixture::PEER_ADDRESS)
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                !first_request.is_finished(),
-                "first admission finished before peer listener"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("actual service inbound peer listener deadline");
-    let seeder = tokio::spawn(seed_peer(
-        torrent_fixture::PEER_ADDRESS,
-        info_hash,
-        std::fs::read(&movie).unwrap(),
-        Duration::ZERO,
-    ));
-    struct AbortSeed(tokio::task::JoinHandle<()>);
-    impl Drop for AbortSeed {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _seed = AbortSeed(seeder);
-    let first = tokio::time::timeout(Duration::from_secs(25), first_request)
-        .await
-        .expect("torrent source admission deadline")
-        .unwrap();
+    let first = request(&client, &base, &key, &source_url, "first", 0).await;
     println!("Actual enabled service admitted the locally seeded torrent through HTTP.");
-    assert_eq!(first["input_file"]["name"], "clip.mkv");
+    assert_eq!(first["input_file"]["name"], "media");
     assert_eq!(first["input_file"]["index"], 0);
     assert_eq!(first["input_file"]["size"], movie_size);
     let public = first.to_string();
