@@ -2,6 +2,8 @@
 //! again from its first part, so only a part it did not list before shows that
 //! the channel goes on.
 use super::*;
+use std::collections::BTreeSet;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const LOOK_LIMIT: Duration = Duration::from_secs(5);
 /// Lands inside a part instead of on the edge to the one before it.
@@ -13,6 +15,9 @@ const LISTED_LENGTH_SLACK: f64 = 0.02;
 /// How far a closed playlist is read ahead of its own pace. Read as fast as it
 /// comes, it would leave the replay before an output has got to it.
 const READ_AHEAD_SECONDS: &str = "10";
+/// A longer jump in a closed playlist is a part that FFmpeg could not get. Left
+/// in the clock, reading at its own pace would wait for as long.
+const JUMP_SECONDS: &str = "3";
 
 /// Where a channel is read from.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,7 +37,8 @@ impl Start {
                 cmd.arg("-live_start_index").arg(index.to_string());
             }
             Self::Closed { from, .. } => {
-                cmd.args(["-readrate", "1", "-readrate_initial_burst"])
+                cmd.args(["-dts_delta_threshold", JUMP_SECONDS])
+                    .args(["-readrate", "1", "-readrate_initial_burst"])
                     .arg(READ_AHEAD_SECONDS);
                 if *from > 0.0 {
                     let inside = from + PART_MARGIN_SECONDS;
@@ -48,25 +54,87 @@ impl Start {
             _ => None,
         }
     }
-    /// Where a closed playlist goes on whose reader stopped after `read` seconds,
-    /// or `None` at its end. FFmpeg skips every part it cannot get, so it also
-    /// stops without an error when the source was gone for a while.
-    pub(super) fn after(&self, read: f64, without_error: bool) -> Option<Self> {
+    /// Where a closed playlist goes on whose reader stopped after `read` seconds
+    /// and `skipped` these parts, or `None` at its end. FFmpeg skips every part it
+    /// cannot get, so it also stops without an error when the source is gone.
+    /// What it skipped before its last part is gone for good, the rest may not be.
+    pub(super) fn after(
+        &self,
+        read: f64,
+        skipped: &BTreeSet<u64>,
+        without_error: bool,
+    ) -> Option<Self> {
         let Self::Closed { listing, from } = self else {
             return None;
         };
-        let reached = from + read;
-        let longest = listing.seconds.iter().copied().fold(0.0, f64::max);
+        let parts = listing.parts_from(*from);
+        let got = |part: &&Part| !skipped.contains(&part.number);
+        let at_end = parts.iter().rev().take_while(|part| !got(part)).last();
         let whole: f64 = listing.seconds.iter().sum();
+        let longest = listing.seconds.iter().copied().fold(0.0, f64::max);
         let rounding = (longest - PART_SLACK_SECONDS).max(whole * LISTED_LENGTH_SLACK);
-        if without_error && read > 0.0 && whole - reached < rounding {
-            return None;
-        }
+        let there: f64 = parts.iter().filter(got).map(|part| part.seconds).sum();
+        let goes_on = if without_error && read > 0.0 && there - read < rounding {
+            at_end
+        } else {
+            left_off(&parts, read, got)
+        };
         Some(Self::Closed {
-            from: listing.part_at(reached)?,
+            from: goes_on?.begins,
             listing: listing.clone(),
         })
     }
+}
+
+struct Part {
+    number: u64,
+    begins: f64,
+    seconds: f64,
+}
+
+/// The first part that is not whole after `read` seconds, or the ones that were
+/// skipped right before it.
+fn left_off<'a>(
+    parts: &'a [Part],
+    mut read: f64,
+    got: impl Fn(&&Part) -> bool,
+) -> Option<&'a Part> {
+    let mut skipped = None;
+    for part in parts {
+        if !got(&part) {
+            skipped = skipped.or(Some(part));
+        } else if read + PART_SLACK_SECONDS >= part.seconds {
+            read -= part.seconds;
+            skipped = None;
+        } else if read > PART_SLACK_SECONDS {
+            return Some(part);
+        } else {
+            return skipped.or(Some(part));
+        }
+    }
+    skipped
+}
+
+/// The number of a part that FFmpeg says it could not get.
+fn skipped_part(line: &str) -> Option<u64> {
+    let (_, rest) = line.split_once("] Segment ")?;
+    let (number, rest) = rest.split_once(" of playlist ")?;
+    rest.contains("failed too many times, skipping")
+        .then(|| number.parse().ok())?
+}
+
+/// Reads what FFmpeg says until it stops, and keeps the parts it could not get.
+pub(super) fn skipped_parts(
+    stderr: tokio::process::ChildStderr,
+) -> tokio::task::JoinHandle<BTreeSet<u64>> {
+    tokio::spawn(async move {
+        let mut skipped = BTreeSet::new();
+        let mut lines = BufReader::new(stderr).split(b'\n');
+        while let Ok(Some(line)) = lines.next_segment().await {
+            skipped.extend(skipped_part(&String::from_utf8_lossy(&line)));
+        }
+        skipped
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,17 +168,21 @@ impl Listing {
     fn next(&self) -> u64 {
         self.first.saturating_add(self.seconds.len() as u64)
     }
-    /// After how many seconds the part begins that a read to `reached` left off.
-    fn part_at(&self, reached: f64) -> Option<f64> {
+    /// The parts that a read from these seconds gets.
+    fn parts_from(&self, from: f64) -> Vec<Part> {
         let mut begins = 0.0;
-        for seconds in &self.seconds {
-            let ends = begins + seconds;
-            if ends > reached + PART_SLACK_SECONDS {
-                return Some(begins);
-            }
-            begins = ends;
-        }
-        None
+        let parts = (self.first..).zip(&self.seconds).map(|(number, &seconds)| {
+            let part = Part {
+                number,
+                begins,
+                seconds,
+            };
+            begins += seconds;
+            part
+        });
+        parts
+            .filter(|part| part.begins + PART_MARGIN_SECONDS > from)
+            .collect()
     }
     fn start(&self) -> Start {
         if self.closed {
@@ -205,30 +277,55 @@ mod tests {
     }
 
     #[test]
+    fn only_a_part_that_was_given_up_counts_as_skipped() {
+        let said = "[in#0/hls @ 0x5e88] Segment 41 of playlist 0 failed too many times, skipping";
+        assert_eq!(skipped_part(said), Some(41));
+        for said in [
+            "[in#0/hls @ 0x5e88] Failed to open segment 41 of playlist 0",
+            "[http @ 0x5e88] HTTP error 404 Not Found",
+            "[hls @ 0x5e88] Opening '/replay/segment-000000041.ts.tmp' for writing",
+            "",
+        ] {
+            assert_eq!(skipped_part(said), None, "{said}");
+        }
+    }
+
+    #[test]
     fn a_closed_playlist_goes_on_at_the_part_that_a_read_left_off() {
         let start = |from| Start::Closed {
             listing: listing(100, 10, true),
             from,
         };
-        for (from, read, without_error, goes_on) in [
-            (0.0, 0.0, true, Some(0.0)),
-            (0.0, 5.9, true, Some(6.0)),
-            (0.0, 7.0, false, Some(6.0)),
-            (6.0, 4.0, false, Some(10.0)),
-            (0.0, 18.0, true, Some(18.0)),
-            (0.0, 18.7, true, None),
-            (0.0, 18.7, false, Some(18.0)),
-            (18.0, 0.0, true, Some(18.0)),
-            (6.0, 13.9, true, None),
-            (6.0, 13.9, false, None),
+        let no: &[u64] = &[];
+        for (from, read, skipped, without_error, goes_on) in [
+            (0.0, 0.0, no, true, Some(0.0)),
+            (0.0, 5.9, no, true, Some(6.0)),
+            (0.0, 7.0, no, false, Some(6.0)),
+            (6.0, 4.0, no, false, Some(10.0)),
+            (0.0, 18.0, no, true, Some(18.0)),
+            (0.0, 18.7, no, true, None),
+            (0.0, 18.7, no, false, Some(18.0)),
+            (18.0, 0.0, no, true, Some(18.0)),
+            (6.0, 13.9, no, true, None),
+            (6.0, 13.9, no, false, None),
+            (0.0, 10.0, &[105, 106, 107, 108, 109], true, Some(10.0)),
+            (0.0, 14.0, &[103, 104, 105], true, None),
+            (0.0, 12.0, &[103, 104, 108, 109], true, Some(16.0)),
+            (0.0, 10.0, &[103, 104, 105], false, Some(16.0)),
+            (0.0, 11.0, &[103, 104, 105], false, Some(16.0)),
+            (0.0, 6.0, &[103, 104, 105], false, Some(6.0)),
+            (10.0, 0.0, &[105, 106, 107, 108, 109], true, Some(10.0)),
+            (18.0, 0.0, &[109], true, Some(18.0)),
+            (6.0, 14.0, &[100, 101], true, None),
         ] {
+            let skipped = skipped.iter().copied().collect();
             assert_eq!(
-                start(from).after(read, without_error),
+                start(from).after(read, &skipped, without_error),
                 goes_on.map(start),
-                "{from} {read} {without_error}"
+                "{from} {read} {skipped:?} {without_error}"
             );
         }
-        assert_eq!(Start::Usual.after(4.0, false), None);
+        assert_eq!(Start::Usual.after(4.0, &BTreeSet::new(), false), None);
     }
 
     #[test]

@@ -232,7 +232,7 @@ async fn an_open_channel_that_stops_moving_is_read_again_as_it_is() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_recording_is_read_at_its_own_pace_and_goes_on_where_its_source_broke_off() {
-    const PACE: &str = "-readrate 1 -readrate_initial_burst 10";
+    const PACE: &str = "-dts_delta_threshold 3 -readrate 1 -readrate_initial_burst 10";
     let reads = |then: &str| writes(then).replace("EXTINF:0.2", "EXTINF:1.4");
     let (skips, fails, hangs) = (
         reads("sleep 1"),
@@ -268,6 +268,40 @@ async fn a_recording_is_read_at_its_own_pace_and_goes_on_where_its_source_broke_
     }
     assert_eq!(fails.looks.len(), 1);
     assert_eq!(skips.looks.len(), 6);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recording_goes_past_parts_that_are_gone_and_ends() {
+    let skips = |parts: &str| {
+        format!(
+            "for n in {parts}; do echo \"[in#0/hls @ 0x5] Segment $n of playlist 0 \
+             failed too many times, skipping\" >&2; done"
+        )
+    };
+    let in_the_middle =
+        writes(&format!("{}; sleep 1", skips("1"))).replace("EXTINF:0.2", "EXTINF:2");
+    // FFmpeg lists an empty part when nothing is left to read.
+    let at_the_end = format!(
+        "case \"$*\" in *-ss*) seconds=0 ;; *) seconds=1.4 ;; esac\n{}",
+        writes(&format!("{}; [ $seconds = 0 ] || sleep 1", skips("2 3")))
+            .replace("EXTINF:0.2,\\n%s\\n' ", "EXTINF:%s,\\n%s\\n' \"$seconds\" ")
+    );
+    let recording = |encoder, runs| {
+        let limit = Duration::from_secs(30);
+        watch(hls(Some(8.0)), encoder, runs, limit, |_| {
+            listing(0, 4, true)
+        })
+    };
+    let (in_the_middle, at_the_end) =
+        tokio::join!(recording(&in_the_middle, 2), recording(&at_the_end, 9));
+    assert!(!in_the_middle.running && !at_the_end.running);
+    assert_eq!(in_the_middle.runs.len(), 1, "{:?}", in_the_middle.runs);
+    assert_eq!(at_the_end.runs.len(), 6, "{:?}", at_the_end.runs);
+    for run in &at_the_end.runs[1..] {
+        assert!(run.contains("-ss 4.100 -i "), "{run}");
+        assert!(run.contains("-output_ts_offset 4.300000"), "{run}");
+    }
 }
 
 #[cfg(unix)]
@@ -400,31 +434,24 @@ async fn real_parts(root: &std::path::Path) -> Arc<PlaybackManager> {
     })
 }
 
-fn every_part() -> Vec<String> {
-    (0..10).map(|number| format!("part{number}.ts")).collect()
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
-async fn a_real_recording_whose_source_is_gone_for_a_while_is_read_once_for_all_viewers() {
+/// How many seconds the replay of a recording has at its end. It is ten parts
+/// long, `gone` ones are missing, and between these seconds it has no source.
+async fn seconds_of_a_real_recording(gone: std::ops::Range<usize>, down: [f64; 2]) -> f64 {
     let root = tempfile::tempdir().unwrap();
     let manager = real_parts(root.path()).await;
-    // Longer than FFmpeg tries again before it skips every part that is left.
-    let began = Instant::now();
-    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let (parts, asks) = (root.path().to_owned(), asked.clone());
+    let (parts, began) = (root.path().to_owned(), Instant::now());
     let app = Router::new().route(
         "/:file",
         get(move |Path(file): Path<String>| {
-            let answer: Response = if (4.0..10.0).contains(&began.elapsed().as_secs_f64()) {
+            let at = began.elapsed().as_secs_f64();
+            let answer: Response = if down[0] <= at && at < down[1] {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             } else if file == "recording.m3u8" {
                 listing(0, 10, true).into_response()
+            } else if gone.clone().any(|part| file == format!("part{part}.ts")) {
+                StatusCode::NOT_FOUND.into_response()
             } else {
-                let part = std::fs::read(parts.join(&file)).unwrap();
-                asks.lock().unwrap().push(file);
-                part.into_response()
+                std::fs::read(parts.join(&file)).unwrap().into_response()
             };
             async move { answer }
         }),
@@ -455,10 +482,37 @@ async fn a_real_recording_whose_source_is_gone_for_a_while_is_read_once_for_all_
     })
     .await
     .expect("the recording ends");
-    assert_eq!(*asked.lock().unwrap(), every_part());
+    let replay = std::fs::read_to_string(&ingest.playlist).unwrap();
     drop(ingest);
     manager.shutdown().await;
     server.abort();
+    let lengths = replay.lines().filter_map(|line| {
+        let length = line.strip_prefix("#EXTINF:")?;
+        length.trim_end_matches(',').parse::<f64>().ok()
+    });
+    lengths.sum()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
+async fn a_real_recording_is_read_once_to_its_end_whatever_its_source_loses() {
+    const NEVER: [f64; 2] = [0.0; 2];
+    let (whole, down, in_the_middle, at_the_end) = tokio::join!(
+        seconds_of_a_real_recording(0..0, NEVER),
+        // Longer than FFmpeg tries again before it skips every part that is left.
+        seconds_of_a_real_recording(0..0, [4.0, 10.0]),
+        seconds_of_a_real_recording(4..7, NEVER),
+        seconds_of_a_real_recording(7..10, NEVER),
+    );
+    for (seconds, expected) in [
+        (whole, 20.0),
+        (down, 20.0),
+        (in_the_middle, 14.0),
+        (at_the_end, 14.0),
+    ] {
+        assert!((seconds - expected).abs() < 0.3, "{seconds} of {expected}");
+    }
 }
 
 #[cfg(unix)]
@@ -519,7 +573,8 @@ async fn a_real_channel_that_closes_and_opens_again_shows_every_part_once() {
     })
     .await
     .expect("the channel is given up");
-    assert_eq!(*asked.lock().unwrap(), every_part());
+    let every_part: Vec<_> = (0..10).map(|number| format!("part{number}.ts")).collect();
+    assert_eq!(*asked.lock().unwrap(), every_part);
     manager.shutdown().await;
     server.abort();
 }

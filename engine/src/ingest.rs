@@ -200,21 +200,16 @@ impl IngestCommand {
         capture_stderr: bool,
     ) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);
+        let (says, stderr) = match (capture_stderr, start.listing()) {
+            (true, _) => ("info", Stdio::piped()),
+            (false, Some(_)) => ("warning", Stdio::piped()),
+            (false, None) => ("error", Stdio::null()),
+        };
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(if capture_stderr {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            if capture_stderr { "info" } else { "error" },
-            "-nostdin",
-            "-y",
-        ]);
+            .stderr(stderr);
+        cmd.args(["-hide_banner", "-loglevel", says, "-nostdin", "-y"]);
         if self.copyts {
             cmd.arg("-copyts");
         }
@@ -528,7 +523,8 @@ impl ReplayProgress {
                     self.segments += 1;
                     self.produced_seconds += duration;
                     self.longest_seconds = self.longest_seconds.max(duration);
-                    advanced = true;
+                    // FFmpeg also lists a part when it got nothing at all.
+                    advanced |= duration > 0.0;
                 }
                 duration = 0.0;
             }
@@ -770,6 +766,12 @@ fn ingest_key(scope: &str, source: &str, headers: &str) -> [u8; 32] {
     digest.finalize().into()
 }
 
+type SkippedParts = tokio::task::JoinHandle<std::collections::BTreeSet<u64>>;
+
+fn skipped_parts(child: &mut tokio::process::Child) -> Option<SkippedParts> {
+    child.stderr.take().map(channel_end::skipped_parts)
+}
+
 struct FinishIngest {
     key: [u8; 32],
     dir: PathBuf,
@@ -781,6 +783,7 @@ struct FinishIngest {
     initial_segments: BTreeMap<u32, u32>,
     command: IngestCommand,
     start: channel_end::Start,
+    skipped: Option<SkippedParts>,
     progress: ReplayProgress,
     session: Session,
     terminated: Arc<std::sync::atomic::AtomicBool>,
@@ -976,6 +979,7 @@ impl PlaybackManager {
             initial_segments,
             command,
             mut start,
+            mut skipped,
             mut progress,
             mut session,
             terminated,
@@ -1040,6 +1044,7 @@ impl PlaybackManager {
                         last_progress = Instant::now();
                         attempts = 0;
                         had = None;
+                        nothing_new.store(false, std::sync::atomic::Ordering::Release);
                     }
                 }
                 let current = Liveness {
@@ -1076,7 +1081,13 @@ impl PlaybackManager {
                     break "upstream_ended";
                 }
                 let without_error = exit.is_some_and(|status| status.success());
-                let goes_on = start.after(progress.produced_seconds - started_at, without_error);
+                let told = match skipped.take() {
+                    Some(told) => timeout(Duration::from_secs(1), told).await.ok(),
+                    None => None,
+                };
+                let told = told.and_then(Result::ok).unwrap_or_default();
+                let read = progress.produced_seconds - started_at;
+                let goes_on = start.after(read, &told, without_error);
                 if goes_on.is_none() {
                     had = start.listing().cloned().or(had);
                 }
@@ -1116,7 +1127,8 @@ impl PlaybackManager {
                     Err(reason) => break reason,
                 };
                 started_at = progress.produced_seconds;
-                nothing_new.store(false, std::sync::atomic::Ordering::Release);
+                let nothing_left = goes_on.is_some() && attempts > LOOKS_UNTIL_ENDED;
+                nothing_new.store(nothing_left, std::sync::atomic::Ordering::Release);
                 let mut cmd = command.build(
                     session.sanitizer.as_deref(),
                     &start,
@@ -1124,7 +1136,8 @@ impl PlaybackManager {
                     false,
                 );
                 match cmd.spawn() {
-                    Ok(child) => {
+                    Ok(mut child) => {
+                        skipped = skipped_parts(&mut child);
                         session.child = Some(child);
                         session.upstream = Some(upstreams.open(&command.source, "ingest"));
                         last_progress = Instant::now();
@@ -1522,6 +1535,7 @@ impl PlaybackManager {
                 initial_segments,
                 command,
                 start,
+                skipped: None,
                 progress,
                 session,
                 terminated,
@@ -1650,7 +1664,9 @@ impl PlaybackManager {
             None => None,
         };
         let mut changes = output_changes::OutputChanges::new(&dir);
-        session.child = Some(cmd.spawn().map_err(|_| "Playback engine unavailable")?);
+        let mut child = cmd.spawn().map_err(|_| "Playback engine unavailable")?;
+        let skipped = skipped_parts(&mut child);
+        session.child = Some(child);
         session.upstream = Some(self.upstreams.open(source, "ingest"));
         let mut progress = ReplayProgress::default();
         let started_wall_ns = std::time::SystemTime::now()
@@ -1809,6 +1825,7 @@ impl PlaybackManager {
                 initial_segments,
                 command,
                 start,
+                skipped,
                 progress,
                 session,
                 terminated,
