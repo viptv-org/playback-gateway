@@ -26,7 +26,7 @@ fixture="playback-torrent-fixture:${revision:0:12}-${digest:7:12}"
 build_network="${PLAYBACK_TEST_BUILD_NETWORK:-default}"
 docker image tag "$digest" "$parent"
 printf 'Source revision: %s\nGateway image: %s\nMode: %s\n' "$revision" "$digest" "$mode"
-git -C "$root" archive "$revision" Cargo.toml Cargo.lock engine control ffi torrent-policy third_party/rqbit scripts/torrent-fixture.Dockerfile \
+git -C "$root" archive "$revision" \
   | docker build --network "$build_network" --pull=false --build-arg "GATEWAY_IMAGE=$parent" \
       -f scripts/torrent-fixture.Dockerfile -t "$fixture" -
 id=''
