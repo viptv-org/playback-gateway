@@ -941,13 +941,13 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         let ffmpeg = scripts.path().join("ffmpeg");
         crate::scripts::install_script(
             &ffprobe,
-            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 5\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 30\nexit 0\n",
         );
         crate::scripts::install_script(&ffmpeg, "#!/bin/sh\nexit 0\n");
         let (healthy, logged) = crate::log_capture::with_logs(crate::startup::check_media_options(
             &ffmpeg,
             &ffprobe,
-            Duration::from_millis(100),
+            Duration::from_secs(5),
         ))
         .await;
         let (_root, workers, _p) = fixture(false).await;
@@ -968,7 +968,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
             logged.contains("ffprobe version 6.1.1-timeout-fixture"),
             "{logged}"
         );
-        assert!(logged.contains("timed out after 100 ms"), "{logged}");
+        assert!(logged.contains("timed out after 5000 ms"), "{logged}");
         workers.shutdown().await;
     }
 
