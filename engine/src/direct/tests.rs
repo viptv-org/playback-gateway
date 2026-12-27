@@ -1153,7 +1153,7 @@ async fn validated_proxy_follows_cdn_without_leaking_credentials_or_transport_fi
         ("Authorization".into(), "Bearer provider-secret".into()),
         ("X-provider-key".into(), "provider-key".into()),
     ]);
-    let direct = Direct::prepare_with(root.clone(), &headers, "hls", None)
+    let direct = Direct::prepare_with(root.clone(), &headers, "hls", None, false)
         .await
         .unwrap();
     let cdn = direct
@@ -1180,7 +1180,7 @@ async fn validated_proxy_follows_cdn_without_leaking_credentials_or_transport_fi
         crate::EGRESS_PROXY_HEADER.into(),
         format!("http://{address}"),
     )]);
-    assert!(Direct::prepare_with(root, &generic, "hls", None)
+    assert!(Direct::prepare_with(root, &generic, "hls", None, false)
         .await
         .is_err());
     // Re-inspection retains the trusted route without exposing it as a header.
