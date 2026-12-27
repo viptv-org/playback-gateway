@@ -122,7 +122,8 @@ A source with sound and no picture, on demand or live, is delivered as HLS with
 its sound only: `video_mode` is `"none"`, `video_codec` is empty and `width` and
 `height` are 0. Cover pictures and chapter pictures are not video. Its copied
 sound starts at the requested position, not at a keyframe. `conversion` `video`
-plans it like `auto`, `audio_video` like `audio`; `progressive` is refused.
+plans it like `auto`, `audio_video` like `audio`; `progressive` is refused. Text
+tracks inside it are not offered.
 `video_mode` and `audio_mode` are never both `"none"`. A source that may have a
 picture FFmpeg can't read is not sound only and fails preparation as before: an
 unidentified stream, MPEG-TS private data of an unknown kind, MPEG-TS sound whose
