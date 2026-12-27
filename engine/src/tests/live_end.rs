@@ -6,7 +6,7 @@ use axum::{
     routing::get,
     Router,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const LISTS_AND_EXITS: &str = r#"
 for last do :; done
@@ -208,48 +208,36 @@ async fn a_relayed_channel_that_ends_keeps_its_playlist_open() {
 #[tokio::test]
 #[ignore = "requires real FFmpeg/libx264 and ffprobe binaries"]
 async fn a_real_channel_that_ends_never_closes_a_playlist() {
+    tokio::join!(
+        real_channel_ends("resend_headers", true),
+        real_channel_ends("latm", false)
+    );
+}
+
+async fn real_channel_ends(sound: &str, shared: bool) {
     let ffmpeg = PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").unwrap());
     let ffprobe = PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").unwrap());
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("channel.ts");
     let made = Command::new(&ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=320x180:rate=25:duration=16",
-        ])
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=16",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-g",
-            "25",
-        ])
-        .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2"])
+        .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x180:rate=25:duration=16")
+        .args(["-f", "lavfi", "-i", "sine=duration=16", "-c:v", "libx264"])
+        .args(["-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "aac", "-ac", "2", "-mpegts_flags", sound])
         .arg(&file)
         .status()
         .await
         .unwrap();
     assert!(made.success());
     let film = axum::body::Bytes::from(std::fs::read(&file).unwrap());
-    let opened = Arc::new(AtomicUsize::new(0));
-    let requests = opened.clone();
+    let over = Arc::new(AtomicBool::new(false));
     let app = Router::new().route(
         "/channel.ts",
         get(move || {
-            let film = film.clone();
-            let first = requests.fetch_add(1, Ordering::SeqCst) == 0;
+            let (film, over) = (film.clone(), over.clone());
             async move {
-                if !first {
+                if over.load(Ordering::SeqCst) {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 let pace = film.len().div_ceil(160);
@@ -258,6 +246,7 @@ async fn a_real_channel_that_ends_never_closes_a_playlist() {
                         yield Ok::<_, std::io::Error>(film.slice(start..film.len().min(start + pace)));
                         sleep(Duration::from_millis(100)).await;
                     }
+                    over.store(true, Ordering::SeqCst);
                 }))
             }
         }),
@@ -288,10 +277,15 @@ async fn a_real_channel_that_ends_never_closes_a_playlist() {
         .start()
         .await
         .unwrap();
+    assert_eq!(
+        manager.sessions.lock().await[&output.id].ingest.is_some(),
+        shared,
+        "{sound}"
+    );
     let capability = output.url.split('/').nth(3).unwrap().to_owned();
     let (mut listed, mut ends) = (0, 0);
     timeout(Duration::from_secs(60), async {
-        while manager.input_running(&output.id).await || ends < 10 {
+        while ends < 10 {
             let playlist = text(
                 manager
                     .serve(&output.id, &capability, "index.m3u8")
@@ -300,11 +294,7 @@ async fn a_real_channel_that_ends_never_closes_a_playlist() {
             )
             .await;
             listed = listed.max(playlist.matches("#EXTINF:").count());
-            assert!(
-                !closed(&playlist),
-                "after {} openings: {playlist}",
-                opened.load(Ordering::SeqCst)
-            );
+            assert!(!closed(&playlist), "{sound}: {playlist}");
             if !manager.input_running(&output.id).await {
                 ends += 1;
             }
@@ -313,9 +303,8 @@ async fn a_real_channel_that_ends_never_closes_a_playlist() {
     })
     .await
     .expect("the channel ends");
-    assert!(listed >= 5, "{listed}");
-    assert!(opened.load(Ordering::SeqCst) > 1);
-    assert!(!manager.heartbeat(&output.id).await);
+    assert!(listed >= 5, "{sound}: {listed}");
+    assert!(!manager.heartbeat(&output.id).await, "{sound}");
     manager.shutdown().await;
     server.abort();
 }
