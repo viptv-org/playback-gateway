@@ -312,6 +312,9 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
     let listener = tokio::net::TcpListener::bind(settings.bind)
         .await
         .map_err(|_| "listener unavailable")?;
+    let address = listener
+        .local_addr()
+        .map_err(|_| "listener unavailable")?;
     let app = api::router(Api {
         workers: workers.clone(),
         ready: ready.clone(),
@@ -357,7 +360,7 @@ async fn run(settings: Settings) -> Result<(), &'static str> {
         shutdown_ready.store(false, Ordering::Release);
         let _ = shutdown_started.send(true);
     });
-    eprintln!("Playback gateway started");
+    eprintln!("Playback gateway started on {address}");
     let server = server.into_future();
     tokio::pin!(server);
     let result = tokio::select! {

@@ -15,6 +15,8 @@ use torrent_fixture::{seed_peer_observed, SeedProgress};
 #[allow(dead_code)]
 #[path = "support/magnet.rs"]
 mod magnet_fixture;
+#[path = "../../test-support/servers.rs"]
+mod servers;
 mod support;
 use support::isolated_address;
 
@@ -192,34 +194,31 @@ async fn standalone_torrent_browser_uid10001() {
         }
     }
     let _http = AbortHttp(http);
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let mut child = Command::new(
-        std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
-            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(
+        Command::new(
+            std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
+                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+        )
+        .uid(10001)
+        .gid(10001)
+        .env("API_KEY", BOOTSTRAP)
+        .env("DATA_DIR", root.path().join("state"))
+        .env("TORRENT_ENABLED", "true")
+        .env(
+            "TORRENT_LISTEN_PORT",
+            torrent_fixture::PEER_ADDRESS.port().to_string(),
+        )
+        .env("FFMPEG_PATH", &ffmpeg)
+        .env(
+            "FFPROBE_PATH",
+            std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
+        )
+        .env("MAX_OUTPUTS", "2")
+        .stdout(Stdio::null()),
     )
-    .uid(10001)
-    .gid(10001)
-    .env("API_KEY", BOOTSTRAP)
-    .env("DATA_DIR", root.path().join("state"))
-    .env("BIND_ADDRESS", address.to_string())
-    .env("TORRENT_ENABLED", "true")
-    .env("TORRENT_LISTEN_PORT", peer_address.port().to_string())
-    .env("FFMPEG_PATH", &ffmpeg)
-    .env(
-        "FFPROBE_PATH",
-        std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
-    )
-    .env("MAX_OUTPUTS", "2")
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .unwrap();
+    .await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(25))
@@ -293,13 +292,16 @@ async fn standalone_torrent_browser_uid10001() {
         let seed_progress = progress.clone();
         Some(tokio::spawn(async move {
             loop {
-                if TcpStream::connect(peer_address).await.is_ok() {
+                if TcpStream::connect(torrent_fixture::PEER_ADDRESS)
+                    .await
+                    .is_ok()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             seed_peer_observed(
-                peer_address,
+                torrent_fixture::PEER_ADDRESS,
                 info_hash,
                 bytes,
                 Duration::from_millis(80),

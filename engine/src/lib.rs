@@ -56,6 +56,9 @@ pub mod subtitle_sync;
 #[cfg(all(test, unix))]
 #[path = "../../test-support/scripts.rs"]
 mod scripts;
+#[cfg(all(test, unix))]
+#[path = "../../test-support/servers.rs"]
+mod servers;
 #[cfg(test)]
 #[path = "../../test-support/port_probes.rs"]
 mod port_probes;

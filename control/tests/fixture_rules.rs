@@ -84,6 +84,15 @@ fn tests_take_real_ffmpeg_only_from_the_opt_in_variables() {
     );
 }
 
+#[test]
+fn started_gateways_choose_their_own_port() {
+    let found = offenders(&["env(\"BIND_ADDRESS\", "]);
+    assert!(
+        found.is_empty(),
+        "start the gateway with servers::gateway: a port reserved and released for it can be taken before it is opened: {found:?}"
+    );
+}
+
 async fn send(address: std::net::SocketAddr, bytes: &'static [u8]) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(bytes).await.unwrap();

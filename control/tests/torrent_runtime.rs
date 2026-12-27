@@ -11,6 +11,8 @@ const BOOTSTRAP: &str = "torrent-runtime-fixture-bootstrap-not-production";
 #[path = "support/torrent.rs"]
 mod torrent_fixture;
 use torrent_fixture::seed_peer;
+#[path = "../../test-support/servers.rs"]
+mod servers;
 mod support;
 use support::isolated_address;
 
@@ -211,32 +213,29 @@ async fn standalone_enabled_torrent_public_api_shares_seeks_and_reclaims() {
         }
     }
     let _http = AbortHttp(http);
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let mut child = Command::new(
-        std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
-            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(
+        Command::new(
+            std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
+                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+        )
+        .env("API_KEY", BOOTSTRAP)
+        .env("DATA_DIR", root.path().join("state"))
+        .env("TORRENT_ENABLED", "true")
+        .env(
+            "TORRENT_LISTEN_PORT",
+            torrent_fixture::PEER_ADDRESS.port().to_string(),
+        )
+        .env("FFMPEG_PATH", &ffmpeg)
+        .env(
+            "FFPROBE_PATH",
+            std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
+        )
+        .env("MAX_OUTPUTS", "2")
+        .stdout(Stdio::null()),
     )
-    .env("API_KEY", BOOTSTRAP)
-    .env("DATA_DIR", root.path().join("state"))
-    .env("BIND_ADDRESS", address.to_string())
-    .env("TORRENT_ENABLED", "true")
-    .env("TORRENT_LISTEN_PORT", peer_address.port().to_string())
-    .env("FFMPEG_PATH", &ffmpeg)
-    .env(
-        "FFPROBE_PATH",
-        std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
-    )
-    .env("MAX_OUTPUTS", "2")
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .unwrap();
+    .await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(25))
@@ -262,7 +261,10 @@ async fn standalone_enabled_torrent_public_api_shares_seeks_and_reclaims() {
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if TcpStream::connect(peer_address).await.is_ok() {
+            if TcpStream::connect(torrent_fixture::PEER_ADDRESS)
+                .await
+                .is_ok()
+            {
                 break;
             }
             assert!(
@@ -275,7 +277,7 @@ async fn standalone_enabled_torrent_public_api_shares_seeks_and_reclaims() {
     .await
     .expect("actual service inbound peer listener deadline");
     let seeder = tokio::spawn(seed_peer(
-        peer_address,
+        torrent_fixture::PEER_ADDRESS,
         info_hash,
         std::fs::read(&movie).unwrap(),
         Duration::ZERO,

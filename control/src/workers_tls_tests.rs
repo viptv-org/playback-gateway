@@ -126,15 +126,10 @@ async fn tls_source(root: &Path, ffmpeg: &Path) -> TlsSource {
         .filter(|line| line.ends_with(".ts"))
         .map(|line| std::fs::read(root.join(line)).unwrap())
         .collect();
-    let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let base = format!("https://localhost:{}", address.port());
-    let manifest = Arc::new(Mutex::new(publish(&dir, &base, &parts, 0)));
     // HLS holds root/child connections concurrently. The inherited one-peer
     // openssl fixture server is insufficient for this multi-resource fixture.
     let script = r#"import http.server, ssl, sys, pathlib, re
-root = pathlib.Path(sys.argv[2])
+root = pathlib.Path(sys.argv[1])
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
@@ -143,31 +138,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(404); return
         self.connection.sendall((root / name).read_bytes())
         self.close_connection = True
-server = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler)
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.load_cert_chain(sys.argv[3], sys.argv[4])
+context.load_cert_chain(sys.argv[2], sys.argv[3])
 server.socket = context.wrap_socket(server.socket, server_side=True)
+print(server.server_address[1], flush=True)
 server.serve_forever()
 "#;
-    let server = Command::new("python3")
+    let mut server = Command::new("python3")
         .kill_on_drop(true)
         .args(["-c", script])
-        .arg(address.port().to_string())
         .arg(&dir)
         .arg(&certificate)
         .arg(key)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while tokio::net::TcpStream::connect(address).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (port, _) = crate::servers::opened::<u16>(server.stdout.take().unwrap(), "").await;
+    let base = format!("https://localhost:{port}");
+    let manifest = Arc::new(Mutex::new(publish(&dir, &base, &parts, 0)));
     let current = manifest.clone();
     let origin = base.clone();
     let publisher = tokio::spawn(async move {
@@ -196,7 +187,7 @@ server.serve_forever()
         http,
         root: format!("{base}/playlist.http"),
         children: format!("http://{http_address}/index.m3u8"),
-        wrong_host: format!("https://{address}/playlist.http"),
+        wrong_host: format!("https://127.0.0.1:{port}/playlist.http"),
         certificate,
     }
 }

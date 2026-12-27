@@ -70,30 +70,22 @@ async fn real_https_rejects_untrusted_certificates_and_wrong_hostnames() {
     let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", media.len()).into_bytes();
     response.extend_from_slice(&media);
     std::fs::write(root.path().join("good.http"), response).unwrap();
-    let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
     let mut server = Command::new("openssl")
         .kill_on_drop(true)
-        .args(["s_server", "-quiet", "-HTTP", "-accept"])
+        .args(["s_server", "-HTTP", "-accept", "127.0.0.1:0"])
         .current_dir(root.path())
-        .arg(address.to_string())
         .arg("-cert")
         .arg(&certificate)
         .arg("-key")
         .arg(&key)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    timeout(Duration::from_secs(3), async {
-        while tokio::net::TcpStream::connect(address).await.is_err() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (address, _) =
+        crate::servers::opened::<std::net::SocketAddr>(server.stdout.take().unwrap(), "ACCEPT ")
+            .await;
     let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_address = http.local_addr().unwrap();
     let playlist = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nhttps://{address}/segment.ts\n#EXT-X-ENDLIST\n");

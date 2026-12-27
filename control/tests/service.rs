@@ -25,6 +25,8 @@ async fn request(address: std::net::SocketAddr, path: &str) -> String {
 
 #[path = "../../test-support/port_probes.rs"]
 mod port_probes;
+#[path = "../../test-support/servers.rs"]
+mod servers;
 
 fn accepted_connection(listener: TcpListener) -> bool {
     port_probes::contacted(listener.into_std().unwrap())
@@ -36,39 +38,22 @@ async fn standalone_binary_serves_readiness_locks_storage_and_shuts_down() {
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
     let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
     let root = tempfile::tempdir().unwrap();
-    let port = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = port.local_addr().unwrap();
-    drop(port);
     let executable = std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into());
     let configure = |command: &mut Command| {
         command
             .env("API_KEY", "standalone-fixture-bootstrap-not-production")
             .env("DATA_DIR", root.path().join("state"))
-            .env("BIND_ADDRESS", address.to_string())
             .env("FFMPEG_PATH", &ffmpeg)
             .env("FFPROBE_PATH", &ffprobe)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
     };
     let mut command = Command::new(&executable);
     configure(&mut command);
-    let mut child = command.spawn().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "service must remain running"
-            );
-            if TcpStream::connect(address).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(&mut command).await;
     assert!(request(address, "/health")
         .await
         .starts_with("HTTP/1.1 200"));
@@ -108,33 +93,30 @@ async fn standalone_binary_serves_readiness_locks_storage_and_shuts_down() {
 async fn standalone_torrent_runtime_off_refuses_before_source_io() {
     use serde_json::{json, Value};
     let root = tempfile::tempdir().unwrap();
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
     let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source_address = source.local_addr().unwrap();
     let bootstrap = "torrent-runtime-fixture-bootstrap-not-production";
-    let mut child = Command::new(
-        std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
-            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(
+        Command::new(
+            std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
+                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+        )
+        .env("API_KEY", bootstrap)
+        .env("DATA_DIR", root.path().join("state"))
+        .env("TORRENT_ENABLED", "false")
+        .env(
+            "FFMPEG_PATH",
+            std::env::var("PLAYBACK_TEST_FFMPEG").unwrap(),
+        )
+        .env(
+            "FFPROBE_PATH",
+            std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
+        )
+        .stdout(std::process::Stdio::null()),
     )
-    .env("API_KEY", bootstrap)
-    .env("DATA_DIR", root.path().join("state"))
-    .env("BIND_ADDRESS", address.to_string())
-    .env("TORRENT_ENABLED", "false")
-    .env(
-        "FFMPEG_PATH",
-        std::env::var("PLAYBACK_TEST_FFMPEG").unwrap(),
-    )
-    .env(
-        "FFPROBE_PATH",
-        std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
-    )
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .unwrap();
+    .await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))

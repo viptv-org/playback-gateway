@@ -7,6 +7,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
     process::{Child, Command},
 };
+#[path = "../../test-support/servers.rs"]
+mod servers;
 mod support;
 #[path = "support/torrent.rs"]
 mod torrent_fixture;
@@ -293,32 +295,29 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
     let _http = AbortTask(tokio::spawn(async move {
         let _ = axum::serve(listener, route).await;
     }));
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_address = reservation.local_addr().unwrap();
-    drop(reservation);
-    let mut child = Command::new(
-        std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
-            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+    let servers::Gateway {
+        mut child, address, ..
+    } = servers::gateway(
+        Command::new(
+            std::env::var("PLAYBACK_TEST_SERVICE_BINARY")
+                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_playback-gateway").into()),
+        )
+        .env("API_KEY", BOOTSTRAP)
+        .env("DATA_DIR", data)
+        .env("TORRENT_ENABLED", "true")
+        .env(
+            "TORRENT_LISTEN_PORT",
+            torrent_fixture::PEER_ADDRESS.port().to_string(),
+        )
+        .env("FFMPEG_PATH", &ffmpeg)
+        .env(
+            "FFPROBE_PATH",
+            std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
+        )
+        .env("MAX_OUTPUTS", "1")
+        .stdout(Stdio::null()),
     )
-    .env("API_KEY", BOOTSTRAP)
-    .env("DATA_DIR", data)
-    .env("BIND_ADDRESS", address.to_string())
-    .env("TORRENT_ENABLED", "true")
-    .env("TORRENT_LISTEN_PORT", peer_address.port().to_string())
-    .env("FFMPEG_PATH", &ffmpeg)
-    .env(
-        "FFPROBE_PATH",
-        std::env::var("PLAYBACK_TEST_FFPROBE").unwrap(),
-    )
-    .env("MAX_OUTPUTS", "1")
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .unwrap();
+    .await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(35))
@@ -340,7 +339,10 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if TcpStream::connect(peer_address).await.is_ok() {
+            if TcpStream::connect(torrent_fixture::PEER_ADDRESS)
+                .await
+                .is_ok()
+            {
                 break;
             }
             assert!(
@@ -353,7 +355,7 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
     .await
     .expect("actual peer listener deadline");
     let mut seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        peer_address,
+        torrent_fixture::PEER_ADDRESS,
         hash,
         payload.clone(),
         Duration::from_millis(20),
@@ -460,7 +462,7 @@ async fn standalone_ready_torrent_cache_enospc_fails_reclaims_and_recovers() {
         )
     };
     let mut fresh_seed = AbortTask(tokio::spawn(torrent_fixture::seed_peer(
-        peer_address,
+        torrent_fixture::PEER_ADDRESS,
         recovered_hash,
         recovered_payload,
         Duration::ZERO,
