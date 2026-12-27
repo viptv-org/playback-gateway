@@ -89,31 +89,10 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::Write,
-        sync::{Arc, Mutex},
-    };
+    use crate::log_capture::with_logs;
     use tower::ServiceExt;
-    use tracing::instrument::WithSubscriber;
-    #[derive(Clone)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     #[tokio::test]
     async fn failed_media_records_status_but_never_capability_token() {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let writer = Capture(bytes.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
         let app = axum::Router::new()
             .route(
                 "/media/:viewer/:token/:file",
@@ -125,13 +104,8 @@ mod tests {
             .header("x-playback-trace", "12345-6")
             .body(axum::body::Body::empty())
             .unwrap();
-        let response = app
-            .oneshot(request)
-            .with_subscriber(subscriber)
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), 503);
-        let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let (response, logs) = with_logs(app.oneshot(request)).await;
+        assert_eq!(response.unwrap().status().as_u16(), 503);
         for fact in ["media", "503", "elapsed_ms", "12345-6", "session_tag"] {
             assert!(logs.contains(fact), "missing diagnostic {fact}");
         }

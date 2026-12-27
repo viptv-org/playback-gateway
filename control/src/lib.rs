@@ -14,6 +14,8 @@ pub mod workers;
 
 mod runtime_sources;
 #[cfg(test)]
+mod log_capture;
+#[cfg(test)]
 #[path = "../../test-support/port_probes.rs"]
 mod port_probes;
 #[cfg(all(test, unix))]

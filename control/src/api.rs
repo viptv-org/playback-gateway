@@ -944,17 +944,12 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
             "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 5\nexit 0\n",
         );
         crate::scripts::install_script(&ffmpeg, "#!/bin/sh\nexit 0\n");
-        let log_path = scripts.path().join("tracing.log");
-        let log = std::fs::File::create(&log_path).unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || log.try_clone().unwrap())
-            .finish();
-        let healthy = {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            crate::startup::check_media_options(&ffmpeg, &ffprobe, Duration::from_millis(100))
-                .await
-        };
+        let (healthy, logged) = crate::log_capture::with_logs(crate::startup::check_media_options(
+            &ffmpeg,
+            &ffprobe,
+            Duration::from_millis(100),
+        ))
+        .await;
         let (_root, workers, _p) = fixture(false).await;
         let app = router(Api {
             media_origins: Arc::from([]),
@@ -967,7 +962,6 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         assert!(String::from_utf8(body)
             .unwrap()
             .contains(r#""status":"ok""#));
-        let logged = std::fs::read_to_string(&log_path).unwrap();
         assert!(logged.contains("WARN"), "{logged}");
         assert!(logged.contains(&ffprobe.display().to_string()), "{logged}");
         assert!(
