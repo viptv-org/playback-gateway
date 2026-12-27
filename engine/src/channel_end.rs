@@ -13,8 +13,10 @@ const PART_SLACK_SECONDS: f64 = 0.5;
 /// Listed lengths are rounded: this much of them may be missing at the end.
 const LISTED_LENGTH_SLACK: f64 = 0.02;
 /// How far a closed playlist is read ahead of its own pace. Read as fast as it
-/// comes, it would leave the replay before an output has got to it.
-const READ_AHEAD_SECONDS: &str = "10";
+/// comes, it would leave the replay before an output has got to it. An output
+/// begins three parts before the end of the replay: with more ahead, the first
+/// one would miss the beginning.
+const READ_AHEAD_SECONDS: &str = "6";
 /// A longer jump in a closed playlist is a part that FFmpeg could not get. Left
 /// in the clock, reading at its own pace would wait for as long.
 const JUMP_SECONDS: &str = "3";

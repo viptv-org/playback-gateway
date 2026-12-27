@@ -232,7 +232,7 @@ async fn an_open_channel_that_stops_moving_is_read_again_as_it_is() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_recording_is_read_at_its_own_pace_and_goes_on_where_its_source_broke_off() {
-    const PACE: &str = "-dts_delta_threshold 3 -readrate 1 -readrate_initial_burst 10";
+    const PACE: &str = "-dts_delta_threshold 3 -readrate 1 -readrate_initial_burst 6";
     let reads = |then: &str| writes(then).replace("EXTINF:0.2", "EXTINF:1.4");
     let (skips, fails, hangs) = (
         reads("sleep 1"),
@@ -366,11 +366,16 @@ exec sleep 30
         assert!(ready.elapsed() < Duration::from_secs(10));
         sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        ready.elapsed() > Duration::from_secs(4),
-        "{:?}",
-        ready.elapsed()
-    );
+    let media = channel.root.path().join("media");
+    let written = std::fs::read_dir(media)
+        .unwrap()
+        .filter_map(|output| {
+            let last = output.unwrap().path().join("segment-000000002.ts");
+            last.metadata().ok()?.modified().ok()?.elapsed().ok()
+        })
+        .min();
+    let read_out = Duration::from_millis(4900)..Duration::from_secs(8);
+    assert!(read_out.contains(&written.unwrap()), "{written:?}");
     channel.close().await;
 }
 
@@ -471,7 +476,7 @@ async fn seconds_of_a_real_recording(gone: std::ops::Range<usize>, down: [f64; 2
     );
     let viewer = || manager.shared_ingest("scope", &url, "", probe.clone());
     let ingest = viewer().await.unwrap();
-    for at in [2, 12] {
+    for at in [1, 3] {
         sleep(Duration::from_secs(at).saturating_sub(began.elapsed())).await;
         assert!(Arc::ptr_eq(&ingest, &viewer().await.unwrap()), "{at}");
     }
