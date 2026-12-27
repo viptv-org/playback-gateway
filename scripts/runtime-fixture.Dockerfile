@@ -3,12 +3,7 @@
 ARG GATEWAY_IMAGE
 FROM rust:1.98-trixie AS fixture-build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY engine ./engine
-COPY control ./control
-COPY ffi ./ffi
-COPY torrent-policy ./torrent-policy
-COPY third_party/rqbit ./third_party/rqbit
+COPY . .
 ENV CARGO_BUILD_JOBS=1
 RUN cargo test --locked -p playback-gateway --tests --no-run \
     && mkdir /out \

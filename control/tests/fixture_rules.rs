@@ -67,6 +67,29 @@ fn offenders(patterns: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn the_gateway_image_is_built_from_every_crate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+    let workspace = read("Cargo.toml");
+    let members = workspace
+        .lines()
+        .find_map(|line| line.strip_prefix("members = ["))
+        .unwrap();
+    let mut members: Vec<_> = members.split('"').skip(1).step_by(2).collect();
+    let image = read("Dockerfile");
+    for member in &members {
+        assert!(
+            image.contains(&format!("COPY {member} ./{member}\n")),
+            "cargo reads every crate of the workspace, and the Dockerfile doesn't copy {member}"
+        );
+    }
+    let mut checked = CRATES;
+    members.sort_unstable();
+    checked.sort_unstable();
+    assert_eq!(members, checked, "the rules in this file read every crate");
+}
+
+#[test]
 fn not_contacted_assertions_ignore_host_port_probes() {
     let found = offenders(&[".accept().is_ok()", ".accept().is_err()"]);
     assert!(
