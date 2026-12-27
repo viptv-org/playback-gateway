@@ -101,6 +101,34 @@ pub(super) enum ReaderInput<'a> {
     /// The Matroska replay joined by the gateway on the reader's stdin.
     Joined,
 }
+impl<'a> ReaderInput<'a> {
+    /// Adds the options that belong ahead of `-i` and returns what `-i` opens.
+    pub(super) fn open(self, cmd: &mut Command) -> &'a std::ffi::OsStr {
+        match self {
+            Self::Playlist {
+                extensions,
+                playlist,
+            } => {
+                cmd.args([
+                    "-protocol_whitelist",
+                    "file",
+                    "-allowed_extensions",
+                    extensions,
+                    "-live_start_index",
+                    "-2",
+                ]);
+                playlist.as_os_str()
+            }
+            // The joiner already starts at the live edge; the reader can open
+            // nothing but its own stdin.
+            Self::Joined => {
+                cmd.stdin(Stdio::piped())
+                    .args(["-protocol_whitelist", "pipe", "-f", "matroska"]);
+                "pipe:0".as_ref()
+            }
+        }
+    }
+}
 
 /// Copy-only reader arguments: local replay input only, starting near the
 /// live edge at a segment (keyframe) boundary, one video and the selected
@@ -112,36 +140,8 @@ pub(super) fn reader_args(
     container: Container,
 ) {
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    match input {
-        ReaderInput::Playlist {
-            extensions,
-            playlist,
-        } => {
-            cmd.args([
-                "-protocol_whitelist",
-                "file",
-                "-allowed_extensions",
-                extensions,
-                "-live_start_index",
-                "-2",
-                "-i",
-            ])
-            .arg(playlist);
-        }
-        // The joiner already starts at the live edge; the reader can open
-        // nothing but its own stdin.
-        ReaderInput::Joined => {
-            cmd.args([
-                "-protocol_whitelist",
-                "pipe",
-                "-f",
-                "matroska",
-                "-i",
-                "pipe:0",
-            ]);
-        }
-    }
-    cmd.args(["-map", "0:v:0"]);
+    let input = input.open(cmd);
+    cmd.arg("-i").arg(input).args(["-map", "0:v:0"]);
     if let Some(audio) = audio {
         cmd.arg("-map").arg(format!("0:{audio}"));
     }
@@ -204,40 +204,21 @@ impl PlaybackManager {
             }
         };
         let audio = audio_index.map(|index| ingest.index(index)).transpose()?;
-        let joined = ingest.matroska();
-        if joined != (container == Container::Matroska) {
+        if ingest.matroska() != (container == Container::Matroska) {
             return Err("Source replay unsupported".into());
         }
-        let replay = ingest
-            .playlist
-            .parent()
-            .ok_or("Media storage unavailable")?
-            .to_owned();
         let id = Uuid::new_v4().to_string();
         let capability = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let mut cmd = Command::new(&self.config.ffmpeg);
         contain_media_process(&mut cmd);
         cmd.kill_on_drop(true)
-            .stdin(if joined {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let input = if joined {
-            ReaderInput::Joined
-        } else {
-            ReaderInput::Playlist {
-                extensions: ingest.extensions(),
-                playlist: &ingest.playlist,
-            }
-        };
-        reader_args(&mut cmd, input, audio, container);
+        reader_args(&mut cmd, ingest.input(), audio, container);
         let mut child = cmd
             .spawn()
             .map_err(|_| "Playback engine unavailable".to_owned())?;
-        let feed = child.stdin.take();
         let output = child.stdout.take().ok_or("Media output unavailable")?;
         let progress = child.stderr.take().ok_or("Media progress unavailable")?;
         let stream = fmp4::Stream::with_transport(
@@ -248,20 +229,12 @@ impl PlaybackManager {
             (container.file(), container.content_type()),
             Some(PROGRESSIVE_EVICT_AFTER),
         );
-        if let Some(mut feed) = feed {
-            // The joiner stops when the viewer's stream closes (release,
-            // failure, eviction, teardown) or the reader stops reading. Ending
-            // it closes the reader's stdin; a live body still ends in error.
-            let mut closed = stream.closed();
-            tokio::spawn(async move {
-                tokio::select! {
-                    error = joinable::follow(&replay, &mut feed) => {
-                        tracing::debug!(?error, "Progressive Matroska join ended");
-                    }
-                    _ = closed.wait_for(|closed| *closed) => {}
-                }
-            });
-        }
+        // The joiner also stops when the viewer's stream closes (release,
+        // failure, eviction, teardown); a live body still ends in error.
+        let mut closed = stream.closed();
+        ingest.feed(&mut child, async move {
+            let _ = closed.wait_for(|closed| *closed).await;
+        });
         // The session owns the reader before any await, so a cancelled start
         // still kills it and releases the ingest reference.
         let session = Session {

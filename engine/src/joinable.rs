@@ -1,18 +1,15 @@
-//! Joins the private Matroska replay into one continuous stream for a single
-//! copy-only progressive reader.
+//! Joins the private Matroska replay into one continuous stream for one local
+//! reader: a progressive viewer or a shared HLS or fMP4 output.
 //!
 //! The private segment muxer writes every `segment-*.mkv` as a complete
 //! Matroska file (EBML header, Segment, Tracks, Clusters, Cues). Concatenated
 //! byte for byte they are not one stream: a single demuxer meets a second EBML
-//! header inside its Segment and resyncs about one segment backwards, which a
-//! copy-only Matroska muxer cannot absorb. This feeder instead writes the EBML
-//! header, an unknown-size Segment, Info and Tracks once, then only the
-//! Clusters of each listed segment in order. Clusters carry absolute
-//! timestamps and every segment starts on a keyframe, so the header plus any
-//! run of later segments is one valid, continuous Matroska stream.
-//!
-//! The replay on disk is unchanged: the shared HLS outputs that read the same
-//! private playlist keep their qualified path.
+//! header inside its Segment and resyncs, which loses media or jumps about one
+//! segment backwards. This feeder instead writes the EBML header, an
+//! unknown-size Segment, Info and Tracks once, then only the Clusters of each
+//! listed segment in order. Clusters carry absolute timestamps and every
+//! segment starts on a keyframe, so the header plus any run of later segments
+//! is one valid, continuous Matroska stream.
 use super::*;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
@@ -487,6 +484,172 @@ mod tests {
         assert_eq!(follow(root.path(), &mut sink).await, JoinError::Replay);
     }
 
+    /// Stands in for every FFmpeg of a live Matroska source: the store gains a
+    /// segment every half second, and each output keeps what it reads.
+    #[cfg(unix)]
+    const STORE_AND_OUTPUTS: &str = r##"#!/bin/sh
+for last do :; done
+dir=${last%/*}
+case "$*" in *omit_endlist*) exit 1 ;; esac
+case "$last" in
+    *.mkv)
+        n=0
+        while cp "$0.segments/$n" "$dir/$(printf 'segment-%09d.mkv' "$n")"; do
+            {
+                printf '#EXTM3U\n'
+                i=$((n > 11 ? n - 11 : 0))
+                while [ "$i" -le "$n" ]; do
+                    printf '#EXTINF:0.5,\nsegment-%09d.mkv\n' "$i"
+                    i=$((i + 1))
+                done
+            } > "$dir/index.m3u8.tmp"
+            mv "$dir/index.m3u8.tmp" "$dir/index.m3u8"
+            n=$((n + 1))
+            [ "$n" -lt 4 ] || sleep 0.5
+        done
+        ;;
+    pipe:1)
+        printf '%s\n' "$*" >> "$0.outputs"
+        printf fixture
+        exec cat > "$0.joined.$$"
+        ;;
+    */index.m3u8)
+        printf '%s\n' "$*" >> "$0.outputs"
+        printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n' > "$last.tmp"
+        for n in 000000000 000000001 000000002; do
+            printf fixture > "$dir/segment-$n.ts"
+            printf '#EXTINF:2,\nsegment-%s.ts\n' "$n" >> "$last.tmp"
+        done
+        mv "$last.tmp" "$last"
+        exec cat > "$0.joined.$$"
+        ;;
+    *) exit 1 ;;
+esac
+"##;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_output_of_a_growing_matroska_replay_reads_one_joined_stream() {
+        let root = tempfile::tempdir().unwrap();
+        let ffmpeg = root.path().join("encoder");
+        crate::scripts::install_script(&ffmpeg, STORE_AND_OUTPUTS);
+        let segments = root.path().join("encoder.segments");
+        std::fs::create_dir(&segments).unwrap();
+        for number in 0..120u8 {
+            std::fs::write(segments.join(number.to_string()), segment(number * 2)).unwrap();
+        }
+        let ffprobe = root.path().join("probe");
+        crate::scripts::install_script(
+            &ffprobe,
+            r#"#!/bin/sh
+printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720,"pix_fmt":"yuv420p","profile":"High","level":40,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},{"index":1,"codec_type":"audio","codec_name":"flac","channels":2}],"format":{"format_name":"matroska,webm"}}'
+"#,
+        );
+        let manager = PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe,
+            root: root.path().join("media"),
+            max_sessions: 3,
+            ttl: Duration::from_secs(60),
+        });
+        let source = "https://fixture.invalid/channel.mkv";
+        let copied = Capabilities::default();
+        let encoded = Capabilities {
+            max_width: 640,
+            max_height: 360,
+            ..Capabilities::default()
+        };
+        let continuous = Capabilities {
+            browser: Some(BrowserCapabilities {
+                version: 1,
+                inspect_original: true,
+                local_remux: true,
+                fmp4: true,
+                engines: Vec::new(),
+            }),
+            ..Capabilities::default()
+        };
+        for (caps, format, video) in [
+            (copied, "hls", "copy"),
+            (encoded, "hls", "encode"),
+            (continuous, "fmp4", "copy"),
+        ] {
+            let output = manager
+                .prepare_shared_with_selection(
+                    source.into(),
+                    HashMap::new(),
+                    0.0,
+                    Some(caps),
+                    false,
+                    true,
+                    TrackSelection::default(),
+                    "scope".into(),
+                )
+                .await
+                .unwrap()
+                .start()
+                .await
+                .unwrap();
+            assert_eq!(
+                (output.format.as_str(), output.video_mode.as_str()),
+                (format, video)
+            );
+        }
+        assert_eq!(manager.source_upstream_connections(source), 1);
+        let args = std::fs::read_to_string(root.path().join("encoder.outputs")).unwrap();
+        assert_eq!(args.lines().count(), 3);
+        for args in args.lines() {
+            assert!(
+                args.contains("-protocol_whitelist pipe -f matroska"),
+                "{args}"
+            );
+            assert!(args.contains("-i pipe:0 -map 0:V:0"), "{args}");
+        }
+        let joined = || -> Vec<Vec<u8>> {
+            std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|file| file.unwrap())
+                .filter(|file| {
+                    file.file_name()
+                        .to_string_lossy()
+                        .starts_with("encoder.joined.")
+                })
+                .map(|file| std::fs::read(file.path()).unwrap())
+                .collect()
+        };
+        let header = [ebml(), UNKNOWN_SEGMENT.to_vec(), info(0), tracks(0)].concat();
+        let media = cluster(0).len() * 2;
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let joined = joined();
+                if joined.len() == 3
+                    && joined
+                        .iter()
+                        .all(|stream| stream.len() >= header.len() + 5 * media)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("every output keeps receiving the segments added after it started");
+        for stream in joined() {
+            let first = stream[ebml().len() + UNKNOWN_SEGMENT.len() + 5];
+            let mut expected =
+                [ebml(), UNKNOWN_SEGMENT.to_vec(), info(first), tracks(first)].concat();
+            for tag in (first..240).step_by(2) {
+                expected.extend([cluster(tag), cluster(tag + 1)].concat());
+            }
+            assert!(
+                expected.starts_with(&stream),
+                "one header, then every segment in order"
+            );
+        }
+        manager.shutdown().await;
+        assert_eq!(manager.upstream_connections(), 0);
+    }
+
     /// Packet timestamps per stream from ffprobe's CSV output.
     fn backward_jumps(csv: &str) -> usize {
         let mut last: HashMap<String, f64> = HashMap::new();
@@ -659,5 +822,189 @@ mod tests {
                 .unwrap();
             assert!(decoded.success(), "{video}: decodes with -xerror");
         }
+    }
+
+    const PICTURE_MILLIS: i64 = 100;
+
+    async fn served(manager: &PlaybackManager, output: &PlaybackResponse, file: &str) -> Vec<u8> {
+        let capability = output.url.split('/').nth(3).unwrap();
+        let response = manager.serve(&output.id, capability, file).await.unwrap();
+        axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Decodes a file into its pictures: their time in milliseconds and content.
+    fn pictures(ffmpeg: &str, file: &std::path::Path) -> Vec<(i64, String)> {
+        let decoded = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-copyts", "-i"])
+            .arg(file)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+            .args(["-enc_time_base", "1:1000", "-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        String::from_utf8(decoded.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let fields: Vec<_> = line.split(',').map(str::trim).collect();
+                (fields[2].parse().unwrap(), fields[5].to_owned())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires configured real FFmpeg/ffprobe; loopback fixtures only"]
+    async fn real_hls_outputs_show_every_picture_and_caption_of_a_growing_matroska_replay() {
+        const SECONDS: usize = 60;
+        const BURST: usize = 15;
+        let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").unwrap();
+        let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lines: String = (0..SECONDS)
+            .map(|second| {
+                format!(
+                    "{}\n00:00:{second:02},000 --> 00:00:{second:02},900\nsecond {second:02}\n\n",
+                    second + 1
+                )
+            })
+            .collect();
+        std::fs::write(root.path().join("lines.srt"), lines).unwrap();
+        let channel = root.path().join("channel.mkv");
+        let made = std::process::Command::new(&ffmpeg)
+            .current_dir(root.path())
+            .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=10")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args([
+                "-i",
+                "lines.srt",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:s",
+            ])
+            .args(["-t", &SECONDS.to_string(), "-c:v", "libx264", "-g", "25"])
+            .args(["-x264-params", "nal-hrd=cbr:scenecut=0", "-b:v", "400k"])
+            .args(["-minrate", "400k", "-maxrate", "400k", "-bufsize", "400k"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "srt"])
+            .arg(&channel)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let source: HashMap<_, _> = pictures(&ffmpeg, &channel).into_iter().collect();
+        assert_eq!(source.len(), SECONDS * 10);
+
+        let clip = axum::body::Bytes::from(std::fs::read(&channel).unwrap());
+        let router = axum::Router::new().route(
+            "/channel.mkv",
+            axum::routing::get(move || {
+                let mut rest = clip.clone();
+                async move {
+                    axum::body::Body::from_stream(async_stream::stream! {
+                        let tenth = rest.len() / (SECONDS * 10);
+                        yield Ok::<_, std::io::Error>(rest.split_to(tenth * 10 * BURST));
+                        while rest.len() >= tenth {
+                            sleep(Duration::from_millis(100)).await;
+                            yield Ok(rest.split_to(tenth));
+                        }
+                        std::future::pending::<()>().await;
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/channel.mkv", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let manager = PlaybackManager::new(Config {
+            ffmpeg: ffmpeg.clone().into(),
+            ffprobe: ffprobe.into(),
+            root: root.path().join("media"),
+            max_sessions: 2,
+            ttl: Duration::from_secs(60),
+        });
+        let mut starts = Vec::new();
+        for name in ["first", "late"] {
+            let output = manager
+                .prepare_shared_with_selection(
+                    url.clone(),
+                    HashMap::new(),
+                    0.0,
+                    Some(Capabilities::default()),
+                    false,
+                    true,
+                    TrackSelection {
+                        subtitle_track_index: Some(2),
+                        ..TrackSelection::default()
+                    },
+                    "scope".into(),
+                )
+                .await
+                .unwrap()
+                .start()
+                .await
+                .unwrap();
+            assert_eq!(
+                (output.format.as_str(), output.video_mode.as_str()),
+                ("hls", "copy")
+            );
+            assert_eq!(manager.source_upstream_connections(&url), 1);
+            sleep(Duration::from_secs(8)).await;
+            let playlist =
+                String::from_utf8(served(&manager, &output, "index.m3u8").await).unwrap();
+            let mut shown = Vec::new();
+            for file in playlist.lines().filter(|line| line.ends_with(".ts")) {
+                let piece = root.path().join(format!("{name}-{file}"));
+                std::fs::write(&piece, served(&manager, &output, file).await).unwrap();
+                let piece = pictures(&ffmpeg, &piece);
+                let (start, end) = (piece[0].0, piece[piece.len() - 1].0 + PICTURE_MILLIS);
+                let captions = file.replace("segment-", "index").replace(".ts", ".vtt");
+                let captions =
+                    String::from_utf8(served(&manager, &output, &captions).await).unwrap();
+                let listed: Vec<_> = captions
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("second ")?.parse::<i64>().ok())
+                    .collect();
+                let due: Vec<_> = (0..SECONDS as i64)
+                    .filter(|second| second * 1000 < end && second * 1000 + 900 > start)
+                    .collect();
+                assert_eq!(listed, due, "{name}: captions of {start} to {end} ms");
+                for second in listed {
+                    let cue = format!(
+                        "00:00:{second:02}.000 --> 00:00:{second:02}.900\nsecond {second:02}\n"
+                    );
+                    assert!(captions.contains(&cue), "{name}: {captions}");
+                }
+                shown.extend(piece);
+            }
+            assert!(
+                shown.len() >= 75,
+                "{name}: {} pictures in {playlist}",
+                shown.len()
+            );
+            assert_eq!(shown[0].0 % 2500, 0, "{name}: starts with a whole segment");
+            for pair in shown.windows(2) {
+                assert_eq!(pair[1].0 - pair[0].0, PICTURE_MILLIS, "{name}: no gap");
+            }
+            for (time, content) in &shown {
+                assert_eq!(
+                    source.get(time),
+                    Some(content),
+                    "{name}: picture at {time} ms"
+                );
+            }
+            starts.push(shown[0].0);
+        }
+        assert!(
+            starts[1] > starts[0],
+            "a late output starts at the live edge: {starts:?}"
+        );
+        manager.shutdown().await;
+        server.abort();
     }
 }
