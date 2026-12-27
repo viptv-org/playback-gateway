@@ -12,7 +12,7 @@ case "$mode" in
   torrent) test_name=workers::torrent_tests::real_torrent_viewers_share_output_seek_and_reap_owned_input ;;
   rolling-torrent) test_name=workers::torrent_tests::rolling_torrent_viewers_decode_seek_with_bounded_input ;;
   stored-rar) test_name=workers::archive_tests::real_stored_multivolume_torrent_archive_hls_shares_and_seeks ;;
-  compressed-rar) test_name=workers::archive_tests::real_compressed_torrent_archive_hls_extracts_before_playback ;;
+  compressed-rar) test_name=workers::archive_tests::compressed_torrent_archive_is_refused_and_reclaimed ;;
   egress) test_name=workers::security_tests::real_torrent_disguised_playlist_cannot_contact_private_child ;;
   bounded-archive) test_name=workers::archive_tests::real_archive_spool_kernel_enospc_is_processing_error_and_removes_partial_output ;;
   *) echo 'Fixture mode must be all, torrent, rolling-torrent, stored-rar, compressed-rar, bounded-archive or egress' >&2; exit 2 ;;
@@ -35,7 +35,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 args=(--detach --pull=never --init --user 10001:10001 --network none --read-only --no-healthcheck
   --cap-drop ALL --security-opt no-new-privileges --memory 2g --memory-swap 2g --pids-limit 256 --cpus 2
-  --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777)
+  --tmpfs /tmp:rw,nosuid,nodev,size=1200m,mode=1777)
 if [[ "$mode" == bounded-archive ]]; then
   args+=(--tmpfs /var/lib/playback-gateway/archive-cache:rw,noexec,nosuid,nodev,size=2m,uid=10001,gid=10001,mode=0700
     --env PLAYBACK_TEST_ARCHIVE_CACHE=/var/lib/playback-gateway/archive-cache)

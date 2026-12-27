@@ -18,4 +18,5 @@ with tempfile.TemporaryDirectory(prefix='gateway-torrent-qualification-') as dir
     for path in [worker,seeder]: path.chmod(0o700)
     env.update(TORRENT_WORKER=str(worker), TORRENT_TEST_SEEDER=str(seeder),
                PLAYBACK_TEST_FFMPEG=env.get('FFMPEG_PATH','ffmpeg'), PLAYBACK_TEST_FFPROBE=env.get('FFPROBE_PATH','ffprobe'))
-    subprocess.run(['cargo','test','-p','playback-gateway','torrent_tests::','--','--ignored','--test-threads=1'], cwd=root, env=env, check=True)
+    subprocess.run(['cargo','test','-p','playback-gateway','--lib','--','torrent_tests::','archive_tests::','security_tests::',
+                    '--ignored','--test-threads=1','--skip','enospc'], cwd=root, env=env, check=True)

@@ -33,8 +33,8 @@ CARGO_BUILD_JOBS=2 cargo test --locked -p playback-gateway --test torrent_browse
 binary=$(python3 -c 'import json,sys; rows=[json.loads(line) for line in open(sys.argv[1])]; bins=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="torrent_browser" and r.get("executable")]; assert len(bins)==1; print(bins[0])' "$q/compile.json")
 args=(--detach --pull=never --init --network none --read-only --no-healthcheck
  --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add KILL
- --security-opt no-new-privileges --memory 1g --memory-swap 1g --pids-limit 256 --cpus 2
- --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 --user 0:0
+ --security-opt no-new-privileges --memory 2g --memory-swap 2g --pids-limit 256 --cpus 2
+ --tmpfs /tmp:rw,nosuid,nodev,size=1200m,mode=1777 --user 0:0
  --env PLAYBACK_TEST_ISOLATED_NETWORK=container --env PLAYBACK_TEST_SERVICE_BINARY=/usr/local/bin/playback-gateway
  --env PLAYBACK_TEST_FFMPEG=/opt/ffmpeg/bin/ffmpeg --env PLAYBACK_TEST_FFPROBE=/opt/ffmpeg/bin/ffprobe
  --mount "type=bind,source=$binary,target=/fixtures/browser-fixture,readonly"
