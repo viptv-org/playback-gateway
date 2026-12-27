@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 use tokio::io::AsyncBufReadExt;
 
 const SHORT_SECONDS: f64 = 10.0;
-const REREAD_SECONDS: u32 = 30;
 const REREAD_LIMIT: Duration = Duration::from_secs(20);
 /// Outlasts what a player holds after its last fetch.
 const PLAYER_BUFFER: Duration = Duration::from_secs(60);
@@ -140,13 +139,10 @@ async fn reread(source: &Source, reached: f64, reader: Reader) -> End {
         Reconnect::OnDemandBrief,
     );
     cmd.args(["-select_streams", "V:0", "-read_intervals"])
-        .arg(format!(
-            "{:.3}%+{REREAD_SECONDS}",
-            source.origin + reached + ahead
-        ))
+        .arg(format!("{:.3}%", source.origin + reached + ahead))
         .args([
             "-show_entries",
-            "packet=pts_time:format=size",
+            "packet=pts_time,dts_time:format=size",
             "-of",
             "compact",
             "-i",
@@ -175,17 +171,21 @@ async fn read_on(source: &Source, reached: f64, owned: &mut ProbeChild) -> Optio
     let mut lines = tokio::io::BufReader::new(child.stdout.take()?).lines();
     let stderr = child.stderr.take()?;
     let packets = async {
-        let mut sized = false;
+        let (mut sized, mut timed, mut untimed) = (false, false, false);
         while let Some(line) = lines.next_line().await.ok()? {
-            let number = |field: &str| line.split_once(field)?.1.parse::<f64>().ok();
-            if number("pts_time=")
-                .is_some_and(|time| time - source.origin > reached + SHORT_SECONDS / 2.0)
-            {
+            let number = |name: &str| {
+                line.split('|')
+                    .find_map(|field| field.strip_prefix(name)?.parse::<f64>().ok())
+            };
+            let time = number("pts_time=").or_else(|| number("dts_time="));
+            if time.is_some_and(|time| time - source.origin > reached + SHORT_SECONDS / 2.0) {
                 return None;
             }
+            timed |= time.is_some();
+            untimed |= line.starts_with("packet|") && time.is_none();
             sized |= number("size=").is_some();
         }
-        Some(sized)
+        (timed || !untimed).then_some(sized)
     };
     let (sized, errors) = tokio::try_join!(
         async { packets.await.ok_or(()) },

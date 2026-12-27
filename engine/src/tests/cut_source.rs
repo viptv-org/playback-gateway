@@ -19,7 +19,7 @@ impl Job {
         crate::scripts::install_script(
             &probe,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n*packet=pts_time:format=size*)\nprintf '%s\\n' \"$*\" >> \"$0.reread\"\n{reread}\n;;\n*) printf '%s' '{FACTS}{duration}}}}}' ;;\nesac\n"
+                "#!/bin/sh\ncase \"$*\" in\n*packet=pts_time,dts_time:format=size*)\nprintf '%s\\n' \"$*\" >> \"$0.reread\"\n{reread}\n;;\n*) printf '%s' '{FACTS}{duration}}}}}' ;;\nesac\n"
             ),
         );
         crate::scripts::install_script(
@@ -136,7 +136,10 @@ const FINISH: &str = "printf '#EXT-X-ENDLIST\\n' >> \"$last.tmp\"\nmv \"$last.tm
 async fn a_job_that_stops_short_is_finished_only_when_nothing_follows() {
     use source_end::End::{Cut, Reached};
     for (name, reread, expected) in [
-        ("the film goes on", "printf 'packet|pts_time=35.000000\\nformat|size=1000\\n'", Cut),
+        ("the film goes on", "printf 'packet|pts_time=35.000000|dts_time=N/A\\nformat|size=1000\\n'", Cut),
+        ("a transport stream goes on", "printf 'packet|pts_time=35.000000|dts_time=34.960000|\\nformat|size=1000\\n'", Cut),
+        ("only decode times", "printf 'packet|pts_time=N/A|dts_time=35.000000\\nformat|size=1000\\n'", Cut),
+        ("no times", "printf 'packet|pts_time=N/A|dts_time=N/A\\nformat|size=1000\\n'", Cut),
         ("nothing follows", "printf 'format|size=1000\\n'", Reached),
         ("only the known part follows", "printf 'packet|pts_time=9.900000\\nformat|size=1000\\n'", Reached),
         ("damaged pictures", "printf 'format|size=1000\\n'; echo '[h264 @ 0x55d0] error while decoding MB 1 2' >&2", Reached),
