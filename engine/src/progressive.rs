@@ -227,7 +227,9 @@ impl PlaybackManager {
             0.0,
             permits.clone(),
             (container.file(), container.content_type()),
-            Some(PROGRESSIVE_EVICT_AFTER),
+            fmp4::Viewer::Live {
+                evict_after: Some(PROGRESSIVE_EVICT_AFTER),
+            },
         );
         // The joiner also stops when the viewer's stream closes (release,
         // failure, eviction, teardown); a live body still ends in error.
@@ -440,7 +442,13 @@ mod tests {
             0.0,
             permits,
             file,
-            live.then_some(PROGRESSIVE_EVICT_AFTER),
+            if live {
+                fmp4::Viewer::Live {
+                    evict_after: Some(PROGRESSIVE_EVICT_AFTER),
+                }
+            } else {
+                fmp4::Viewer::OnDemand
+            },
         );
         (stream, writer, slots)
     }
@@ -530,7 +538,9 @@ mod tests {
             0.0,
             permits,
             ("stream.ts", "video/mp2t"),
-            Some(Duration::from_millis(200)),
+            fmp4::Viewer::Live {
+                evict_after: Some(Duration::from_millis(200)),
+            },
         );
         // Never consumed: fill the bounded channel and the pipe.
         let producer = tokio::spawn(async move {

@@ -299,9 +299,14 @@ impl PlaybackManager {
                 _provider: provider_permit,
             });
             let started = Instant::now();
-            let direct =
-                direct::Direct::prepare(validated.clone(), &headers, "auto", permits.clone())
-                    .await?;
+            let direct = direct::Direct::prepare_with(
+                validated.clone(),
+                &headers,
+                "auto",
+                Some(permits.clone()),
+                live,
+            )
+            .await?;
             let format = direct.format.clone();
             let id = Uuid::new_v4().to_string();
             let capability = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -620,10 +625,15 @@ impl PlaybackManager {
             && direct_play_allowed(&caps, std::env::var("PLAYBACK_DIRECT_PLAY").ok().as_deref())
         {
             if let Some(format) = direct_format(&probe, &caps, selected_input, &selection) {
-                let transport =
-                    direct::Direct::prepare(validated.clone(), &headers, format, permits.clone())
-                        .await
-                        .ok();
+                let transport = direct::Direct::prepare_with(
+                    validated.clone(),
+                    &headers,
+                    format,
+                    Some(permits.clone()),
+                    live,
+                )
+                .await
+                .ok();
                 let muxed_fmp4_passthrough = match &transport {
                     Some(transport)
                         if format == "hls"
@@ -1565,8 +1575,18 @@ impl PlaybackManager {
                     }
                     let output = child.stdout.take().ok_or("Media output unavailable")?;
                     let progress = child.stderr.take().ok_or("Media progress unavailable")?;
-                    let stream =
-                        fmp4::Stream::new(output, progress, position, session.permits.clone());
+                    let viewer = if live {
+                        fmp4::Viewer::Live { evict_after: None }
+                    } else {
+                        fmp4::Viewer::OnDemand
+                    };
+                    let stream = fmp4::Stream::new(
+                        output,
+                        progress,
+                        position,
+                        session.permits.clone(),
+                        viewer,
+                    );
                     session.child = Some(child);
                     session.upstream = session
                         .ingest

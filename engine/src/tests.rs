@@ -6,6 +6,7 @@ mod compat;
 mod disguised;
 mod hdr;
 mod lifecycle;
+mod live_end;
 mod probe;
 mod receiver;
 mod recovery;
