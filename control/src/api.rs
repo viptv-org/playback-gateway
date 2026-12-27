@@ -941,13 +941,13 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
         let ffmpeg = scripts.path().join("ffmpeg");
         crate::scripts::install_script(
             &ffprobe,
-            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 5\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo 'ffprobe version 6.1.1-timeout-fixture'\n  exit 0\nfi\nsleep 30\nexit 0\n",
         );
         crate::scripts::install_script(&ffmpeg, "#!/bin/sh\nexit 0\n");
         let (healthy, logged) = crate::log_capture::with_logs(crate::startup::check_media_options(
             &ffmpeg,
             &ffprobe,
-            Duration::from_millis(100),
+            Duration::from_secs(5),
         ))
         .await;
         let (_root, workers, _p) = fixture(false).await;
@@ -968,7 +968,7 @@ printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","wi
             logged.contains("ffprobe version 6.1.1-timeout-fixture"),
             "{logged}"
         );
-        assert!(logged.contains("timed out after 100 ms"), "{logged}");
+        assert!(logged.contains("timed out after 5000 ms"), "{logged}");
         workers.shutdown().await;
     }
 
@@ -1417,11 +1417,10 @@ exec sleep 30
                 false,
             ),
         ] {
-            std::fs::write(
-                root.path().join("probe"),
+            crate::scripts::install_script(
+                &root.path().join("probe"),
                 format!("#!/bin/sh\nprintf '%s' '{probe_json}'\n"),
-            )
-            .unwrap();
+            );
             let body = json!({
                 "namespace": "fixture",
                 "input": {"url": url, "live": false},
@@ -1446,7 +1445,12 @@ exec sleep 30
                 body.to_string(),
             )
             .await;
-            assert_eq!(status, StatusCode::CREATED, "{case}");
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{case}: {}",
+                String::from_utf8_lossy(&created)
+            );
             let created: Value = serde_json::from_slice(&created).unwrap();
             assert_eq!(created["playback"]["video_mode"], expected_video_mode, "{case}");
             let args = std::fs::read_to_string(root.path().join("encoder.args")).unwrap();
