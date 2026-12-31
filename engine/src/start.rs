@@ -1838,6 +1838,12 @@ impl PlaybackManager {
                     audio_readiness.report(ready);
                 }
                 if ready {
+                    if copy_video && !live {
+                        if let Err(reason) = hls::check_copied_vod(&dir, demuxed_fmp4_hls).await {
+                            session.cleanup().await;
+                            return Err(reason);
+                        }
+                    }
                     break;
                 }
                 if source_ended() {

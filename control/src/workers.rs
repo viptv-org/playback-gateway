@@ -3,7 +3,7 @@ use crate::{
     credentials::{Credentials, Principal, Scope},
     media_capacity::MediaCapacity,
     network::{EgressProxy, NetworkPolicy, TrustedRange},
-    protocol::{CreateSession, OutputProtocol},
+    protocol::{Conversion, CreateSession, OutputProtocol},
     sessions::{Failure, Reservation, Sessions, Status, Viewer},
     sources::{ResolvedSource, Sources},
 };
@@ -552,19 +552,18 @@ impl Workers {
             // nested-resource mediation, never a raw FFmpeg header fallback.
             headers.insert(playback_engine::NORMALIZE_HLS_HEADER.into(), "1".into());
         }
-        let prepared = tokio::time::timeout(
-            deadline.saturating_sub(started.elapsed()),
-            self.engine.prepare_shared_with_selection(
-                source_url,
-                headers,
+        let prepare = |conversion| {
+            Box::pin(self.engine.prepare_shared_with_selection(
+                source_url.clone(),
+                headers.clone(),
                 request.position_seconds,
-                Some(caps),
-                request.output.conversion != crate::protocol::Conversion::Auto,
+                Some(caps.clone()),
+                conversion != Conversion::Auto,
                 request.input.live,
                 TrackSelection {
-                    conversion_reason: match request.output.conversion {
-                        crate::protocol::Conversion::Audio => Some("audio-codec".into()),
-                        crate::protocol::Conversion::Video => Some("video-codec".into()),
+                    conversion_reason: match conversion {
+                        Conversion::Audio => Some("audio-codec".into()),
+                        Conversion::Video => Some("video-codec".into()),
                         _ => None,
                     },
                     audio_track_index: request.output.audio_track,
@@ -576,7 +575,11 @@ impl Workers {
                     subtitle_mode: request.output.subtitle_mode,
                 },
                 request.namespace.clone(),
-            ),
+            ))
+        };
+        let prepared = tokio::time::timeout(
+            deadline.saturating_sub(started.elapsed()),
+            prepare(request.output.conversion),
         )
         .await
         .map_err(|_| "startup_timeout")?
@@ -700,7 +703,24 @@ impl Workers {
         }
         let remaining = deadline.saturating_sub(started.elapsed());
         let operation = service_telemetry::observe(service_telemetry::Operation::EngineStart);
-        let opening = tokio::time::timeout(remaining, prepared.start());
+        let opening = tokio::time::timeout(remaining, async {
+            let result = prepared.start().await.map_err(start_failure);
+            if !matches!(result, Err(Failure::UnsupportedOutput))
+                || request.input.live
+                || request.output.conversion != Conversion::Auto
+            {
+                return result;
+            }
+            let retry = prepare(Conversion::Video).await.map_err(start_failure)?;
+            let plan = retry.plan.as_ref().ok_or(Failure::UnsupportedOutput)?;
+            let timestamp = now.saturating_add(started.elapsed().as_secs());
+            self.sessions
+                .lock()
+                .map_err(|_| Failure::ProcessingFailed)?
+                .retry_video(&job, request, plan, timestamp)?;
+            tracing::info!("Retrying incompatible copied VOD with video encoding");
+            retry.start().await.map_err(start_failure)
+        });
         tokio::pin!(opening);
         let mut renewal = tokio::time::interval(Duration::from_secs(20));
         renewal.tick().await;
@@ -720,25 +740,15 @@ impl Workers {
                 operation.finish(service_telemetry::Outcome::Success);
                 response
             }
-            Ok(Err(reason))
-                if reason == playback_engine::MSG_PLAYBACK_CAPACITY
-                    || reason == playback_engine::MSG_INGEST_CAPACITY =>
-            {
-                operation.finish(service_telemetry::Outcome::Failed(
-                    service_telemetry::Failure::Capacity,
-                ));
-                guard.failure = if reason == playback_engine::MSG_INGEST_CAPACITY {
-                    Failure::InputCapacity
-                } else {
-                    Failure::OutputCapacity
-                };
+            Ok(Err(failure)) => {
+                operation.finish(service_telemetry::Outcome::Failed(match failure {
+                    Failure::InputCapacity | Failure::OutputCapacity | Failure::EncoderCapacity => {
+                        service_telemetry::Failure::Capacity
+                    }
+                    _ => service_telemetry::Failure::Decode,
+                }));
+                guard.failure = failure;
                 return Err(guard.failure.code());
-            }
-            Ok(Err(_)) => {
-                operation.finish(service_telemetry::Outcome::Failed(
-                    service_telemetry::Failure::Decode,
-                ));
-                return Err(Failure::ProcessingFailed.code());
             }
             Err(_) => {
                 operation.finish(service_telemetry::Outcome::Failed(
@@ -1373,6 +1383,15 @@ impl Drop for ActivationClaim<'_> {
         }
     }
 }
+fn start_failure(reason: String) -> Failure {
+    match reason.as_str() {
+        playback_engine::MSG_PLAYBACK_CAPACITY => Failure::OutputCapacity,
+        playback_engine::MSG_INGEST_CAPACITY => Failure::InputCapacity,
+        playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE => Failure::UnsupportedOutput,
+        _ => Failure::ProcessingFailed,
+    }
+}
+
 struct Startup<'a> {
     workers: &'a Workers,
     job: String,

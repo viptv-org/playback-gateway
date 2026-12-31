@@ -586,11 +586,7 @@ impl PlaybackManager {
             if mime == "application/vnd.apple.mpegurl" && stable_target_duration {
                 bytes = stable_hls_target_duration(bytes);
                 let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid HLS output")?;
-                if let Some(advertised) = text.lines().find_map(|line| {
-                    line.strip_prefix("#EXT-X-TARGETDURATION:")?
-                        .parse::<u32>()
-                        .ok()
-                }) {
+                if let Some(advertised) = hls::advertised_target(text) {
                     let target = {
                         let mut sessions = self.sessions.lock().await;
                         let session = sessions.get_mut(id).ok_or("Media expired")?;

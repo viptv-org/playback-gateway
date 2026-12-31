@@ -4,10 +4,7 @@ use super::*;
 // two seconds. Copied HLS cuts at keyframes so each fragment starts decodably.
 pub(super) const HLS_INITIAL_SEGMENT_SECONDS: u32 = 1;
 pub(super) const HLS_SEGMENT_SECONDS: u32 = 2;
-// Standard x264/x265 VOD encodes commonly emit 3-6s GOPs after short 1-2s
-// opening scenes. Flooring copied VOD playlists at 6s keeps EXT-X-TARGETDURATION
-// within the <=6s delivery gate while preventing spurious mid-episode 406
-// escalations; pathological >6s GOP streams still return 406 and escalate.
+// A copied VOD may have 3-6s GOPs after short opening scenes.
 pub(super) const HLS_COPIED_VOD_TARGET_DURATION: u32 = 6;
 pub(super) const HLS_WINDOW_SECONDS: u32 = 120;
 pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
@@ -583,6 +580,29 @@ pub(super) fn scale_filter_for(video: &ProbeStream, width: u32, height: u32) -> 
         scale_filter(width, height)
     }
 }
+pub(super) fn advertised_target(playlist: &str) -> Option<u32> {
+    playlist.lines().find_map(|line| {
+        line.strip_prefix("#EXT-X-TARGETDURATION:")?.parse().ok()
+    })
+}
+
+pub(super) async fn check_copied_vod(dir: &std::path::Path, demuxed: bool) -> Result<(), String> {
+    for name in ["index.m3u8", "audio.m3u8"].into_iter().take(if demuxed { 2 } else { 1 }) {
+        let mut header = String::new();
+        tokio::fs::File::open(dir.join(name))
+            .await
+            .map_err(|_| "Media not found")?
+            .take(4096)
+            .read_to_string(&mut header)
+            .await
+            .map_err(|_| "Invalid HLS output")?;
+        if advertised_target(&header).ok_or("Invalid HLS output")? > HLS_COPIED_VOD_TARGET_DURATION {
+            return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn stable_hls_target_duration(bytes: Vec<u8>) -> Vec<u8> {
     let mut playlist = match String::from_utf8(bytes) {
         Ok(playlist) => playlist,

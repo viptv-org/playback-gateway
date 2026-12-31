@@ -112,8 +112,10 @@ pub enum Failure {
     SourceUnavailable,
     SourceConnectionLimit,
     UnsupportedMedia,
+    UnsupportedOutput,
     InputCapacity,
     OutputCapacity,
+    EncoderCapacity,
     ProcessingFailed,
     StartupTimeout,
 }
@@ -123,8 +125,10 @@ impl Failure {
             Self::SourceUnavailable => "source_unavailable",
             Self::SourceConnectionLimit => "source_connection_limit",
             Self::UnsupportedMedia => "unsupported_media",
+            Self::UnsupportedOutput => "unsupported_output",
             Self::InputCapacity => "input_capacity",
             Self::OutputCapacity => "output_capacity",
+            Self::EncoderCapacity => "encoder_capacity",
             Self::ProcessingFailed => "processing_failed",
             Self::StartupTimeout => "startup_timeout",
         }
@@ -134,8 +138,10 @@ impl Failure {
             Self::SourceUnavailable,
             Self::SourceConnectionLimit,
             Self::UnsupportedMedia,
+            Self::UnsupportedOutput,
             Self::InputCapacity,
             Self::OutputCapacity,
+            Self::EncoderCapacity,
             Self::ProcessingFailed,
             Self::StartupTimeout,
         ]
@@ -812,6 +818,46 @@ impl Sessions {
             stopped_idle,
         })
     }
+    pub(crate) fn retry_video(
+        &mut self,
+        id: &str,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+        now: u64,
+    ) -> Result<(), Failure> {
+        let job = self.jobs.get(id).ok_or(Failure::ProcessingFailed)?;
+        let digest = request_digest(request).map_err(|_| Failure::UnsupportedOutput)?;
+        if job.live
+            || job.state != JobState::Starting
+            || job.plan.video_mode != "copy"
+            || plan.video_mode != "encode"
+            || plan.format != "hls"
+            || !plan.shareable
+            || job.plan.audio_track != plan.audio_track
+            || job.plan.subtitle_track != plan.subtitle_track
+            || job.viewers.is_empty()
+            || job.viewers.iter().any(|id| {
+                self.viewers.get(id).is_none_or(|viewer| {
+                    viewer.request_hash != digest || viewer.view.expires_at <= now
+                })
+            })
+        {
+            return Err(Failure::UnsupportedOutput);
+        }
+        let (input, fingerprint) = job_identity(request, plan).map_err(|_| Failure::UnsupportedOutput)?;
+        if self.encoders_full() {
+            return Err(Failure::EncoderCapacity);
+        }
+        if self.jobs.values().any(|other| other.fingerprint == fingerprint && !other.source_cut) {
+            return Err(Failure::OutputCapacity);
+        }
+        let job = self.jobs.get_mut(id).ok_or(Failure::ProcessingFailed)?;
+        job.input = input;
+        job.fingerprint = fingerprint;
+        job.plan = plan.clone();
+        Ok(())
+    }
+
     pub fn ready(&mut self, id: &str, now: u64) -> bool {
         let Some(job) = self.jobs.get_mut(id) else {
             return false;
