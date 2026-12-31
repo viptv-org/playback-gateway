@@ -63,7 +63,16 @@ async fn open_segment_growth_and_stalled_leased_process_are_reaped() {
         },
     );
     assert!(manager.heartbeat("id").await);
-    manager.reap().await;
+    let teardown = async {
+        while manager.active_count().await != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!manager.stop("id").await);
+        manager.settle_cancelled_inputs().await;
+        assert_eq!(manager.available_output_slots(), 1);
+        assert!(!dir.exists());
+    };
+    tokio::join!(biased; teardown, manager.reap());
     assert!(!dir.exists());
     assert_eq!(manager.active_count().await, 0);
     assert!(manager.slots.clone().try_acquire_owned().is_ok());

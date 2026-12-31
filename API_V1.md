@@ -183,6 +183,19 @@ requires a verified keyframe within six seconds before the requested position.
 If copying is impossible, automatic mode can encode video and audio-only
 conversion returns `unsupported_output`.
 
+Managed on-demand HLS with copied video advertises a fixed six-second target
+for video and separate audio. If startup produces a longer target or a segment
+over 32 MiB, `auto` tries one H.264 encode on the same input within the original
+startup deadline. The requested position, track selection, receiver limits and
+encoder quota still apply. The ready viewer reports the actual output modes.
+
+If a copy exceeds either limit after publication, its viewers fail with
+`compatible_delivery_required`. A GET or HEAD with the original media capability
+returns HTTP 406 until release, expiry or key revocation. To continue, open a
+new session at the current playback position with `conversion` set to `video`.
+The gateway remembers up to 1,024 rejected copy plans for five minutes so a
+fresh automatic request for the same plan skips the copy.
+
 This is a schema example, not a playable public URL. Live `progressive` is
 accepted only for the supported subset described in
 [progressive live delivery](#progressive-live-delivery), which also states the

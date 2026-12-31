@@ -11,16 +11,21 @@ use axum::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires real FFmpeg/ffprobe; isolated authenticated ranged MP4"]
 async fn real_header_media_uses_owned_capability_without_child_credentials_and_decodes() {
-    qualify(false, false, false).await;
+    qualify(false, false, false, "50").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires real FFmpeg/ffprobe; isolated authenticated ranged MP4"]
+async fn real_long_gop_vod_serves_a_decodable_segment_from_the_ready_viewer() {
+    qualify(false, false, false, "200").await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires real FFmpeg/ffprobe; native MP4 original and cross-authority ranges"]
 async fn real_native_mp4_prefers_owned_seekable_original_and_falls_back_for_other_codecs() {
-    qualify(true, false, false).await;
-    qualify(true, false, true).await;
-    qualify(true, true, false).await;
+    qualify(true, false, false, "50").await;
+    qualify(true, false, true, "50").await;
+    qualify(true, true, false, "50").await;
 }
-async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
+async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool, gop: &str) {
     let ffmpeg = std::env::var("PLAYBACK_TEST_FFMPEG").expect("real FFmpeg path");
     let ffprobe = std::env::var("PLAYBACK_TEST_FFPROBE").expect("real FFprobe path");
     let root = tempfile::tempdir().unwrap();
@@ -48,7 +53,7 @@ async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
             "-preset",
             "ultrafast",
             "-g",
-            "50",
+            gop,
             "-c:a",
             "aac",
             "-movflags",
@@ -174,9 +179,11 @@ async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
         )
         .unwrap();
     let principal = credentials.authenticate(&key.secret, 0).unwrap();
-    let workers = Workers::new(engine, credentials, NetworkPolicy::loopback_fixture())
-        .await
-        .unwrap();
+    let workers = Arc::new(
+        Workers::new(engine, credentials, NetworkPolicy::loopback_fixture())
+            .await
+            .unwrap(),
+    );
     let mut request = tests::request(640);
     request.input.live = false;
     request.input.url = input_url;
@@ -190,17 +197,25 @@ async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
     if native {
         request.output.protocol = OutputProtocol::NativeMp4;
         request.position_seconds = 2.5;
+    } else {
+        request.output.receiver = Some(crate::protocol::Receiver {
+            hls_ts_only: true,
+            ..Default::default()
+        });
+        request.output.audio_track = Some(1);
     }
     if headerless_redirect {
         request.input.headers.clear();
     }
+    let now = crate::key_api::now().unwrap() as u64;
+    let started = Instant::now();
     let first = workers
-        .create(&principal, &request, "first", 0)
+        .create(&principal, &request, "first", now)
         .await
         .unwrap();
     assert_eq!(first.status, Status::Ready);
     let second = workers
-        .create(&principal, &request, "second", 1)
+        .create(&principal, &request, "second", now + 1)
         .await
         .unwrap();
     assert_eq!(first.job_id, second.job_id);
@@ -249,6 +264,35 @@ async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
         let path = root.path().join("delivered.mp4");
         std::fs::write(&path, bytes).unwrap();
         path
+    } else if !native {
+        let delivery = workers.delivery(&principal, &first, now).unwrap().unwrap();
+        let app = crate::api::router(crate::api::Api {
+            workers: workers.clone(),
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            media_healthy: true,
+            media_origins: Arc::from([]),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let playlist_url = format!("http://{}{}", listener.local_addr().unwrap(), delivery.url);
+        let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let playlist = client.get(&playlist_url).send().await.unwrap();
+        assert_eq!(playlist.status(), 200, "ready video mode {}", delivery.video_mode);
+        let text = playlist.text().await.unwrap();
+        let segment = text.lines().find(|line| line.ends_with(".ts")).unwrap();
+        let segment_url = reqwest::Url::parse(&playlist_url).unwrap().join(segment).unwrap();
+        let response = client.get(segment_url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.bytes().await.unwrap();
+        assert!(!bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(delivery.video_mode, if gop == "200" { "encode" } else { "copy" });
+        assert_eq!(delivery.selected_audio.unwrap().input_index, 1);
+        eprintln!("GOP {gop}, {} ms to first segment, {} bytes", started.elapsed().as_millis(), bytes.len());
+        gateway.abort();
+        let path = root.path().join("delivered.ts");
+        std::fs::write(&path, bytes).unwrap();
+        path
     } else {
         root.path()
             .join("media")
@@ -281,8 +325,8 @@ async fn qualify(native: bool, other_codec: bool, headerless_redirect: bool) {
         .credentials
         .revoke(tests::BOOTSTRAP, &principal.key.id)
         .unwrap();
-    workers.reap(2).await.unwrap();
-    workers.reap(18).await.unwrap();
+    workers.reap(now + 2).await.unwrap();
+    workers.reap(now + 18).await.unwrap();
     assert_eq!(workers.engine.active_count().await, 0);
     assert_eq!(workers.sessions.lock().unwrap().job_count(), 0);
     workers.shutdown().await;

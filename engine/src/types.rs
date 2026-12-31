@@ -150,6 +150,22 @@ impl Receiver {
     }
 }
 impl Capabilities {
+    pub fn h264_encode_bounds(&self) -> Option<(u32, u32)> {
+        const H264_ENCODE_LEVEL: u32 = 40;
+        if !self.h264 {
+            return None;
+        }
+        let (width, height) = dimensions(self).ok()?;
+        if let Some(receiver) = &self.receiver {
+            let limit = receiver.video_limit("h264", width, height)?;
+            if limit.max_level.is_some_and(|level| level < H264_ENCODE_LEVEL) {
+                return None;
+            }
+            return Some(receiver.h264_encode_bounds(width, height));
+        }
+        Some((width.min(1920), height.min(1080)))
+    }
+
     pub(super) fn receiver_hls_ts(&self) -> bool {
         self.receiver.as_ref().is_some_and(|receiver| receiver.hls_ts_only)
     }

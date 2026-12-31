@@ -124,6 +124,8 @@ impl PlaybackManager {
             session.cleanup().await;
             true
         } else {
+            // The watchdog removes the session before it can await the child.
+            let _retiring = self.watchdog_cleanup.lock().await;
             false
         }
     }
@@ -437,6 +439,7 @@ impl PlaybackManager {
             stable_target_duration,
             shared_caption,
             on_demand,
+            copied,
             caption_deleted_below,
             av_deleted_below,
             audio_deleted_below,
@@ -463,6 +466,7 @@ impl PlaybackManager {
                     .and_then(|ingest| ingest.captions.clone())
                     .zip(session.caption_track),
                 session.throttle.enabled,
+                session.throttle.copied.clone(),
                 session.throttle.caption_deleted_below(),
                 session.throttle.deleted_below(),
                 session.throttle.audio_deleted_below(),
@@ -555,7 +559,12 @@ impl PlaybackManager {
                 return Err("Media not found".to_owned());
             }
         };
-        if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+        if copied.is_some() && matches!(mime, "video/mp2t" | "video/iso.segment")
+            && metadata.len() > hls::HLS_MAX_SEGMENT_BYTES
+        {
+            return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
+        }
+        if !metadata.is_file() || metadata.len() > hls::HLS_MAX_SEGMENT_BYTES {
             return Err("Media not found".into());
         }
         let length = metadata.len();
@@ -579,6 +588,9 @@ impl PlaybackManager {
                     av_deleted_below
                 };
                 bytes = hls::retain_reclaimed_prefix(bytes, first_retained);
+                if let Some(checks) = copied.filter(|_| matches!(file, "index.m3u8" | "audio.m3u8")) {
+                    checks.check(&path, &bytes, file == "audio.m3u8").await?;
+                }
                 if first_retained == 0 {
                     bytes = hls::vod_start_playlist(bytes);
                 }
@@ -586,11 +598,7 @@ impl PlaybackManager {
             if mime == "application/vnd.apple.mpegurl" && stable_target_duration {
                 bytes = stable_hls_target_duration(bytes);
                 let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid HLS output")?;
-                if let Some(advertised) = text.lines().find_map(|line| {
-                    line.strip_prefix("#EXT-X-TARGETDURATION:")?
-                        .parse::<u32>()
-                        .ok()
-                }) {
+                if let Some(advertised) = hls::advertised_target(text) {
                     let target = {
                         let mut sessions = self.sessions.lock().await;
                         let session = sessions.get_mut(id).ok_or("Media expired")?;
