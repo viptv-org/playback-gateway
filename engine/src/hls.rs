@@ -879,8 +879,21 @@ pub(super) fn media_type(file: &str) -> Option<&'static str> {
 // keyframe. Poll even while leases are refreshed. These are watchdog limits,
 // not hard disk quotas: deploy the media root on a quota-limited filesystem.
 pub(super) async fn cache_safe(dir: &std::path::Path, stall_limit: Option<Duration>) -> bool {
+    check_cache(dir, stall_limit).await.is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CacheFailure {
+    SegmentTooLarge,
+    Other,
+}
+
+pub(super) async fn check_cache(
+    dir: &std::path::Path,
+    stall_limit: Option<Duration>,
+) -> Result<(), CacheFailure> {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return false;
+        return Err(CacheFailure::Other);
     };
     let demuxed = tokio::fs::try_exists(dir.join("audio.m3u8"))
         .await
@@ -894,7 +907,7 @@ pub(super) async fn cache_safe(dir: &std::path::Path, stall_limit: Option<Durati
         let entry = match entries.next_entry().await {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
-            Err(_) => return false,
+            Err(_) => return Err(CacheFailure::Other),
         };
         count += 1;
         let Ok(meta) = entry.metadata().await else {
@@ -906,16 +919,22 @@ pub(super) async fn cache_safe(dir: &std::path::Path, stall_limit: Option<Durati
         if count > max_files || meta.len() > HLS_MAX_SEGMENT_BYTES || bytes > HLS_CACHE_MAX_BYTES {
             tracing::warn!(file_count = count, file_bytes = meta.len(), total_bytes = bytes,
                 "Playback cache watchdog limit exceeded");
-            return false;
+            if meta.len() > HLS_MAX_SEGMENT_BYTES && entry.file_name().to_str().is_some_and(|name| {
+                let name = name.strip_suffix(".tmp").unwrap_or(name);
+                matches!(media_type(name), Some("video/mp2t" | "video/iso.segment"))
+            }) {
+                return Err(CacheFailure::SegmentTooLarge);
+            }
+            return Err(CacheFailure::Other);
         }
     }
     if let Some(limit) = stall_limit {
         if !progressing(dir, limit).await {
             tracing::warn!("Playback playlist stalled; closing session");
-            return false;
+            return Err(CacheFailure::Other);
         }
     }
-    true
+    Ok(())
 }
 
 pub(super) async fn progressing(dir: &std::path::Path, limit: Duration) -> bool {

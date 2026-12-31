@@ -32,6 +32,10 @@ mod torrent_tests;
 mod header_tests;
 
 #[cfg(all(test, unix))]
+#[path = "workers_vod_tests.rs"]
+mod vod_tests;
+
+#[cfg(all(test, unix))]
 #[path = "workers_security_tests.rs"]
 mod security_tests;
 

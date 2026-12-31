@@ -1764,9 +1764,7 @@ impl PlaybackManager {
                     Duration::from_secs(if pipeline.accelerated() { 12 } else { 30 }),
                     async {
                         loop {
-                            if !cache_safe(&dir, None).await {
-                                return false;
-                            }
+                            hls::check_cache(&dir, None).await?;
                             if let Some(child) = session.child.as_mut() {
                                 if let Ok(Some(status)) = child.try_wait() {
                                     if !status.success() {
@@ -1781,19 +1779,19 @@ impl PlaybackManager {
                                             detail = %reason.detail,
                                             "Playback engine startup failed"
                                         );
-                                        return false;
+                                        return Ok(false);
                                     }
                                     if source_ended() {
-                                        return false;
+                                        return Ok(false);
                                     }
-                                    return hls::output_ready(
+                                    return Ok(hls::output_ready(
                                         &dir,
                                         selected_subtitle.as_ref(),
                                         demuxed_audio_meta.as_ref(),
                                         shared_captions,
                                         audio_readiness.as_mut(),
                                     )
-                                    .await;
+                                    .await);
                                 }
                             }
                             if let Some(buffer) =
@@ -1822,28 +1820,39 @@ impl PlaybackManager {
                                     let published_wall_ns = buffer.published_at.and_then(|t| t.duration_since(epoch).ok()).map(|d| d.as_nanos() as u64);
                                     let detected_wall_ns = std::time::SystemTime::now().duration_since(epoch).ok().map(|d| d.as_nanos() as u64);
                                     tracing::info!(output_id=%id, published_wall_ns, detected_wall_ns, live, "Playback output detected");
-                                    return true;
+                                    return Ok(true);
                                 }
                             }
                             if session.read_out().await {
-                                return false;
+                                return Ok(false);
                             }
                             output_changes.wait().await;
                         }
                     },
                 )
                 .await
-                .unwrap_or(false);
+                .unwrap_or(Ok(false));
                 if let Some(audio_readiness) = &audio_readiness {
-                    audio_readiness.report(ready);
+                    audio_readiness.report(ready == Ok(true));
                 }
-                if ready {
-                    if copy_video && !live {
+                if copy_video && !live {
+                    let check = match ready {
+                        Ok(true) => hls::check_cache(&dir, None).await,
+                        Err(failure) => Err(failure),
+                        Ok(false) => Ok(()),
+                    };
+                    if check == Err(hls::CacheFailure::SegmentTooLarge) {
+                        session.cleanup().await;
+                        return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
+                    }
+                    if ready == Ok(true) && check.is_ok() {
                         if let Err(reason) = hls::check_copied_vod(&dir, demuxed_fmp4_hls).await {
                             session.cleanup().await;
                             return Err(reason);
                         }
+                        break;
                     }
+                } else if ready == Ok(true) {
                     break;
                 }
                 if source_ended() {
@@ -1874,12 +1883,10 @@ impl PlaybackManager {
                     pipeline = next;
                     continue;
                 }
-                if !ready {
-                    session.cleanup().await;
-                    return Err(
-                        "Playback could not start; try forced transcoding or another stream".into(),
-                    );
-                }
+                session.cleanup().await;
+                return Err(
+                    "Playback could not start; try forced transcoding or another stream".into(),
+                );
             }
             let engine_ready_ms = engine_started.elapsed().as_millis() as u64;
             tracing::info!(
