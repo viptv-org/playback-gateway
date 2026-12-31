@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicU64;
 
 // A one-second initial segment reduces player startup; steady-state stays at
 // two seconds. Copied HLS cuts at keyframes so each fragment starts decodably.
@@ -12,6 +13,7 @@ pub(super) const HLS_MIN_DELETE_GRACE_SECONDS: u32 = 12;
 pub(super) const HLS_CACHE_TRIM_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const HLS_CACHE_MAX_BYTES: u64 = 768 * 1024 * 1024;
 pub(super) const HLS_MAX_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
+const DEMUXED_FILE_LIMIT: usize = 384;
 // WebVTT segments are tiny (~200 bytes) and players like hls.js buffer AV up to
 // 75s ahead while fetching subtitle segments near currentTime. Keep a wider
 // caption retention window so AV prefetch never deletes the viewer's current
@@ -81,6 +83,7 @@ pub(super) const READ_OUT_SILENCE: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct Throttle {
     pub(super) enabled: bool,
+    pub(super) copied: Option<Arc<CopiedSegments>>,
     /// Furthest AV (or video) segment a viewer fetched.
     requested: u64,
     /// Furthest separate audio segment a viewer fetched (demuxed fMP4 HLS).
@@ -104,6 +107,13 @@ pub(super) struct Throttle {
     last_ahead: f64,
 }
 impl Throttle {
+    pub(super) fn copied_vod() -> Self {
+        Self {
+            copied: Some(Arc::default()),
+            ..Self::on_demand()
+        }
+    }
+
     pub(super) fn on_demand() -> Self {
         Self {
             enabled: true,
@@ -373,6 +383,52 @@ pub(super) fn audio_segment_number(file: &str) -> Option<u64> {
         .ok()
 }
 
+#[derive(Default)]
+pub(super) struct CopiedSegments {
+    video: AtomicU64,
+    audio: AtomicU64,
+}
+
+impl CopiedSegments {
+    pub(super) async fn check(
+        &self,
+        path: &std::path::Path,
+        playlist: &[u8],
+        audio: bool,
+    ) -> Result<(), String> {
+        let text = std::str::from_utf8(playlist).map_err(|_| "Invalid HLS output")?;
+        let cursor = if audio { &self.audio } else { &self.video };
+        let checked = cursor.load(Ordering::Relaxed);
+        let mut through = checked;
+        let mut files = 0;
+        // FFmpeg publishes each numbered segment by rename and never rewrites it.
+        for name in text.lines() {
+            let Some(index) = segment_number(name).or_else(|| audio_segment_number(name)) else {
+                continue;
+            };
+            if index < checked {
+                continue;
+            }
+            files += 1;
+            if files > DEMUXED_FILE_LIMIT {
+                return Err("Invalid HLS output".into());
+            }
+            let file = tokio::fs::symlink_metadata(path.with_file_name(name))
+                .await
+                .map_err(|_| "Media not found")?;
+            if !file.is_file() {
+                return Err("Media not found".into());
+            }
+            if file.len() > HLS_MAX_SEGMENT_BYTES {
+                return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
+            }
+            through = through.max(index + 1);
+        }
+        cursor.fetch_max(through, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 pub(super) fn caption_number(file: &str) -> Option<u64> {
     if media_type(file) != Some("text/vtt") {
         return None;
@@ -586,21 +642,25 @@ pub(super) fn advertised_target(playlist: &str) -> Option<u32> {
     })
 }
 
-pub(super) async fn check_copied_vod(dir: &std::path::Path, demuxed: bool) -> Result<(), String> {
-    for name in ["index.m3u8", "audio.m3u8"].into_iter().take(if demuxed { 2 } else { 1 }) {
+pub(super) async fn check_copied_vod(
+    dir: &std::path::Path,
+    demuxed: bool,
+) -> Result<(), CacheFailure> {
+    let audio = demuxed.then_some("audio.m3u8");
+    for name in std::iter::once("index.m3u8").chain(audio) {
         let mut header = String::new();
         tokio::fs::File::open(dir.join(name))
             .await
-            .map_err(|_| "Media not found")?
+            .map_err(|_| CacheFailure::Other)?
             .take(4096)
             .read_to_string(&mut header)
             .await
-            .map_err(|_| "Invalid HLS output")?;
-        if advertised_target(&header).ok_or("Invalid HLS output")? > HLS_COPIED_VOD_TARGET_DURATION {
-            return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
+            .map_err(|_| CacheFailure::Other)?;
+        if advertised_target(&header).ok_or(CacheFailure::Other)? > HLS_COPIED_VOD_TARGET_DURATION {
+            return Err(CacheFailure::SegmentLimit);
         }
     }
-    Ok(())
+    check_cache(dir, None).await
 }
 
 pub(super) fn stable_hls_target_duration(bytes: Vec<u8>) -> Vec<u8> {
@@ -878,13 +938,14 @@ pub(super) fn media_type(file: &str) -> Option<&'static str> {
 // HLS list_size bounds completed segments, NOT an open segment waiting for a
 // keyframe. Poll even while leases are refreshed. These are watchdog limits,
 // not hard disk quotas: deploy the media root on a quota-limited filesystem.
+#[cfg(test)]
 pub(super) async fn cache_safe(dir: &std::path::Path, stall_limit: Option<Duration>) -> bool {
     check_cache(dir, stall_limit).await.is_ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CacheFailure {
-    SegmentTooLarge,
+    SegmentLimit,
     Other,
 }
 
@@ -900,7 +961,7 @@ pub(super) async fn check_cache(
         .unwrap_or(false);
     // Demuxed fMP4 HLS writes separate video and audio segment files alongside
     // optional WebVTT files; raise only the file-count ceiling, never byte caps.
-    let max_files = if demuxed { 384 } else { 256 };
+    let max_files = if demuxed { DEMUXED_FILE_LIMIT } else { 256 };
     let mut bytes = 0u64;
     let mut count = 0usize;
     loop {
@@ -923,7 +984,7 @@ pub(super) async fn check_cache(
                 let name = name.strip_suffix(".tmp").unwrap_or(name);
                 matches!(media_type(name), Some("video/mp2t" | "video/iso.segment"))
             }) {
-                return Err(CacheFailure::SegmentTooLarge);
+                return Err(CacheFailure::SegmentLimit);
             }
             return Err(CacheFailure::Other);
         }

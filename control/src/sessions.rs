@@ -9,6 +9,9 @@ mod captions;
 mod subtitle_sync;
 use std::collections::{BTreeMap, BTreeSet};
 
+const COPY_REJECTION_SECONDS: u64 = 300;
+const MAX_REJECTED_COPIES: usize = 1024;
+
 /// Use the engine's inspected plan, never a parallel control-layer approximation.
 pub use playback_engine::OutputPlan as ExecutionPlan;
 
@@ -110,6 +113,7 @@ impl std::fmt::Debug for MediaCredential {
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
     SourceUnavailable,
+    SourcePreparationFailed,
     SourceConnectionLimit,
     UnsupportedMedia,
     UnsupportedOutput,
@@ -124,6 +128,7 @@ impl Failure {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::SourceUnavailable => "source_unavailable",
+            Self::SourcePreparationFailed => "source_preparation_failed",
             Self::SourceConnectionLimit => "source_connection_limit",
             Self::UnsupportedMedia => "unsupported_media",
             Self::UnsupportedOutput => "unsupported_output",
@@ -138,6 +143,7 @@ impl Failure {
     fn from_code(code: &str) -> Option<Self> {
         [
             Self::SourceUnavailable,
+            Self::SourcePreparationFailed,
             Self::SourceConnectionLimit,
             Self::UnsupportedMedia,
             Self::UnsupportedOutput,
@@ -172,7 +178,7 @@ impl OutputAdmission {
 
 pub struct Sessions {
     jobs: BTreeMap<String, Job>,
-    incompatible_copies: BTreeMap<String, u64>,
+    incompatible_copies: BTreeMap<([u8; 32], String), u64>,
     viewers: BTreeMap<String, OwnedViewer>,
     preparing: BTreeMap<String, PendingSource>,
     idle_grace: u64,
@@ -833,27 +839,39 @@ impl Sessions {
             return Ok(false);
         }
         let (_, fingerprint) = job_identity(request, plan)?;
-        Ok(self.incompatible_copies.get(&fingerprint).is_some_and(|until| *until > now))
+        Ok(self
+            .incompatible_copies
+            .get(&(source_identity(request), fingerprint))
+            .is_some_and(|until| *until > now))
     }
 
     pub(crate) fn reject_copy(&mut self, id: &str, now: u64) {
-        let Some(job) = self.jobs.get(id) else { return };
-        if job.live || job.plan.video_mode != "copy" || job.plan.format != "hls" || job.plan.mode == "direct" {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        if job.state == JobState::Stopping
+            || job.live
+            || job.plan.video_mode != "copy"
+            || job.plan.format != "hls"
+            || job.plan.mode == "direct"
+        {
             return;
         }
         self.incompatible_copies.retain(|_, until| *until > now);
-        if self.incompatible_copies.len() >= 1024 {
+        self.incompatible_copies.insert(
+            (job.source, job.fingerprint.clone()),
+            now.saturating_add(COPY_REJECTION_SECONDS),
+        );
+        if self.incompatible_copies.len() > MAX_REJECTED_COPIES {
             if let Some((oldest, _)) = self.incompatible_copies.iter().min_by_key(|(_, until)| *until) {
                 self.incompatible_copies.remove(&oldest.clone());
             }
         }
-        self.incompatible_copies.insert(job.fingerprint.clone(), now.saturating_add(300));
     }
 
     pub(crate) fn fail_copied_vod(&mut self, viewer: &str, now: u64) {
         if let Some(viewer) = self.viewers.get(viewer) {
             let job = viewer.view.job_id.clone();
-            self.reject_copy(&job, now);
             self.fail(&job, Failure::CompatibleDeliveryRequired, now);
         }
     }
@@ -1061,7 +1079,12 @@ impl Sessions {
         let failure = (viewer.view.status == Status::Failed)
             .then(|| viewer.view.error_code.as_deref().and_then(Failure::from_code))
             .flatten();
-        if failure.is_none() && (viewer.view.status != Status::Ready || viewer.view.expires_at <= now) {
+        if failure.is_none() && viewer.view.status != Status::Ready {
+            return Err(denied);
+        }
+        if matches!(failure, None | Some(Failure::CompatibleDeliveryRequired))
+            && viewer.view.expires_at <= now
+        {
             return Err(denied);
         }
         let timestamp = i64::try_from(now).map_err(|_| denied)?;
@@ -1094,6 +1117,9 @@ impl Sessions {
     /// Mark all viewers failed immediately, but keep capacity reserved until
     /// the worker has stopped and calls finish_stop. Returns true once only.
     pub fn fail(&mut self, id: &str, failure: Failure, now: u64) -> bool {
+        if matches!(failure, Failure::CompatibleDeliveryRequired) {
+            self.reject_copy(id, now);
+        }
         let Some(job) = self.jobs.get_mut(id) else {
             return false;
         };
@@ -1107,7 +1133,9 @@ impl Sessions {
                 if matches!(viewer.view.status, Status::Starting | Status::Ready) {
                     viewer.view.status = Status::Failed;
                     viewer.view.error_code = Some(failure.code().into());
-                    viewer.view.expires_at = now;
+                    if !matches!(failure, Failure::CompatibleDeliveryRequired) {
+                        viewer.view.expires_at = now;
+                    }
                     viewer.captions.clear();
                     viewer.subtitle_sync = None;
                 }
@@ -1160,6 +1188,8 @@ impl Sessions {
         let Some(viewer) = self.viewers.get_mut(id) else {
             return;
         };
+        viewer.media_hash = None;
+        viewer.media_token = None;
         if !matches!(
             viewer.view.status,
             Status::Prepared | Status::Starting | Status::Ready
@@ -1168,8 +1198,6 @@ impl Sessions {
         }
         viewer.view.status = status;
         tracing::info!(session_tag = %crate::diagnostics::tag(id), status = ?status, expires_at = viewer.view.expires_at, now, "Viewer detached");
-        viewer.media_token = None;
-        viewer.media_hash = None;
         viewer.captions.clear();
         viewer.subtitle_sync = None;
         viewer.view.expires_at = now;

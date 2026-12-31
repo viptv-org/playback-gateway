@@ -362,7 +362,7 @@ impl Workers {
         {
             return Err("source_preparation_cancelled");
         }
-        self.mark_cut_jobs().await?;
+        self.mark_unjoinable_jobs(now).await?;
         let cached = {
             let mut sessions = self
                 .sessions
@@ -556,12 +556,12 @@ impl Workers {
             // nested-resource mediation, never a raw FFmpeg header fallback.
             headers.insert(playback_engine::NORMALIZE_HLS_HEADER.into(), "1".into());
         }
-        let prepare = |conversion| {
-            Box::pin(self.engine.prepare_shared_with_selection(
+        let prepare = |conversion, caps| {
+            let pending = Box::pin(self.engine.prepare_shared_with_selection(
                 source_url.clone(),
                 headers.clone(),
                 request.position_seconds,
-                Some(caps.clone()),
+                Some(caps),
                 conversion != Conversion::Auto,
                 request.input.live,
                 TrackSelection {
@@ -579,35 +579,38 @@ impl Workers {
                     subtitle_mode: request.output.subtitle_mode,
                 },
                 request.namespace.clone(),
-            ))
-        };
-        let inspect = |conversion| {
-            let pending = prepare(conversion);
+            ));
             let remaining = deadline.saturating_sub(started.elapsed());
             async move {
                 tokio::time::timeout(remaining, pending)
                     .await
-                    .map_err(|_| "startup_timeout")?
+                    .map_err(|_| Failure::StartupTimeout)?
                     .map_err(|error| {
                         if error == playback_engine::MSG_PLAYBACK_CAPACITY || error == playback_engine::MSG_INGEST_CAPACITY {
-                            return "input_capacity";
+                            return Failure::InputCapacity;
                         }
                         tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
-                        "source_preparation_failed"
+                        Failure::SourcePreparationFailed
                     })
             }
         };
-        let mut prepared = inspect(request.output.conversion).await?;
+        let compatible = || async {
+            if request.output.conversion != Conversion::Auto || !caps.supports_h264_encode() {
+                return Err(Failure::UnsupportedOutput);
+            }
+            let mut bounded = caps.clone();
+            bounded.max_width = bounded.max_width.min(1920);
+            bounded.max_height = bounded.max_height.min(1080);
+            prepare(Conversion::Video, bounded).await
+        };
+        let mut prepared = prepare(request.output.conversion, caps.clone()).await.map_err(Failure::code)?;
         let incompatible = self.sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
             .incompatible_copy(request, prepared.plan.as_ref().ok_or("unsupported_output")?, now)?;
         if incompatible {
-            if request.output.conversion != Conversion::Auto {
-                return Err("unsupported_output");
-            }
             drop(prepared);
-            prepared = inspect(Conversion::Video).await?;
+            prepared = compatible().await.map_err(Failure::code)?;
         }
         let plan = prepared.plan.as_ref().ok_or("unsupported_output")?;
         // Live progressive is the same-container remux subset only. On-demand
@@ -632,7 +635,7 @@ impl Workers {
         let timestamp = now.saturating_add(started.elapsed().as_secs());
         self.require_active(principal, timestamp).await?;
         self.retire_unjoinable_live_job(request, plan, timestamp).await?;
-        self.mark_cut_jobs().await?;
+        self.mark_unjoinable_jobs(timestamp).await?;
         let reclaimed = self
             .sessions
             .lock()
@@ -723,18 +726,15 @@ impl Workers {
         let remaining = deadline.saturating_sub(started.elapsed());
         let operation = service_telemetry::observe(service_telemetry::Operation::EngineStart);
         let opening = tokio::time::timeout(remaining, async {
-            let result = prepared.start().await.map_err(start_failure);
-            if !matches!(result, Err(Failure::UnsupportedOutput)) {
-                return result;
+            match prepared.start().await {
+                Err(reason) if !incompatible && reason == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE => {}
+                result => return result.map_err(start_failure),
             }
             self.sessions
                 .lock()
                 .map_err(|_| Failure::ProcessingFailed)?
                 .reject_copy(&job, now.saturating_add(started.elapsed().as_secs()));
-            if request.output.conversion != Conversion::Auto || incompatible {
-                return result;
-            }
-            let retry = prepare(Conversion::Video).await.map_err(start_failure)?;
+            let retry = compatible().await?;
             let plan = retry.plan.as_ref().ok_or(Failure::UnsupportedOutput)?;
             let timestamp = now.saturating_add(started.elapsed().as_secs());
             self.sessions
@@ -1073,7 +1073,7 @@ impl Workers {
                     .revoke(&owner, now);
             }
         }
-        self.mark_cut_jobs().await?;
+        self.mark_unjoinable_jobs(now).await?;
         for (job, id) in self.active_jobs()? {
             let health = service_telemetry::observe(service_telemetry::Operation::EngineHealth);
             let alive = self.engine.heartbeat(&id).await;
@@ -1092,10 +1092,15 @@ impl Workers {
                     .fail(&job, Failure::SourceUnavailable, now);
             } else if !alive {
                 tracing::warn!(job_tag = %crate::diagnostics::tag(&job), engine_tag = %crate::diagnostics::tag(&id), "Output engine heartbeat lost; failing viewers");
+                let failure = if self.engine.segment_limit_exceeded(&id) {
+                    Failure::CompatibleDeliveryRequired
+                } else {
+                    Failure::ProcessingFailed
+                };
                 self.sessions
                     .lock()
                     .map_err(|_| "session_store_unavailable")?
-                    .fail(&job, Failure::ProcessingFailed, now);
+                    .fail(&job, failure, now);
             }
         }
         let in_flight: BTreeSet<String> = self
@@ -1126,9 +1131,14 @@ impl Workers {
             .collect())
     }
 
-    async fn mark_cut_jobs(&self) -> Result<(), &'static str> {
+    async fn mark_unjoinable_jobs(&self, now: u64) -> Result<(), &'static str> {
         for (job, id) in self.active_jobs()? {
-            if self.engine.source_cut(&id).await {
+            if self.engine.segment_limit_exceeded(&id) {
+                self.sessions
+                    .lock()
+                    .map_err(|_| "session_store_unavailable")?
+                    .fail(&job, Failure::CompatibleDeliveryRequired, now);
+            } else if self.engine.source_cut(&id).await {
                 self.sessions
                     .lock()
                     .map_err(|_| "session_store_unavailable")?
@@ -1312,7 +1322,7 @@ impl Workers {
                 "media_unavailable"
             })?,
             None => self.engine.serve(id, capability, file).await.map_err(|error| {
-                if error == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE {
+                if error == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE || self.engine.segment_limit_exceeded(id) {
                     if !target.live && target.video_mode == "copy" {
                         if let Ok(mut sessions) = self.sessions.lock() {
                             sessions.fail_copied_vod(viewer, now);

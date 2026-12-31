@@ -150,6 +150,14 @@ impl Receiver {
     }
 }
 impl Capabilities {
+    pub fn supports_h264_encode(&self) -> bool {
+        const H264_ENCODE_LEVEL: u32 = 40;
+        self.h264 && self.receiver.as_ref().is_none_or(|receiver| {
+            receiver.video_limit("h264", self.max_width, self.max_height)
+                .is_some_and(|limit| limit.max_level.is_none_or(|level| level >= H264_ENCODE_LEVEL))
+        })
+    }
+
     pub(super) fn receiver_hls_ts(&self) -> bool {
         self.receiver.as_ref().is_some_and(|receiver| receiver.hls_ts_only)
     }

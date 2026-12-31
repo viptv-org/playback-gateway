@@ -1,6 +1,5 @@
 use super::*;
 
-const H264_ENCODE_LEVEL: u32 = 40;
 /// Unpaced, a copied hour of sound fills the output directory between two throttle checks.
 const SOUND_ONLY_READ_RATE: &str = "20";
 
@@ -920,14 +919,7 @@ impl PlaybackManager {
                 "Audio-only conversion requires copyable video at this position",
             ));
         }
-        if encode_video
-            && caps.requires_verified_receiver_video()
-            && caps.receiver.as_ref().is_some_and(|receiver| {
-                receiver
-                    .video_limit("h264", cap_width, cap_height)
-                    .is_none_or(|limit| limit.max_level.is_some_and(|level| level < H264_ENCODE_LEVEL))
-            })
-        {
+        if encode_video && caps.requires_verified_receiver_video() && !caps.supports_h264_encode() {
             return Ok(PreparedPlayback::unsupported(
                 "Receiver does not support the H.264 encode profile",
             ));
@@ -1174,6 +1166,8 @@ impl PlaybackManager {
                 supervised_live: false,
                 throttle: if live {
                     Throttle::default()
+                } else if copy_video {
+                    Throttle::copied_vod()
                 } else {
                     Throttle::on_demand()
                 },
@@ -1779,19 +1773,22 @@ impl PlaybackManager {
                                             detail = %reason.detail,
                                             "Playback engine startup failed"
                                         );
-                                        return Ok(false);
+                                        return Err(hls::CacheFailure::Other);
                                     }
                                     if source_ended() {
-                                        return Ok(false);
+                                        return Err(hls::CacheFailure::Other);
                                     }
-                                    return Ok(hls::output_ready(
+                                    if hls::output_ready(
                                         &dir,
                                         selected_subtitle.as_ref(),
                                         demuxed_audio_meta.as_ref(),
                                         shared_captions,
                                         audio_readiness.as_mut(),
                                     )
-                                    .await);
+                                    .await {
+                                        break;
+                                    }
+                                    return Err(hls::CacheFailure::Other);
                                 }
                             }
                             if let Some(buffer) =
@@ -1820,40 +1817,31 @@ impl PlaybackManager {
                                     let published_wall_ns = buffer.published_at.and_then(|t| t.duration_since(epoch).ok()).map(|d| d.as_nanos() as u64);
                                     let detected_wall_ns = std::time::SystemTime::now().duration_since(epoch).ok().map(|d| d.as_nanos() as u64);
                                     tracing::info!(output_id=%id, published_wall_ns, detected_wall_ns, live, "Playback output detected");
-                                    return Ok(true);
+                                    break;
                                 }
                             }
                             if session.read_out().await {
-                                return Ok(false);
+                                return Err(hls::CacheFailure::Other);
                             }
                             output_changes.wait().await;
                         }
+                        if copy_video && !live {
+                            hls::check_copied_vod(&dir, demuxed_fmp4_hls).await?;
+                        }
+                        Ok(())
                     },
                 )
                 .await
-                .unwrap_or(Ok(false));
+                .unwrap_or(Err(hls::CacheFailure::Other));
                 if let Some(audio_readiness) = &audio_readiness {
-                    audio_readiness.report(ready == Ok(true));
+                    audio_readiness.report(ready.is_ok());
                 }
-                if copy_video && !live {
-                    let check = match ready {
-                        Ok(true) => hls::check_cache(&dir, None).await,
-                        Err(failure) => Err(failure),
-                        Ok(false) => Ok(()),
-                    };
-                    if check == Err(hls::CacheFailure::SegmentTooLarge) {
-                        session.cleanup().await;
-                        return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
-                    }
-                    if ready == Ok(true) && check.is_ok() {
-                        if let Err(reason) = hls::check_copied_vod(&dir, demuxed_fmp4_hls).await {
-                            session.cleanup().await;
-                            return Err(reason);
-                        }
-                        break;
-                    }
-                } else if ready == Ok(true) {
+                if ready.is_ok() {
                     break;
+                }
+                if copy_video && !live && ready == Err(hls::CacheFailure::SegmentLimit) {
+                    session.cleanup().await;
+                    return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
                 }
                 if source_ended() {
                     session.cleanup().await;

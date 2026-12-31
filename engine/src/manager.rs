@@ -23,6 +23,7 @@ pub struct PlaybackManager {
     pub(super) subtitle_activity_cache: Mutex<Option<(String, Vec<(i64, bool)>)>>,
     pub(super) preparation_slots: Arc<Semaphore>,
     pub(super) sessions: Mutex<HashMap<String, Session>>,
+    rejected_segments: std::sync::Mutex<std::collections::VecDeque<String>>,
     pub(super) probe_cache: Mutex<HashMap<[u8; 32], ProbeCacheEntry>>,
     pub(super) probe_flights: Mutex<HashMap<[u8; 32], std::sync::Weak<Mutex<()>>>>,
     pub(super) ingests: ingest::IngestRegistry,
@@ -66,6 +67,13 @@ impl PlaybackManager {
     }
     pub fn output_limit(&self) -> usize {
         self.config.max_sessions
+    }
+    pub fn segment_limit_exceeded(&self, id: &str) -> bool {
+        self.rejected_segments
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|rejected| rejected == id)
     }
     /// Existing capacity/readiness projection, not a reservation or hard bound.
     pub fn media_storage_available(&self) -> bool {
@@ -133,6 +141,7 @@ impl PlaybackManager {
             subtitle_activity_cache: Mutex::new(None),
             preparation_slots: Arc::new(Semaphore::new(config.max_sessions.max(1))),
             sessions: Mutex::new(HashMap::new()),
+            rejected_segments: Default::default(),
             probe_cache: Mutex::new(HashMap::new()),
             probe_flights: Mutex::new(HashMap::new()),
             ingests: Mutex::new(HashMap::new()),
@@ -489,15 +498,21 @@ impl PlaybackManager {
                 } else {
                     hls::LIVE_STALL_LIMIT
                 });
-                if session.touched.elapsed() >= self.config.ttl
-                    || failed
-                    || (session.direct.is_none()
-                        // A transport-less direct-URL session has no directory
-                        // and no encoder: only its TTL retires it, and every
-                        // heartbeat renews that TTL.
-                        && !session.dir.as_os_str().is_empty()
-                        && !cache_safe(&session.dir, stall_limit).await)
-                {
+                let expired = session.touched.elapsed() >= self.config.ttl;
+                let cache = if !expired && session.direct.is_none() && !session.dir.as_os_str().is_empty() {
+                    hls::check_cache(&session.dir, stall_limit).await
+                } else {
+                    Ok(())
+                };
+                if session.throttle.copied.is_some() && cache == Err(hls::CacheFailure::SegmentLimit) {
+                    // The coordinator checks this after the watchdog has removed the session.
+                    let mut rejected = self.rejected_segments.lock().unwrap_or_else(|e| e.into_inner());
+                    if rejected.len() >= self.output_limit() {
+                        rejected.pop_front();
+                    }
+                    rejected.push_back(id.clone());
+                }
+                if expired || failed || cache.is_err() {
                     tracing::warn!(engine_id = %id, ttl_expired = session.touched.elapsed() >= self.config.ttl, process_failed = failed, require_progress, idle_ms = session.touched.elapsed().as_millis() as u64, "Playback engine reaped");
                     ids.push(id.clone());
                 }
