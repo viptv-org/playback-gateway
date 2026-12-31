@@ -457,6 +457,37 @@ async fn equal_copy_origins_skip_the_rejected_copy_but_preserve_distinct_seek_po
 }
 
 #[tokio::test]
+async fn a_cached_join_checks_the_shared_copy_at_its_actual_keyframe() {
+    let (root, workers, principal) = tests::fixture(false).await;
+    let mut request = receiver_vod(640, 41);
+    producer(&root, "target=6", "target=2");
+    request.position_seconds = 4.5;
+    let first = workers
+        .create(&principal, &request, "first", 0)
+        .await
+        .unwrap();
+    request.position_seconds = 5.0;
+    let joined = workers
+        .create(&principal, &request, "joined", 0)
+        .await
+        .unwrap();
+    assert_eq!(first.job_id, joined.job_id);
+    let path = output_dir(&root).join("index.m3u8");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, text.replace("DURATION:6", "DURATION:9")).unwrap();
+    let fresh = workers
+        .create(&principal, &request, "fresh", 1)
+        .await
+        .unwrap();
+    assert_ne!(fresh.job_id, first.job_id);
+    let delivery = workers.delivery(&principal, &fresh, 1).unwrap().unwrap();
+    assert_eq!(delivery.video_mode, "encode");
+    assert_eq!(delivery.position, 5.0);
+    assert_eq!(attempts(&root), "ce");
+    workers.shutdown().await;
+}
+
+#[tokio::test]
 async fn viewers_with_different_receiver_maxima_share_a_recovery_that_fits_both() {
     let (root, workers, principal) = tests::fixture(false).await;
     producer(
@@ -491,6 +522,16 @@ async fn viewers_with_different_receiver_maxima_share_a_recovery_that_fits_both(
         .await
         .unwrap();
     assert_eq!(limited.status, Status::Starting);
+    let released = workers
+        .create(&principal, &receiver_vod(1920, 31), "released", 0)
+        .await
+        .unwrap();
+    workers
+        .sessions
+        .lock()
+        .unwrap()
+        .release(&principal, &released.id, 0)
+        .unwrap();
     std::fs::write(root.path().join("encoder.publish"), "").unwrap();
     let first = start.await.unwrap().unwrap();
     let joined = workers
@@ -508,6 +549,12 @@ async fn viewers_with_different_receiver_maxima_share_a_recovery_that_fits_both(
         .unwrap();
     assert_eq!(denied.status, Status::Failed);
     assert_eq!(denied.error_code.as_deref(), Some("unsupported_output"));
+    for (width, key) in [(1280, "limited-again"), (1920, "released-again")] {
+        let retry = workers
+            .create(&principal, &receiver_vod(width, 31), key, 2)
+            .await;
+        assert_eq!(retry.unwrap_err(), "unsupported_output");
+    }
     assert_eq!(
         workers
             .delivery(&principal, &joined, 1)

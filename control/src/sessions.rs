@@ -85,6 +85,7 @@ impl Job {
 }
 struct OwnedViewer {
     view: Viewer,
+    was_ready: bool,
     owner: String,
     request: Option<CreateSession>,
     request_hash: [u8; 32],
@@ -548,22 +549,22 @@ impl Sessions {
         }
         Ok(Some(view))
     }
-    pub(crate) fn rejoin_vod(
-        &mut self,
+    fn cached_vod(
+        &self,
         principal: &Principal,
         request: &CreateSession,
-        idempotency: &str,
         now: u64,
-        adopt: Option<&str>,
-    ) -> Result<Option<Reservation>, &'static str> {
+    ) -> Result<Option<&Job>, &'static str> {
         if request.input.live || request.input.torrent() || request.input.archive() {
             return Ok(None);
         }
         let digest = request_digest(request)?;
-        let Some(job) = self
+        Ok(self
             .viewers
             .values()
-            .filter(|viewer| viewer.owner == principal.key.id && viewer.request_hash == digest)
+            .filter(|viewer| {
+                viewer.was_ready && viewer.owner == principal.key.id && viewer.request_hash == digest
+            })
             .filter_map(|viewer| self.jobs.get(&viewer.view.job_id))
             .find(|job| {
                 job.state == JobState::Ready
@@ -572,8 +573,18 @@ impl Sessions {
                     && job
                         .idle_since
                         .is_none_or(|at| now.saturating_sub(at) < self.idle_grace)
-            })
-        else {
+            }))
+    }
+
+    pub(crate) fn rejoin_vod(
+        &mut self,
+        principal: &Principal,
+        request: &CreateSession,
+        idempotency: &str,
+        now: u64,
+        adopt: Option<&str>,
+    ) -> Result<Option<Reservation>, &'static str> {
+        let Some(job) = self.cached_vod(principal, request, now)? else {
             return Ok(None);
         };
         let plan = job.plan.clone();
@@ -637,6 +648,7 @@ impl Sessions {
             id,
             OwnedViewer {
                 view: view.clone(),
+                was_ready: false,
                 owner: principal.key.id.clone(),
                 request: Some(request.clone()),
                 request_hash,
@@ -847,6 +859,7 @@ impl Sessions {
             id,
             OwnedViewer {
                 view: view.clone(),
+                was_ready: view.status == Status::Ready,
                 owner: principal.key.id.clone(),
                 request: None,
                 request_hash,
@@ -871,21 +884,30 @@ impl Sessions {
     }
     pub(crate) fn copy_candidates(
         &self,
+        principal: &Principal,
         request: &CreateSession,
         plan: Option<&ExecutionPlan>,
+        now: u64,
     ) -> Result<Vec<String>, &'static str> {
         if request.input.live || plan.is_some_and(|plan| plan.video_mode != "copy") {
             return Ok(Vec::new());
         }
         let source = source_identity(request);
-        let fingerprint = plan.map(|plan| job_identity(request, plan)).transpose()?;
-        Ok(self.jobs.values().filter(|job| {
-            job.state != JobState::Starting
-                && job.plan.video_mode == "copy"
-                && job.plan.mode != "direct"
-                && job.plan.format == "hls"
-                && fingerprint.as_ref().map_or(job.source == source, |(_, key)| job.fingerprint == *key)
-        }).map(|job| job.id.clone()).collect())
+        let fingerprint = match plan {
+            Some(plan) => Some(job_identity(request, plan)?.1),
+            None => self.cached_vod(principal, request, now)?.map(|job| job.fingerprint.clone()),
+        };
+        Ok(self.jobs.values()
+            .filter(|job| {
+                job.state != JobState::Starting
+                    && job.plan.video_mode == "copy"
+                    && job.plan.mode != "direct"
+                    && job.plan.format == "hls"
+                    && (fingerprint.as_ref() == Some(&job.fingerprint)
+                        || plan.is_none() && job.source == source)
+            })
+            .map(|job| job.id.clone())
+            .collect())
     }
 
     pub(crate) fn incompatible_copy(
@@ -1003,6 +1025,7 @@ impl Sessions {
                 viewer.view.job_id = shared.id.clone();
                 if shared.state == JobState::Ready {
                     viewer.view.status = Status::Ready;
+                    viewer.was_ready = true;
                 }
                 shared.reservations.insert(viewer.owner.clone());
                 shared.viewers.insert(id);
@@ -1043,6 +1066,7 @@ impl Sessions {
             if let Some(viewer) = self.viewers.get_mut(id) {
                 if viewer.view.expires_at > now {
                     viewer.view.status = Status::Ready;
+                    viewer.was_ready = true;
                 }
             }
         }

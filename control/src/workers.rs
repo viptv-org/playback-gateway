@@ -363,7 +363,7 @@ impl Workers {
             return Err("source_preparation_cancelled");
         }
         self.mark_unjoinable_jobs(now).await?;
-        self.retire_unsafe_copies(request, None, now).await?;
+        self.retire_unsafe_copies(principal, request, None, now).await?;
         let cached = {
             let mut sessions = self
                 .sessions
@@ -567,7 +567,7 @@ impl Workers {
             prepare(Conversion::Video, bounded).await
         };
         let mut prepared = prepare(request.output.conversion, caps.clone()).await.map_err(Failure::code)?;
-        self.retire_unsafe_copies(request, prepared.plan.as_ref(), now).await?;
+        self.retire_unsafe_copies(principal, request, prepared.plan.as_ref(), now).await?;
         let incompatible = self.sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
@@ -1135,6 +1135,7 @@ impl Workers {
 
     async fn retire_unsafe_copies(
         &self,
+        principal: &Principal,
         request: &CreateSession,
         plan: Option<&playback_engine::OutputPlan>,
         now: u64,
@@ -1142,7 +1143,7 @@ impl Workers {
         let candidates = self.sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
-            .copy_candidates(request, plan)?;
+            .copy_candidates(principal, request, plan, now)?;
         let mut rejected = Vec::new();
         for job in candidates {
             let engine = self.active
