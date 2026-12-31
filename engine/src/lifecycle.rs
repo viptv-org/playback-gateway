@@ -124,6 +124,8 @@ impl PlaybackManager {
             session.cleanup().await;
             true
         } else {
+            // The watchdog removes the session before it can await the child.
+            let _retiring = self.watchdog_cleanup.lock().await;
             false
         }
     }

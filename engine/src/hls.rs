@@ -107,9 +107,12 @@ pub(super) struct Throttle {
     last_ahead: f64,
 }
 impl Throttle {
-    pub(super) fn copied_vod() -> Self {
+    pub(super) fn copied_vod(demuxed: bool) -> Self {
         Self {
-            copied: Some(Arc::default()),
+            copied: Some(Arc::new(CopiedSegments {
+                demuxed,
+                ..Default::default()
+            })),
             ..Self::on_demand()
         }
     }
@@ -385,6 +388,7 @@ pub(super) fn audio_segment_number(file: &str) -> Option<u64> {
 
 #[derive(Default)]
 pub(super) struct CopiedSegments {
+    pub(super) demuxed: bool,
     video: AtomicU64,
     audio: AtomicU64,
 }

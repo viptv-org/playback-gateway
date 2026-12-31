@@ -1167,7 +1167,7 @@ impl PlaybackManager {
                 throttle: if live {
                     Throttle::default()
                 } else if copy_video {
-                    Throttle::copied_vod()
+                    Throttle::copied_vod(demuxed_fmp4_hls)
                 } else {
                     Throttle::on_demand()
                 },

@@ -23,6 +23,7 @@ pub struct PlaybackManager {
     pub(super) subtitle_activity_cache: Mutex<Option<(String, Vec<(i64, bool)>)>>,
     pub(super) preparation_slots: Arc<Semaphore>,
     pub(super) sessions: Mutex<HashMap<String, Session>>,
+    pub(super) watchdog_cleanup: Mutex<()>,
     rejected_segments: std::sync::Mutex<std::collections::VecDeque<String>>,
     pub(super) probe_cache: Mutex<HashMap<[u8; 32], ProbeCacheEntry>>,
     pub(super) probe_flights: Mutex<HashMap<[u8; 32], std::sync::Weak<Mutex<()>>>>,
@@ -74,6 +75,17 @@ impl PlaybackManager {
             .unwrap_or_else(|error| error.into_inner())
             .iter()
             .any(|rejected| rejected == id)
+    }
+    pub async fn copied_vod_incompatible(&self, id: &str) -> bool {
+        let output = self.sessions.lock().await.get(id).and_then(|session| {
+            Some((session.dir.clone(), session.throttle.copied.as_ref()?.demuxed))
+        });
+        if let Some((dir, demuxed)) = output {
+            if hls::check_copied_vod(&dir, demuxed).await == Err(hls::CacheFailure::SegmentLimit) {
+                return true;
+            }
+        }
+        self.segment_limit_exceeded(id)
     }
     /// Existing capacity/readiness projection, not a reservation or hard bound.
     pub fn media_storage_available(&self) -> bool {
@@ -141,6 +153,7 @@ impl PlaybackManager {
             subtitle_activity_cache: Mutex::new(None),
             preparation_slots: Arc::new(Semaphore::new(config.max_sessions.max(1))),
             sessions: Mutex::new(HashMap::new()),
+            watchdog_cleanup: Mutex::new(()),
             rejected_segments: Default::default(),
             probe_cache: Mutex::new(HashMap::new()),
             probe_flights: Mutex::new(HashMap::new()),
@@ -451,6 +464,7 @@ impl PlaybackManager {
 
     pub(super) async fn reap(&self) {
         let _lifecycle = self.lifecycle.read().await;
+        let _retiring = self.watchdog_cleanup.lock().await;
         let mut exits = HashMap::new();
         let expired = {
             let mut sessions = self.sessions.lock().await;
@@ -499,10 +513,12 @@ impl PlaybackManager {
                     hls::LIVE_STALL_LIMIT
                 });
                 let expired = session.touched.elapsed() >= self.config.ttl;
-                let cache = if !expired && session.direct.is_none() && !session.dir.as_os_str().is_empty() {
-                    hls::check_cache(&session.dir, stall_limit).await
-                } else {
+                let cache = if expired || session.direct.is_some() || session.dir.as_os_str().is_empty() {
                     Ok(())
+                } else if let Some(copied) = &session.throttle.copied {
+                    hls::check_copied_vod(&session.dir, copied.demuxed).await
+                } else {
+                    hls::check_cache(&session.dir, stall_limit).await
                 };
                 if session.throttle.copied.is_some() && cache == Err(hls::CacheFailure::SegmentLimit) {
                     // The coordinator checks this after the watchdog has removed the session.
