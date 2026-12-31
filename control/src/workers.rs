@@ -581,19 +581,34 @@ impl Workers {
                 request.namespace.clone(),
             ))
         };
-        let prepared = tokio::time::timeout(
-            deadline.saturating_sub(started.elapsed()),
-            prepare(request.output.conversion),
-        )
-        .await
-        .map_err(|_| "startup_timeout")?
-        .map_err(|error| {
-            if error == playback_engine::MSG_PLAYBACK_CAPACITY || error == playback_engine::MSG_INGEST_CAPACITY {
-                return "input_capacity";
+        let inspect = |conversion| {
+            let pending = prepare(conversion);
+            let remaining = deadline.saturating_sub(started.elapsed());
+            async move {
+                tokio::time::timeout(remaining, pending)
+                    .await
+                    .map_err(|_| "startup_timeout")?
+                    .map_err(|error| {
+                        if error == playback_engine::MSG_PLAYBACK_CAPACITY || error == playback_engine::MSG_INGEST_CAPACITY {
+                            return "input_capacity";
+                        }
+                        tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
+                        "source_preparation_failed"
+                    })
             }
-            tracing::warn!(reason = %crate::diagnostics::safe_reason(&error), "Playback engine preparation failed");
-            "source_preparation_failed"
-        })?;
+        };
+        let mut prepared = inspect(request.output.conversion).await?;
+        let incompatible = self.sessions
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .incompatible_copy(request, prepared.plan.as_ref().ok_or("unsupported_output")?, now)?;
+        if incompatible {
+            if request.output.conversion != Conversion::Auto {
+                return Err("unsupported_output");
+            }
+            drop(prepared);
+            prepared = inspect(Conversion::Video).await?;
+        }
         let plan = prepared.plan.as_ref().ok_or("unsupported_output")?;
         // Live progressive is the same-container remux subset only. On-demand
         // progressive keeps its pre-existing original-file transport.
@@ -709,10 +724,14 @@ impl Workers {
         let operation = service_telemetry::observe(service_telemetry::Operation::EngineStart);
         let opening = tokio::time::timeout(remaining, async {
             let result = prepared.start().await.map_err(start_failure);
-            if !matches!(result, Err(Failure::UnsupportedOutput))
-                || request.input.live
-                || request.output.conversion != Conversion::Auto
-            {
+            if !matches!(result, Err(Failure::UnsupportedOutput)) {
+                return result;
+            }
+            self.sessions
+                .lock()
+                .map_err(|_| Failure::ProcessingFailed)?
+                .reject_copy(&job, now.saturating_add(started.elapsed().as_secs()));
+            if request.output.conversion != Conversion::Auto || incompatible {
                 return result;
             }
             let retry = prepare(Conversion::Video).await.map_err(start_failure)?;
@@ -1294,7 +1313,12 @@ impl Workers {
             })?,
             None => self.engine.serve(id, capability, file).await.map_err(|error| {
                 if error == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE {
-                    tracing::warn!(reason = %error, file, "Copied HLS GOP exceeded initial target duration; requesting compatible delivery");
+                    if !target.live && target.video_mode == "copy" {
+                        if let Ok(mut sessions) = self.sessions.lock() {
+                            sessions.fail_copied_vod(viewer, now);
+                        }
+                    }
+                    tracing::warn!("HLS media exceeds the published delivery limits");
                     "compatible_delivery_required"
                 } else {
                     tracing::warn!(reason = %error, file, "HLS media serve failed");

@@ -113,6 +113,7 @@ pub enum Failure {
     SourceConnectionLimit,
     UnsupportedMedia,
     UnsupportedOutput,
+    CompatibleDeliveryRequired,
     InputCapacity,
     OutputCapacity,
     EncoderCapacity,
@@ -126,6 +127,7 @@ impl Failure {
             Self::SourceConnectionLimit => "source_connection_limit",
             Self::UnsupportedMedia => "unsupported_media",
             Self::UnsupportedOutput => "unsupported_output",
+            Self::CompatibleDeliveryRequired => "compatible_delivery_required",
             Self::InputCapacity => "input_capacity",
             Self::OutputCapacity => "output_capacity",
             Self::EncoderCapacity => "encoder_capacity",
@@ -139,6 +141,7 @@ impl Failure {
             Self::SourceConnectionLimit,
             Self::UnsupportedMedia,
             Self::UnsupportedOutput,
+            Self::CompatibleDeliveryRequired,
             Self::InputCapacity,
             Self::OutputCapacity,
             Self::EncoderCapacity,
@@ -169,6 +172,7 @@ impl OutputAdmission {
 
 pub struct Sessions {
     jobs: BTreeMap<String, Job>,
+    incompatible_copies: BTreeMap<String, u64>,
     viewers: BTreeMap<String, OwnedViewer>,
     preparing: BTreeMap<String, PendingSource>,
     idle_grace: u64,
@@ -185,6 +189,7 @@ impl Default for Sessions {
     fn default() -> Self {
         Self {
             jobs: BTreeMap::new(),
+            incompatible_copies: BTreeMap::new(),
             viewers: BTreeMap::new(),
             preparing: BTreeMap::new(),
             idle_grace: IDLE_GRACE_SECONDS,
@@ -818,6 +823,41 @@ impl Sessions {
             stopped_idle,
         })
     }
+    pub(crate) fn incompatible_copy(
+        &self,
+        request: &CreateSession,
+        plan: &ExecutionPlan,
+        now: u64,
+    ) -> Result<bool, &'static str> {
+        if request.input.live || plan.video_mode != "copy" || self.incompatible_copies.is_empty() {
+            return Ok(false);
+        }
+        let (_, fingerprint) = job_identity(request, plan)?;
+        Ok(self.incompatible_copies.get(&fingerprint).is_some_and(|until| *until > now))
+    }
+
+    pub(crate) fn reject_copy(&mut self, id: &str, now: u64) {
+        let Some(job) = self.jobs.get(id) else { return };
+        if job.live || job.plan.video_mode != "copy" || job.plan.format != "hls" || job.plan.mode == "direct" {
+            return;
+        }
+        self.incompatible_copies.retain(|_, until| *until > now);
+        if self.incompatible_copies.len() >= 1024 {
+            if let Some((oldest, _)) = self.incompatible_copies.iter().min_by_key(|(_, until)| *until) {
+                self.incompatible_copies.remove(&oldest.clone());
+            }
+        }
+        self.incompatible_copies.insert(job.fingerprint.clone(), now.saturating_add(300));
+    }
+
+    pub(crate) fn fail_copied_vod(&mut self, viewer: &str, now: u64) {
+        if let Some(viewer) = self.viewers.get(viewer) {
+            let job = viewer.view.job_id.clone();
+            self.reject_copy(&job, now);
+            self.fail(&job, Failure::CompatibleDeliveryRequired, now);
+        }
+    }
+
     pub(crate) fn retry_video(
         &mut self,
         id: &str,
