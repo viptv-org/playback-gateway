@@ -286,6 +286,51 @@ impl Receiver {
     }
 }
 impl Output {
+    pub(crate) fn capabilities(&self) -> playback_engine::Capabilities {
+        use playback_engine::Capabilities;
+        let has = |codecs: &[String], name: &str| codecs.iter().any(|codec| codec == name);
+        let progressive = self.protocol == OutputProtocol::Progressive;
+        let native_mp4 = self.protocol == OutputProtocol::NativeMp4;
+        Capabilities {
+            stereo_aac: self.audio_policy == Some(AudioPolicy::StereoAac),
+            h264: has(&self.video_codecs, "h264"),
+            aac: has(&self.audio_codecs, "aac"),
+            hevc: has(&self.video_codecs, "hevc"),
+            hevc_sdr: has(&self.video_codecs, "hevc"),
+            max_width: self.max_width,
+            max_height: self.max_height,
+            direct_play: true,
+            direct_files: Some(progressive),
+            direct_mp4: Some(progressive || native_mp4),
+            direct_hls: Some(!progressive && !native_mp4),
+            direct_video_codecs: Some(self.video_codecs.clone()),
+            direct_audio_codecs: Some(self.audio_codecs.clone()),
+            receiver: self.receiver.as_ref().map(|receiver| {
+                playback_engine::Receiver {
+                    ten_bit: receiver.ten_bit,
+                    hdr: receiver.hdr,
+                    video: receiver
+                        .video
+                        .iter()
+                        .map(|video| playback_engine::ReceiverVideo {
+                            codec: video.codec.clone(),
+                            max_width: video.max_width,
+                            max_height: video.max_height,
+                            ten_bit: video.ten_bit,
+                            hdr: video.hdr,
+                            hdr_formats: video.hdr_formats.clone(),
+                            max_level: video.max_level,
+                        })
+                        .collect(),
+                    demuxed_audio: receiver.demuxed_audio,
+                    hls_ts_only: receiver.hls_ts_only,
+                    eac3_channels: receiver.eac3_channels,
+                }
+            }),
+            ..Capabilities::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(2..=16384).contains(&self.max_width)
             || (self.audio_policy == Some(AudioPolicy::StereoAac)

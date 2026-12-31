@@ -4,10 +4,10 @@ use crate::{
     media_capacity::MediaCapacity,
     network::{EgressProxy, NetworkPolicy, TrustedRange},
     protocol::{Conversion, CreateSession, OutputProtocol},
-    sessions::{Failure, Reservation, Sessions, Status, Viewer},
+    sessions::{Failure, Reservation, Sessions, Status, VideoRetry, Viewer},
     sources::{ResolvedSource, Sources},
 };
-use playback_engine::{Capabilities, PlaybackManager, PlaybackResponse, TrackSelection};
+use playback_engine::{PlaybackManager, PlaybackResponse, TrackSelection};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -363,6 +363,7 @@ impl Workers {
             return Err("source_preparation_cancelled");
         }
         self.mark_unjoinable_jobs(now).await?;
+        self.retire_unsafe_copies(request, None, now).await?;
         let cached = {
             let mut sessions = self
                 .sessions
@@ -480,47 +481,9 @@ impl Workers {
         } else {
             None
         };
-        let has = |codecs: &[String], name: &str| codecs.iter().any(|codec| codec == name);
         let progressive = request.output.protocol == OutputProtocol::Progressive;
         let native_mp4 = request.output.protocol == OutputProtocol::NativeMp4;
-        let caps = Capabilities {
-            stereo_aac: request.output.audio_policy == Some(crate::protocol::AudioPolicy::StereoAac),
-            h264: has(&request.output.video_codecs, "h264"),
-            aac: has(&request.output.audio_codecs, "aac"),
-            hevc: has(&request.output.video_codecs, "hevc"),
-            hevc_sdr: has(&request.output.video_codecs, "hevc"),
-            max_width: request.output.max_width,
-            max_height: request.output.max_height,
-            direct_play: true,
-            direct_files: Some(progressive),
-            direct_mp4: Some(progressive || native_mp4),
-            direct_hls: Some(!progressive && !native_mp4),
-            direct_video_codecs: Some(request.output.video_codecs.clone()),
-            direct_audio_codecs: Some(request.output.audio_codecs.clone()),
-            receiver: request.output.receiver.as_ref().map(|receiver| {
-                playback_engine::Receiver {
-                    ten_bit: receiver.ten_bit,
-                    hdr: receiver.hdr,
-                    video: receiver
-                        .video
-                        .iter()
-                        .map(|video| playback_engine::ReceiverVideo {
-                            codec: video.codec.clone(),
-                            max_width: video.max_width,
-                            max_height: video.max_height,
-                            ten_bit: video.ten_bit,
-                            hdr: video.hdr,
-                            hdr_formats: video.hdr_formats.clone(),
-                            max_level: video.max_level,
-                        })
-                        .collect(),
-                    demuxed_audio: receiver.demuxed_audio,
-                    hls_ts_only: receiver.hls_ts_only,
-                    eac3_channels: receiver.eac3_channels,
-                }
-            }),
-            ..Capabilities::default()
-        };
+        let caps = request.output.capabilities();
         let mut headers: HashMap<_, _> = request
             .input
             .headers
@@ -595,15 +558,16 @@ impl Workers {
             }
         };
         let compatible = || async {
-            if request.output.conversion != Conversion::Auto || !caps.supports_h264_encode() {
+            if request.output.conversion != Conversion::Auto {
                 return Err(Failure::UnsupportedOutput);
             }
             let mut bounded = caps.clone();
-            bounded.max_width = bounded.max_width.min(1920);
-            bounded.max_height = bounded.max_height.min(1080);
+            (bounded.max_width, bounded.max_height) =
+                caps.h264_encode_bounds().ok_or(Failure::UnsupportedOutput)?;
             prepare(Conversion::Video, bounded).await
         };
         let mut prepared = prepare(request.output.conversion, caps.clone()).await.map_err(Failure::code)?;
+        self.retire_unsafe_copies(request, prepared.plan.as_ref(), now).await?;
         let incompatible = self.sessions
             .lock()
             .map_err(|_| "session_store_unavailable")?
@@ -728,7 +692,7 @@ impl Workers {
         let opening = tokio::time::timeout(remaining, async {
             match prepared.start().await {
                 Err(reason) if !incompatible && reason == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE => {}
-                result => return result.map_err(start_failure),
+                result => return result.map(Some).map_err(start_failure),
             }
             self.sessions
                 .lock()
@@ -736,13 +700,24 @@ impl Workers {
                 .reject_copy(&job, now.saturating_add(started.elapsed().as_secs()));
             let retry = compatible().await?;
             let plan = retry.plan.as_ref().ok_or(Failure::UnsupportedOutput)?;
-            let timestamp = now.saturating_add(started.elapsed().as_secs());
-            self.sessions
-                .lock()
-                .map_err(|_| Failure::ProcessingFailed)?
-                .retry_video(&job, request, plan, timestamp)?;
+            let mut can_reclaim = true;
+            loop {
+                let timestamp = now.saturating_add(started.elapsed().as_secs());
+                let action = self.sessions
+                    .lock()
+                    .map_err(|_| Failure::ProcessingFailed)?
+                    .retry_video(&job, principal, request, plan, timestamp, can_reclaim)?;
+                match action {
+                    VideoRetry::Joined => return Ok(None),
+                    VideoRetry::Start => break,
+                    VideoRetry::Reclaim(idle) => {
+                        can_reclaim = false;
+                        self.release_reclaimed(idle).await;
+                    }
+                }
+            }
             tracing::info!("Retrying incompatible copied VOD with video encoding");
-            retry.start().await.map_err(start_failure)
+            retry.start().await.map(Some).map_err(start_failure)
         });
         tokio::pin!(opening);
         let mut renewal = tokio::time::interval(Duration::from_secs(20));
@@ -758,7 +733,17 @@ impl Workers {
             }
         };
         let response = match outcome {
-            Ok(Ok(response)) => {
+            Ok(Ok(None)) => {
+                operation.finish(service_telemetry::Outcome::Success);
+                guard.complete = true;
+                self.starting.lock().map_err(|_| "session_store_unavailable")?.remove(&job);
+                self.release_reclaimed(vec![job.clone()]).await;
+                let timestamp = now.saturating_add(started.elapsed().as_secs());
+                self.require_active(principal, timestamp).await?;
+                return self.sessions.lock().map_err(|_| "session_store_unavailable")?
+                    .get(principal, &reservation.viewer.id, timestamp);
+            }
+            Ok(Ok(Some(response))) => {
                 operation.processing(&response.video_mode, &response.audio_mode);
                 operation.finish(service_telemetry::Outcome::Success);
                 response
@@ -1148,12 +1133,47 @@ impl Workers {
         Ok(())
     }
 
+    async fn retire_unsafe_copies(
+        &self,
+        request: &CreateSession,
+        plan: Option<&playback_engine::OutputPlan>,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        let candidates = self.sessions
+            .lock()
+            .map_err(|_| "session_store_unavailable")?
+            .copy_candidates(request, plan)?;
+        let mut rejected = Vec::new();
+        for job in candidates {
+            let engine = self.active
+                .lock()
+                .map_err(|_| "session_store_unavailable")?
+                .get(&job)
+                .map(|response| response.id.clone());
+            if let Some(engine) = engine {
+                if self.engine.copied_vod_incompatible(&engine).await {
+                    self.sessions
+                        .lock()
+                        .map_err(|_| "session_store_unavailable")?
+                        .fail(&job, Failure::CompatibleDeliveryRequired, now);
+                    rejected.push(job);
+                }
+            }
+        }
+        self.release_reclaimed(rejected).await;
+        Ok(())
+    }
+
     async fn release_reclaimed(&self, jobs: Vec<String>) {
         if jobs.is_empty() {
             return;
         }
         let _reaper = self.reaper.lock().await;
-        if let Err(error) = self.finish_stops(jobs, &BTreeSet::new()).await {
+        let in_flight = match self.starting.lock() {
+            Ok(starting) => starting.clone(),
+            Err(_) => return,
+        };
+        if let Err(error) = self.finish_stops(jobs, &in_flight).await {
             tracing::warn!(error, "Output cleanup still pending");
         }
     }
@@ -3640,7 +3660,7 @@ pub(crate) mod tests {
     pub(crate) async fn fixture(stall: bool) -> (tempfile::TempDir, Arc<Workers>, Principal) {
         fixture_with_outputs(stall, 1).await
     }
-    async fn fixture_with_outputs(
+    pub(super) async fn fixture_with_outputs(
         stall: bool,
         outputs: usize,
     ) -> (tempfile::TempDir, Arc<Workers>, Principal) {

@@ -6,13 +6,49 @@ fn vod() -> CreateSession {
     request
 }
 
+fn receiver_vod(width: u32, level: u32) -> CreateSession {
+    let mut request = tests::request(width);
+    request.input.live = false;
+    request.output.receiver = Some(crate::protocol::Receiver {
+        video: vec![crate::protocol::ReceiverVideo {
+            codec: "h264".into(),
+            max_width: Some(width),
+            max_height: request.output.max_height,
+            max_level: Some(level),
+            ten_bit: false,
+            hdr: false,
+            hdr_formats: vec![],
+        }],
+        ..Default::default()
+    });
+    request
+}
+
+async fn wait_for_watchdog(workers: &Workers) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while workers.engine.available_output_slots() == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn producer(root: &tempfile::TempDir, copy: &str, encode: &str) {
     crate::scripts::install_script(
         &root.path().join("encoder"),
         format!(
             r#"#!/bin/sh
 set -eu
+case " $* " in
+    *" framecrc "*) printf '#tb 0: 1/1000\n#media_type 0: video\n0, 4000, 4000, 40, 5000, 0x1234\n'; exit 0 ;;
+esac
 for last do :; done
+if [ "${{last##*/}}" = "%v.m3u8" ]; then
+    last=${{last%/*}}/index.m3u8
+    printf audio > "${{last%/*}}/segment-audio-000000000.m4s"
+    printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment-audio-000000000.m4s\n' > "${{last%/*}}/audio.m3u8"
+fi
 segment=${{last%/*}}/segment-000000000.ts
 target=6
 printf 'fixture' > "$segment"
@@ -156,7 +192,7 @@ async fn the_segment_ceiling_applies_before_the_first_playlist_is_published() {
 
 #[tokio::test]
 async fn late_oversized_segments_require_compatible_delivery_even_after_the_watchdog_runs() {
-    for wait_for_watchdog in [false, true] {
+    for wait in [false, true] {
         let (root, workers, principal) = tests::fixture(false).await;
         producer(&root, "target=6", "target=2");
         let now = crate::key_api::now().unwrap() as u64;
@@ -171,14 +207,8 @@ async fn late_oversized_segments_require_compatible_delivery_even_after_the_watc
             .set_len(33554433)
             .unwrap();
         std::fs::write(dir.join("index.m3u8"), "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment-000000000.ts\n#EXTINF:6,\nsegment-000000001.ts\n").unwrap();
-        if wait_for_watchdog {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while workers.engine.available_output_slots() == 0 {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .unwrap();
+        if wait {
+            wait_for_watchdog(&workers).await;
             workers.reap(now + 1).await.unwrap();
         }
         assert_eq!(fetch(&workers, &output.url, "HEAD").await.0, 406);
@@ -216,20 +246,7 @@ async fn recovery_requires_automatic_conversion_an_accepted_h264_level_and_an_en
                 .lock()
                 .unwrap()
                 .limit_video_encodes(Some(0)),
-            _ => {
-                request.output.receiver = Some(crate::protocol::Receiver {
-                    video: vec![crate::protocol::ReceiverVideo {
-                        codec: "h264".into(),
-                        max_width: Some(640),
-                        max_height: 360,
-                        max_level: Some(31),
-                        ten_bit: false,
-                        hdr: false,
-                        hdr_formats: vec![],
-                    }],
-                    ..Default::default()
-                })
-            }
+            _ => request = receiver_vod(640, 31),
         }
         producer(&root, "target=9", "target=2");
         for key in ["first", "again"] {
@@ -314,5 +331,222 @@ async fn a_failed_encode_stops_after_one_retry_and_copy_can_return_after_the_evi
         "copy"
     );
     assert_eq!(attempts(&root), "cec");
+    workers.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_recovers_into_the_matching_encode_even_at_the_encoder_limit() {
+    for release in [false, true] {
+        let (root, workers, mut principal) = tests::fixture_with_outputs(false, 2).await;
+        principal.key.spec.quotas.inputs = 2;
+        workers
+            .sessions
+            .lock()
+            .unwrap()
+            .limit_video_encodes(Some(1));
+        producer(&root, "target=8", "target=2");
+        let mut explicit = vod();
+        explicit.output.conversion = Conversion::Video;
+        let existing = workers
+            .create(&principal, &explicit, "video", 0)
+            .await
+            .unwrap();
+        if release {
+            workers
+                .sessions
+                .lock()
+                .unwrap()
+                .release(&principal, &existing.id, 1)
+                .unwrap();
+        }
+        let viewer = workers.create(&principal, &vod(), "auto", 2).await.unwrap();
+        assert_eq!(viewer.job_id, existing.job_id);
+        assert_eq!(viewer.status, Status::Ready);
+        assert_eq!(
+            workers
+                .delivery(&principal, &viewer, 2)
+                .unwrap()
+                .unwrap()
+                .video_mode,
+            "encode"
+        );
+        assert_eq!(attempts(&root), "ec");
+        workers.reap(3).await.unwrap();
+        assert_eq!(workers.available(&principal, 3).unwrap().outputs, 1);
+        assert_eq!(workers.available(&principal, 3).unwrap().inputs, 1);
+        assert_eq!(workers.engine.active_count().await, 1);
+        workers.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_viewer_cannot_join_a_copy_after_unread_video_or_audio_target_growth() {
+    for (name, wait) in [
+        ("index.m3u8", false),
+        ("audio.m3u8", false),
+        ("index.m3u8", true),
+        ("audio.m3u8", true),
+    ] {
+        let (root, workers, principal) = tests::fixture(false).await;
+        producer(&root, "target=6", "target=2");
+        let mut request = vod();
+        request.output.receiver = Some(crate::protocol::Receiver {
+            demuxed_audio: true,
+            ..Default::default()
+        });
+        let first = workers
+            .create(&principal, &request, "first", 0)
+            .await
+            .unwrap();
+        let path = output_dir(&root).join(name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let changed = text
+            .replace("#EXT-X-TARGETDURATION:2", "#EXT-X-TARGETDURATION:9")
+            .replace("#EXT-X-TARGETDURATION:6", "#EXT-X-TARGETDURATION:9");
+        std::fs::write(path, changed).unwrap();
+        if wait {
+            wait_for_watchdog(&workers).await;
+        }
+        let next = workers
+            .create(&principal, &request, "next", 1)
+            .await
+            .unwrap();
+        assert_ne!(first.job_id, next.job_id);
+        let original = workers
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&principal, &first.id, 1)
+            .unwrap();
+        assert_eq!(
+            original.error_code.as_deref(),
+            Some("compatible_delivery_required")
+        );
+        assert_eq!(
+            workers
+                .delivery(&principal, &next, 1)
+                .unwrap()
+                .unwrap()
+                .video_mode,
+            "encode"
+        );
+        assert_eq!(attempts(&root), "ce");
+        workers.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn equal_copy_origins_skip_the_rejected_copy_but_preserve_distinct_seek_positions() {
+    let (root, workers, mut principal) = tests::fixture_with_outputs(false, 2).await;
+    principal.key.spec.quotas.inputs = 2;
+    let mut request = vod();
+    request.output.receiver = Some(crate::protocol::Receiver {
+        hls_ts_only: true,
+        ..Default::default()
+    });
+    producer(&root, "target=8", "target=2");
+    for (key, position) in [("first", 4.5), ("next", 5.0)] {
+        request.position_seconds = position;
+        let viewer = workers.create(&principal, &request, key, 0).await.unwrap();
+        let delivery = workers.delivery(&principal, &viewer, 0).unwrap().unwrap();
+        assert_eq!(delivery.video_mode, "encode");
+        assert_eq!(delivery.position, position);
+    }
+    assert_eq!(attempts(&root), "cee");
+    workers.shutdown().await;
+}
+
+#[tokio::test]
+async fn viewers_with_different_receiver_maxima_share_a_recovery_that_fits_both() {
+    let (root, workers, principal) = tests::fixture(false).await;
+    producer(
+        &root,
+        r#"while ! test -f "$0.publish"; do sleep 0.01; done; target=9"#,
+        "target=2",
+    );
+    let start = {
+        let workers = workers.clone();
+        let principal = principal.clone();
+        tokio::spawn(async move {
+            workers
+                .create(&principal, &receiver_vod(640, 41), "first", 0)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.path().join("encoder.count").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let wider = receiver_vod(1920, 41);
+    let second = workers
+        .create(&principal, &wider, "second", 0)
+        .await
+        .unwrap();
+    assert_eq!(second.status, Status::Starting);
+    let limited = workers
+        .create(&principal, &receiver_vod(1280, 31), "limited", 0)
+        .await
+        .unwrap();
+    assert_eq!(limited.status, Status::Starting);
+    std::fs::write(root.path().join("encoder.publish"), "").unwrap();
+    let first = start.await.unwrap().unwrap();
+    let joined = workers
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&principal, &second.id, 1)
+        .unwrap();
+    assert_eq!(first.job_id, joined.job_id);
+    let denied = workers
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&principal, &limited.id, 1)
+        .unwrap();
+    assert_eq!(denied.status, Status::Failed);
+    assert_eq!(denied.error_code.as_deref(), Some("unsupported_output"));
+    assert_eq!(
+        workers
+            .delivery(&principal, &joined, 1)
+            .unwrap()
+            .unwrap()
+            .video_mode,
+        "encode"
+    );
+    assert_eq!(attempts(&root), "ce");
+    workers.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_recovery_can_reclaim_an_unrelated_idle_encode_at_the_encoder_limit() {
+    let (root, workers, mut principal) = tests::fixture_with_outputs(false, 2).await;
+    principal.key.spec.quotas.inputs = 2;
+    workers
+        .sessions
+        .lock()
+        .unwrap()
+        .limit_video_encodes(Some(1));
+    producer(&root, "target=8", "target=2");
+    let mut explicit = vod();
+    explicit.output.conversion = Conversion::Video;
+    explicit.input.url.push_str("/other");
+    let old = workers
+        .create(&principal, &explicit, "explicit", 0)
+        .await
+        .unwrap();
+    workers
+        .sessions
+        .lock()
+        .unwrap()
+        .release(&principal, &old.id, 1)
+        .unwrap();
+    let next = workers.create(&principal, &vod(), "auto", 2).await.unwrap();
+    assert_ne!(old.job_id, next.job_id);
+    assert_eq!(next.status, Status::Ready);
+    assert_eq!(workers.engine.active_count().await, 1);
+    assert_eq!(attempts(&root), "ece");
     workers.shutdown().await;
 }

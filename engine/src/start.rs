@@ -919,7 +919,7 @@ impl PlaybackManager {
                 "Audio-only conversion requires copyable video at this position",
             ));
         }
-        if encode_video && caps.requires_verified_receiver_video() && !caps.supports_h264_encode() {
+        if encode_video && caps.requires_verified_receiver_video() && caps.h264_encode_bounds().is_none() {
             return Ok(PreparedPlayback::unsupported(
                 "Receiver does not support the H.264 encode profile",
             ));

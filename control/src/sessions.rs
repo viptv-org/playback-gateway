@@ -88,6 +88,7 @@ struct OwnedViewer {
     owner: String,
     request: Option<CreateSession>,
     request_hash: [u8; 32],
+    recovery: Option<VideoRecovery>,
     client_frame_ack: bool,
     namespace: String,
     idempotency: String,
@@ -95,6 +96,43 @@ struct OwnedViewer {
     media_token: Option<String>,
     captions: BTreeMap<String, std::sync::Arc<str>>,
     subtitle_sync: Option<crate::subtitle_sync::Entry>,
+}
+
+struct VideoRecovery {
+    position_micros: u64,
+    width: u32,
+    height: u32,
+}
+
+impl VideoRecovery {
+    fn for_copy(request: &CreateSession, plan: &ExecutionPlan) -> Option<Self> {
+        if request.input.live
+            || request.output.conversion != crate::protocol::Conversion::Auto
+            || plan.video_mode != "copy"
+            || plan.format != "hls"
+            || plan.mode == "direct"
+        {
+            return None;
+        }
+        let (width, height) = request.output.capabilities().h264_encode_bounds()?;
+        Some(Self {
+            position_micros: (request.position_seconds * 1_000_000.0).round() as u64,
+            width,
+            height,
+        })
+    }
+
+    fn accepts(&self, plan: &ExecutionPlan) -> bool {
+        self.position_micros == plan.position_micros
+            && plan.width <= self.width
+            && plan.height <= self.height
+    }
+}
+
+pub(crate) enum VideoRetry {
+    Joined,
+    Start,
+    Reclaim(Vec<String>),
 }
 
 /// Returned only on issuance. Never include this capability in logs or a
@@ -178,7 +216,7 @@ impl OutputAdmission {
 
 pub struct Sessions {
     jobs: BTreeMap<String, Job>,
-    incompatible_copies: BTreeMap<([u8; 32], String), u64>,
+    incompatible_copies: BTreeMap<String, u64>,
     viewers: BTreeMap<String, OwnedViewer>,
     preparing: BTreeMap<String, PendingSource>,
     idle_grace: u64,
@@ -602,6 +640,7 @@ impl Sessions {
                 owner: principal.key.id.clone(),
                 request: Some(request.clone()),
                 request_hash,
+                recovery: None,
                 client_frame_ack: request.client_frame_ack,
                 namespace: request.namespace.clone(),
                 idempotency: idempotency.into(),
@@ -811,6 +850,7 @@ impl Sessions {
                 owner: principal.key.id.clone(),
                 request: None,
                 request_hash,
+                recovery: VideoRecovery::for_copy(request, plan),
                 client_frame_ack: request.client_frame_ack,
                 namespace: request.namespace.clone(),
                 idempotency: idempotency.into(),
@@ -822,13 +862,32 @@ impl Sessions {
         );
         let stopped_idle = keep_fingerprint
             .as_deref()
-            .is_some_and(|keep| self.stop_idle_vod_encodes_for_owner(&principal.key.id, keep));
+            .is_some_and(|keep| !self.stop_idle_vod_encodes_for_owner(&principal.key.id, keep).is_empty());
         Ok(Reservation {
             viewer: view,
             start_job,
             stopped_idle,
         })
     }
+    pub(crate) fn copy_candidates(
+        &self,
+        request: &CreateSession,
+        plan: Option<&ExecutionPlan>,
+    ) -> Result<Vec<String>, &'static str> {
+        if request.input.live || plan.is_some_and(|plan| plan.video_mode != "copy") {
+            return Ok(Vec::new());
+        }
+        let source = source_identity(request);
+        let fingerprint = plan.map(|plan| job_identity(request, plan)).transpose()?;
+        Ok(self.jobs.values().filter(|job| {
+            job.state != JobState::Starting
+                && job.plan.video_mode == "copy"
+                && job.plan.mode != "direct"
+                && job.plan.format == "hls"
+                && fingerprint.as_ref().map_or(job.source == source, |(_, key)| job.fingerprint == *key)
+        }).map(|job| job.id.clone()).collect())
+    }
+
     pub(crate) fn incompatible_copy(
         &self,
         request: &CreateSession,
@@ -841,7 +900,7 @@ impl Sessions {
         let (_, fingerprint) = job_identity(request, plan)?;
         Ok(self
             .incompatible_copies
-            .get(&(source_identity(request), fingerprint))
+            .get(&fingerprint)
             .is_some_and(|until| *until > now))
     }
 
@@ -859,7 +918,7 @@ impl Sessions {
         }
         self.incompatible_copies.retain(|_, until| *until > now);
         self.incompatible_copies.insert(
-            (job.source, job.fingerprint.clone()),
+            job.fingerprint.clone(),
             now.saturating_add(COPY_REJECTION_SECONDS),
         );
         if self.incompatible_copies.len() > MAX_REJECTED_COPIES {
@@ -879,12 +938,13 @@ impl Sessions {
     pub(crate) fn retry_video(
         &mut self,
         id: &str,
+        principal: &Principal,
         request: &CreateSession,
         plan: &ExecutionPlan,
         now: u64,
-    ) -> Result<(), Failure> {
+        can_reclaim: bool,
+    ) -> Result<VideoRetry, Failure> {
         let job = self.jobs.get(id).ok_or(Failure::ProcessingFailed)?;
-        let digest = request_digest(request).map_err(|_| Failure::UnsupportedOutput)?;
         if job.live
             || job.state != JobState::Starting
             || job.plan.video_mode != "copy"
@@ -894,26 +954,75 @@ impl Sessions {
             || job.plan.audio_track != plan.audio_track
             || job.plan.subtitle_track != plan.subtitle_track
             || job.viewers.is_empty()
-            || job.viewers.iter().any(|id| {
-                self.viewers.get(id).is_none_or(|viewer| {
-                    viewer.request_hash != digest || viewer.view.expires_at <= now
-                })
-            })
         {
             return Err(Failure::UnsupportedOutput);
         }
-        let (input, fingerprint) = job_identity(request, plan).map_err(|_| Failure::UnsupportedOutput)?;
-        if self.encoders_full() {
-            return Err(Failure::EncoderCapacity);
+        let ineligible: Vec<_> = job.viewers.iter().filter_map(|id| {
+            let viewer = self.viewers.get(id)?;
+            let status = if viewer.view.expires_at <= now {
+                Status::Expired
+            } else if viewer.recovery.as_ref().is_none_or(|bounds| !bounds.accepts(plan)) {
+                Status::Failed
+            } else {
+                return None;
+            };
+            Some((id.clone(), status))
+        }).collect();
+        if ineligible.len() == job.viewers.len() {
+            return Err(Failure::UnsupportedOutput);
         }
-        if self.jobs.values().any(|other| other.fingerprint == fingerprint && !other.source_cut) {
-            return Err(Failure::OutputCapacity);
+        for (id, status) in ineligible {
+            self.detach(&id, status, now);
+            if status == Status::Failed {
+                if let Some(viewer) = self.viewers.get_mut(&id) {
+                    viewer.view.error_code = Some(Failure::UnsupportedOutput.code().into());
+                }
+            }
+        }
+        let (input, fingerprint) = job_identity(request, plan).map_err(|_| Failure::UnsupportedOutput)?;
+        if can_reclaim {
+            let idle = self.stop_idle_vod_encodes_for_owner(&principal.key.id, &fingerprint);
+            if !idle.is_empty() {
+                return Ok(VideoRetry::Reclaim(idle));
+            }
+        }
+        if let Some(existing) = self.jobs.values()
+            .find(|other| other.fingerprint == fingerprint && !other.source_cut)
+        {
+            if existing.state == JobState::Stopping {
+                return Err(Failure::OutputCapacity);
+            }
+            let target = existing.id.clone();
+            let old = self.jobs.get_mut(id).ok_or(Failure::ProcessingFailed)?;
+            old.state = JobState::Stopping;
+            let viewers = std::mem::take(&mut old.viewers);
+            let shared = self.jobs.get_mut(&target).ok_or(Failure::ProcessingFailed)?;
+            shared.idle_since = None;
+            for id in viewers {
+                let viewer = self.viewers.get_mut(&id).expect("validated starting viewer");
+                viewer.view.job_id = shared.id.clone();
+                if shared.state == JobState::Ready {
+                    viewer.view.status = Status::Ready;
+                }
+                shared.reservations.insert(viewer.owner.clone());
+                shared.viewers.insert(id);
+            }
+            return Ok(VideoRetry::Joined);
+        }
+        if self.encoders_full() {
+            if can_reclaim {
+                let idle = self.stop_idle_vod(principal, false, true);
+                if !idle.is_empty() {
+                    return Ok(VideoRetry::Reclaim(idle));
+                }
+            }
+            return Err(Failure::EncoderCapacity);
         }
         let job = self.jobs.get_mut(id).ok_or(Failure::ProcessingFailed)?;
         job.input = input;
         job.fingerprint = fingerprint;
         job.plan = plan.clone();
-        Ok(())
+        Ok(VideoRetry::Start)
     }
 
     pub fn ready(&mut self, id: &str, now: u64) -> bool {
@@ -1334,10 +1443,10 @@ impl Sessions {
         let Ok((_, fingerprint)) = job_identity(request, plan) else {
             return false;
         };
-        self.stop_idle_vod_encodes_for_owner(&principal.key.id, &fingerprint)
+        !self.stop_idle_vod_encodes_for_owner(&principal.key.id, &fingerprint).is_empty()
     }
-    fn stop_idle_vod_encodes_for_owner(&mut self, owner: &str, keep_fingerprint: &str) -> bool {
-        let mut stopped = false;
+    fn stop_idle_vod_encodes_for_owner(&mut self, owner: &str, keep_fingerprint: &str) -> Vec<String> {
+        let mut stopped = Vec::new();
         for job in self.jobs.values_mut() {
             if !job.live
                 && job.encodes_video()
@@ -1348,7 +1457,7 @@ impl Sessions {
                 && job.fingerprint != keep_fingerprint
             {
                 job.state = JobState::Stopping;
-                stopped = true;
+                stopped.push(job.id.clone());
             }
         }
         stopped
@@ -1418,6 +1527,9 @@ fn job_identity(
         headers,
         request.input.live,
         request.input.file_index,
+        request.input.archive_index,
+        request.input.expected_file_size,
+        request.input.trackers,
         request.client_frame_ack,
         // A seek starts another provider pipeline. Only live outputs have
         // a common realtime origin independent of the output plan.
