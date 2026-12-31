@@ -91,7 +91,6 @@ impl PlaybackManager {
     pub fn media_storage_available(&self) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::ffi::OsStrExt;
             let mut path = self.config.root.as_path();
             while !path.exists() {
                 let Some(parent) = path.parent() else {
@@ -99,16 +98,7 @@ impl PlaybackManager {
                 };
                 path = parent;
             }
-            let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-                return false;
-            };
-            let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-            if unsafe { libc::statvfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
-                return false;
-            }
-            let status = unsafe { status.assume_init() };
-            status.f_flag & libc::ST_RDONLY == 0
-                && status.f_bavail.saturating_mul(status.f_frsize) >= 4096
+            hls::MediaSpace::read(path).is_some_and(|space| space.available >= 4096)
         }
         #[cfg(not(unix))]
         {

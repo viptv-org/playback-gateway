@@ -439,8 +439,80 @@ fn caption_cleanup_does_not_delete_current_vtt_when_av_buffers_75s_ahead() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn byte_pressure_trims_watched_av_prefix_to_budget_without_touching_tail_or_captions() {
+async fn buffered_vod_can_reload_its_six_second_segment_after_crossing_the_soft_limit() {
+    for (mbps, fetched) in [(34, 15), (34, 25), (50, 20), (4, 25)] {
+        let root = tempfile::tempdir().unwrap();
+        let manager = scripted_probe(
+            root.path(),
+            r#"printf '%s' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":640,"height":360,"pix_fmt":"yuv420p","profile":"High","level":31,"avg_frame_rate":"25/1","r_frame_rate":"25/1","field_order":"progressive"}],"format":{"format_name":"mov,mp4","duration":"86"}}'"#,
+        );
+        let bytes = mbps * 250_000;
+        crate::scripts::install_script(
+            &root.path().join("missing-ffmpeg"),
+            format!(
+                r#"#!/bin/sh
+set -eu
+for last do :; done
+dir=${{last%/*}}
+printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n' > "$last.tmp"
+i=0
+while test "$i" -lt 43; do
+    name=$(printf 'segment-%09d.m4s' "$i")
+    truncate -s {bytes} "$dir/$name"
+    printf '#EXTINF:2.0,\n%s\n' "$name" >> "$last.tmp"
+    i=$((i+1))
+done
+printf '#EXT-X-ENDLIST\n' >> "$last.tmp"
+mv "$last.tmp" "$last"
+"#
+            ),
+        );
+        let output = manager
+            .start(
+                "https://fixture.invalid/input".into(),
+                HashMap::new(),
+                0.0,
+                Some(Capabilities {
+                    receiver: Some(Receiver::default()),
+                    ..Default::default()
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        let capability = output.url.split('/').nth(3).unwrap();
+        for i in 0..fetched {
+            let file = format!("segment-{i:09}.m4s");
+            assert!(manager.serve(&output.id, capability, &file).await.is_ok());
+        }
+        manager.throttle().await;
+        let file = manager
+            .serve(&output.id, capability, "segment-000000003.m4s")
+            .await;
+        assert!(
+            file.is_ok(),
+            "{mbps} Mbps, {} seconds prefetched",
+            fetched * 2
+        );
+        let playlist = super::audio_policy::served(&manager, &output, "index.m3u8").await;
+        assert!(String::from_utf8(playlist)
+            .unwrap()
+            .contains("#EXT-X-MEDIA-SEQUENCE:0\n"));
+        manager
+            .serve(&output.id, capability, "segment-000000042.m4s")
+            .await
+            .unwrap();
+        manager.throttle().await;
+        assert!(!manager.timeline_origin_available(&output.id).await);
+        assert!(manager.stop(&output.id).await);
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn soft_pressure_keeps_buffered_video_and_captions_when_storage_is_available() {
     let dir = tempfile::tempdir().unwrap();
     let mut throttle = Throttle::on_demand();
     let segment_bytes = 16 * 1024 * 1024u64;
@@ -479,15 +551,9 @@ async fn byte_pressure_trims_watched_av_prefix_to_budget_without_touching_tail_o
             "byte-pressure trim must not delete caption index{i}.vtt"
         );
     }
-    assert!(remaining_bytes <= hls::HLS_CACHE_TRIM_BYTES);
+    assert_eq!(remaining_bytes, 30 * segment_bytes);
     assert!(cache_safe(dir.path(), None).await);
-    assert!(!dir.path().join("segment-000000000.ts").exists());
-    for i in 18..30u64 {
-        assert!(
-            dir.path().join(format!("segment-{i:09}.ts")).exists(),
-            "recent 12s tail and unconsumed segment {i} must survive byte-pressure trim"
-        );
-    }
+    assert!(dir.path().join("segment-000000000.ts").exists());
 }
 
 #[tokio::test]
@@ -497,7 +563,7 @@ async fn byte_pressure_stops_at_min_delete_grace_under_80mbps_load() {
     let segment_bytes = 20 * 1024 * 1024u64;
     let mut av = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
     let mut captions = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
-    for i in 0..35u64 {
+    for i in 0..8u64 {
         let video = format!("segment-{i:09}.ts");
         let file = std::fs::File::create(dir.path().join(&video)).unwrap();
         file.set_len(segment_bytes).unwrap();
@@ -516,10 +582,16 @@ async fn byte_pressure_stops_at_min_delete_grace_under_80mbps_load() {
         .await
         .unwrap();
 
-    throttle.observe("segment-000000019.ts");
-    hls::reclaim_vod_prefix(dir.path(), &mut throttle).await;
+    throttle.observe("segment-000000007.ts");
+    hls::reclaim_vod_with_space(dir.path(), &mut throttle, |_| {
+        Some(hls::MediaSpace {
+            capacity: 256 * 1024 * 1024,
+            available: 0,
+        })
+    })
+    .await;
 
-    let min_preserved = 20 - u64::from(hls::HLS_MIN_DELETE_GRACE_SECONDS / HLS_SEGMENT_SECONDS) - 1;
+    let min_preserved = 1;
     for i in 0..min_preserved {
         assert!(
             !dir.path().join(format!("segment-{i:09}.ts")).exists(),
@@ -527,7 +599,7 @@ async fn byte_pressure_stops_at_min_delete_grace_under_80mbps_load() {
         );
     }
     let mut remaining_bytes = 0u64;
-    for i in min_preserved..35u64 {
+    for i in min_preserved..8u64 {
         let path = dir.path().join(format!("segment-{i:09}.ts"));
         assert!(
             path.exists(),
@@ -535,10 +607,10 @@ async fn byte_pressure_stops_at_min_delete_grace_under_80mbps_load() {
         );
         remaining_bytes += tokio::fs::metadata(&path).await.unwrap().len();
     }
-    for i in 0..35u64 {
+    for i in 0..8u64 {
         assert!(dir.path().join(format!("index{i}.vtt")).exists());
     }
-    assert!(remaining_bytes > hls::HLS_CACHE_TRIM_BYTES);
+    assert_eq!(remaining_bytes, 7 * segment_bytes);
     assert!(remaining_bytes < hls::HLS_CACHE_MAX_BYTES);
     assert!(cache_safe(dir.path(), None).await);
 }

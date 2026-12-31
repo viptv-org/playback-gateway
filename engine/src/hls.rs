@@ -21,9 +21,56 @@ const DEMUXED_FILE_LIMIT: usize = 384;
 // cache watchdog.
 pub(super) const HLS_CAPTION_DELETE_GRACE_SECONDS: u32 = 120;
 pub(super) const HLS_CAPTION_MAX_LAG_SECONDS: u32 = 180;
-/// At 80 Mbit/s, 40s production lead plus the 12s byte-pressure tail is 520 MB,
-/// staying under the 768 MiB cache watchdog once trimming runs above 256 MiB.
 pub(super) const HLS_VOD_COPY_MAX_BIT_RATE: u64 = 80_000_000;
+const NORMAL_LEAD_SECONDS: u32 = 40;
+pub(super) const PACED_COPY_BIT_RATE: u64 = HLS_CACHE_TRIM_BYTES * 8
+    / (HLS_DELETE_GRACE_SECONDS + NORMAL_LEAD_SECONDS) as u64;
+
+#[derive(Clone, Copy)]
+pub(super) struct MediaSpace {
+    pub(super) available: u64,
+    pub(super) capacity: u64,
+}
+
+impl MediaSpace {
+    #[cfg(unix)]
+    pub(super) fn read(path: &std::path::Path) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: the path remains live and statvfs initializes status on success.
+        if unsafe { libc::statvfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let status = unsafe { status.assume_init() };
+        let bytes = |blocks: u64| blocks.saturating_mul(status.f_frsize as u64);
+        Some(Self {
+            available: if status.f_flag & libc::ST_RDONLY == 0 {
+                bytes(status.f_bavail as u64)
+            } else {
+                0
+            },
+            capacity: bytes(status.f_blocks as u64),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn read(_: &std::path::Path) -> Option<Self> {
+        Some(Self { available: u64::MAX, capacity: u64::MAX })
+    }
+
+    fn budget(self, stored: u64) -> u64 {
+        HLS_CACHE_MAX_BYTES.min(self.capacity).min(stored.saturating_add(self.available))
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Pressure {
+    #[default]
+    Normal,
+    ReduceLead,
+    Hold,
+}
 /// A video-only first fragment makes some existing readers permanently choose
 /// no audio. Keep the selected audio's first packet inside that fragment when
 /// the inspected streams begin at different timestamps. No re-encoding is needed.
@@ -105,6 +152,7 @@ pub(super) struct Throttle {
     caption_deleted_below: u64,
     pending_deletions: Vec<String>,
     last_ahead: f64,
+    pressure: Pressure,
 }
 impl Throttle {
     pub(super) fn copied_vod(demuxed: bool) -> Self {
@@ -311,9 +359,14 @@ impl Throttle {
         std::mem::take(&mut self.pending_deletions)
     }
     pub(super) fn apply_ahead(&mut self, child: &Child, ahead: f64) {
-        if !self.paused && ahead > 40.0 {
+        let (pause, resume) = match self.pressure {
+            Pressure::Normal => (ahead > f64::from(NORMAL_LEAD_SECONDS), ahead <= 20.0),
+            Pressure::ReduceLead => (ahead >= 12.0, ahead <= 6.0),
+            Pressure::Hold => (true, false),
+        };
+        if !self.paused && pause {
             self.paused = suspend(child, true);
-        } else if self.paused && ahead <= 20.0 && suspend(child, false) {
+        } else if self.paused && resume && suspend(child, false) {
             self.paused = false;
             self.resumed = Some(Instant::now());
         }
@@ -446,6 +499,14 @@ pub(super) fn caption_number(file: &str) -> Option<u64> {
 /// Reclaim AV, separate audio, and WebVTT with their own playlist clocks, including after EOF.
 /// Never relax the cache watchdog to compensate for missing prefix cleanup.
 pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Throttle) {
+    reclaim_vod_with_space(dir, throttle, MediaSpace::read).await;
+}
+
+pub(super) async fn reclaim_vod_with_space(
+    dir: &std::path::Path,
+    throttle: &mut Throttle,
+    space: impl FnOnce(&std::path::Path) -> Option<MediaSpace>,
+) {
     let av_playlist = tokio::fs::read_to_string(dir.join("index.m3u8")).await.ok();
     if let Some(playlist) = &av_playlist {
         throttle.apply_playlist(playlist);
@@ -488,12 +549,24 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
             }
         }
     }
-    if total_bytes <= HLS_CACHE_TRIM_BYTES {
+    let Some(space) = space(dir) else {
+        return;
+    };
+    let budget = space.budget(total_bytes);
+    let reserve = HLS_MAX_SEGMENT_BYTES.min(budget / 8);
+    let pause_at = budget.saturating_sub(reserve);
+    let slow_at = HLS_CACHE_TRIM_BYTES.min(pause_at.saturating_sub(reserve));
+    throttle.pressure = if total_bytes >= slow_at { Pressure::ReduceLead } else { Pressure::Normal };
+    if total_bytes < pause_at {
+        return;
+    }
+    if throttle.ahead() >= 4.0 {
+        throttle.pressure = Pressure::Hold;
         return;
     }
     let min_below = throttle.consumed_seconds - f64::from(HLS_MIN_DELETE_GRACE_SECONDS);
     for line in playlist.lines() {
-        if total_bytes <= HLS_CACHE_TRIM_BYTES {
+        if total_bytes < pause_at {
             break;
         }
         let Some(index) = segment_number(line) else {
@@ -515,7 +588,7 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
         }
         throttle.deleted_below = index + 1;
     }
-    if total_bytes > HLS_CACHE_TRIM_BYTES {
+    if total_bytes >= pause_at {
         if let Some(audio_playlist) = audio_playlist {
             let audio_min_below = if throttle.audio_requested.is_some() {
                 throttle.audio_consumed_seconds - f64::from(HLS_MIN_DELETE_GRACE_SECONDS)
@@ -523,7 +596,7 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
                 min_below
             };
             for line in audio_playlist.lines() {
-                if total_bytes <= HLS_CACHE_TRIM_BYTES {
+                if total_bytes < pause_at {
                     break;
                 }
                 let Some(index) = audio_segment_number(line) else {
@@ -546,6 +619,9 @@ pub(super) async fn reclaim_vod_prefix(dir: &std::path::Path, throttle: &mut Thr
                 throttle.audio_deleted_below = index + 1;
             }
         }
+    }
+    if total_bytes >= pause_at {
+        throttle.pressure = Pressure::Hold;
     }
 }
 

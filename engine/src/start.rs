@@ -1334,12 +1334,6 @@ impl PlaybackManager {
                     )
                     .into()
                 };
-                // Input is never paced to realtime. A live input already arrives in
-                // realtime, and `-re` only withheld the upstream's initial burst (an
-                // HLS source starts three segments behind its edge), which pinned
-                // browsers to a one-segment buffer that stuttered on any jitter.
-                // Jellyfin's M3U tuners, Threadfin and ErsatzTV read live input the
-                // same way. On-demand encoding is paced by its viewer (`Throttle`).
                 if position > 0.0 {
                     if copy_video {
                         // Keep copied video and decoded/re-encoded audio (or subtitles)
@@ -1359,6 +1353,10 @@ impl PlaybackManager {
                 }
                 if sound_only && !live {
                     cmd.args(["-readrate", SOUND_ONLY_READ_RATE]);
+                } else if !live && copy_video && !continuous_output
+                    && video_bit_rate.is_none_or(|rate| rate >= hls::PACED_COPY_BIT_RATE)
+                {
+                    cmd.args(["-readrate", "8", "-readrate_initial_burst", "6"]);
                 }
                 cmd.arg("-i").arg(input);
                 if !sound_only {
