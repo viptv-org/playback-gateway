@@ -1973,3 +1973,128 @@ fn unknown_hevc_level_falls_back_to_resolution_bounds() {
     probe.streams[0].height = Some(2160);
     assert!(!probe.receiver_video(&receiver, &declared, 3840, 2160));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copied_aac_into_fmp4_hls_adds_aac_adtstoasc_bitstream_filter() {
+    for (case, audio, hls_ts_only, expects_bsf) in [
+        (
+            "aac-fmp4",
+            serde_json::json!({"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"}),
+            false,
+            true,
+        ),
+        (
+            "aac-mpegts",
+            serde_json::json!({"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","channels":2,"sample_rate":"48000"}),
+            true,
+            false,
+        ),
+        (
+            "ac3-fmp4",
+            serde_json::json!({"index":1,"codec_type":"audio","codec_name":"ac3","channels":6,"sample_rate":"48000"}),
+            false,
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let probe_json = serde_json::json!({
+            "streams": [
+                {"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":40,"pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"30/1","r_frame_rate":"30/1","field_order":"progressive"},
+                audio
+            ],
+            "format": {"format_name": "mpegts"}
+        });
+        let ffprobe = root.path().join("ffprobe");
+        crate::scripts::install_script(&ffprobe, format!("#!/bin/sh\nprintf '%s' '{probe_json}'\n"));
+        let args_path = root.path().join("ffmpeg.args");
+        let ffmpeg = root.path().join("ffmpeg");
+        crate::scripts::install_script(
+            &ffmpeg,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+out=""
+for a do out="$a"; done
+dir=$(dirname "$out")
+if [ "${{out##*.}}" = "m3u8" ]; then
+    if printf '%s\n' "$@" | grep -q '^fmp4$'; then
+        printf 'init' > "$dir/init.mp4"
+        printf 'seg0' > "$dir/segment-000000000.m4s"
+        printf 'seg1' > "$dir/segment-000000001.m4s"
+        printf 'seg2' > "$dir/segment-000000002.m4s"
+        printf '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2.0,\nsegment-000000000.m4s\n#EXTINF:2.0,\nsegment-000000001.m4s\n#EXTINF:2.0,\nsegment-000000002.m4s\n#EXT-X-ENDLIST\n' > "$out"
+    else
+        printf 'seg0' > "$dir/segment-000000000.ts"
+        printf 'seg1' > "$dir/segment-000000001.ts"
+        printf 'seg2' > "$dir/segment-000000002.ts"
+        printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:2.0,\nsegment-000000000.ts\n#EXTINF:2.0,\nsegment-000000001.ts\n#EXTINF:2.0,\nsegment-000000002.ts\n#EXT-X-ENDLIST\n' > "$out"
+    fi
+fi
+exec sleep 5
+"#,
+                args_path.display()
+            ),
+        );
+        let manager = PlaybackManager::new(Config {
+            ffmpeg,
+            ffprobe,
+            root: root.path().join("media"),
+            max_sessions: 1,
+            ttl: Duration::from_secs(60),
+        });
+        let caps = Capabilities {
+            direct_play: false,
+            direct_mp4: Some(false),
+            direct_hls: Some(true),
+            max_width: 1920,
+            max_height: 1080,
+            direct_video_codecs: Some(names(&["h264"])),
+            direct_audio_codecs: Some(names(&["aac", "ac3"])),
+            receiver: Some(Receiver {
+                ten_bit: false,
+                hdr: false,
+                video: vec![ReceiverVideo {
+                    codec: "h264".into(),
+                    max_width: Some(1920),
+                    max_height: 1080,
+                    ten_bit: false,
+                    hdr: false,
+                    hdr_formats: Vec::new(),
+                    max_level: Some(51),
+                }],
+                demuxed_audio: false,
+                hls_ts_only,
+                eac3_channels: None,
+            }),
+            ..Capabilities::default()
+        };
+        let response = manager
+            .start_with_selection(
+                "https://fixture.invalid/live.ts".into(),
+                HashMap::new(),
+                0.0,
+                Some(caps),
+                false,
+                true,
+                None,
+                TrackSelection::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.audio_mode, "copy", "{case}");
+        let raw = tokio::fs::read_to_string(&args_path).await.unwrap();
+        let args: Vec<_> = raw.lines().collect();
+        let bsf = args
+            .iter()
+            .position(|a| *a == "-bsf:a")
+            .and_then(|i| args.get(i + 1).copied());
+        assert_eq!(
+            bsf,
+            expects_bsf.then_some("aac_adtstoasc"),
+            "{case}: args={args:?}"
+        );
+        assert!(manager.stop(&response.id).await);
+        manager.shutdown().await;
+    }
+}

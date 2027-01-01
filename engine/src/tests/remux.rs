@@ -812,3 +812,201 @@ async fn a_completed_fast_copy_keeps_its_whole_playlist() {
     server.abort();
     let _ = server.await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires real FFmpeg/ffprobe binaries"]
+async fn copied_live_adts_aac_muxes_cleanly_into_fmp4_hls() {
+    let ffmpeg =
+        PathBuf::from(std::env::var("PLAYBACK_TEST_FFMPEG").expect("PLAYBACK_TEST_FFMPEG"));
+    let ffprobe =
+        PathBuf::from(std::env::var("PLAYBACK_TEST_FFPROBE").expect("PLAYBACK_TEST_FFPROBE"));
+    let root = tempfile::tempdir().unwrap();
+    let fixture = root.path().join("live.ts");
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-t",
+            "16",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-level:v",
+            "4.0",
+            "-g",
+            "50",
+            "-keyint_min",
+            "50",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-shortest",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&fixture)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let bytes = tokio::fs::read(&fixture).await.unwrap();
+    let router = axum::Router::new().route(
+        "/live.ts",
+        axum::routing::get(move || {
+            let bytes = bytes.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    for chunk in bytes.chunks(65536) {
+                        yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(chunk));
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                };
+                (
+                    [(axum::http::header::CONTENT_TYPE, "video/mp2t")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let manager = PlaybackManager::new(Config {
+        ffmpeg: ffmpeg.clone(),
+        ffprobe,
+        root: root.path().join("media"),
+        max_sessions: 1,
+        ttl: Duration::from_secs(60),
+    });
+    let caps = Capabilities {
+        max_width: 1920,
+        max_height: 1080,
+        direct_video_codecs: Some(vec!["h264".into()]),
+        direct_audio_codecs: Some(vec!["aac".into()]),
+        receiver: Some(Receiver {
+            ten_bit: false,
+            hdr: false,
+            video: vec![ReceiverVideo {
+                codec: "h264".into(),
+                max_width: Some(1920),
+                max_height: 1080,
+                ten_bit: false,
+                hdr: false,
+                hdr_formats: Vec::new(),
+                max_level: Some(51),
+            }],
+            demuxed_audio: false,
+            hls_ts_only: false,
+            eac3_channels: None,
+        }),
+        ..Capabilities::default()
+    };
+    let prepared = manager
+        .prepare_shared_with_selection(
+            url,
+            HashMap::new(),
+            0.0,
+            Some(caps),
+            false,
+            true,
+            TrackSelection::default(),
+            "scope".into(),
+        )
+        .await
+        .unwrap();
+    let response = prepared.start().await.unwrap();
+    assert_eq!(response.video_mode, "copy");
+    assert_eq!(response.audio_mode, "copy");
+    let capability = response.url.split('/').nth(3).unwrap().to_owned();
+    let playlist = String::from_utf8(
+        axum::body::to_bytes(
+            manager
+                .serve(&response.id, &capability, "index.m3u8")
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        playlist.contains("#EXT-X-MAP:URI=\"init.mp4\""),
+        "expected fMP4 HLS playlist: {playlist}"
+    );
+    let first_seg = playlist
+        .lines()
+        .find(|line| line.ends_with(".m4s"))
+        .expect("fMP4 segment");
+    let init = axum::body::to_bytes(
+        manager
+            .serve(&response.id, &capability, "init.mp4")
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let seg = axum::body::to_bytes(
+        manager
+            .serve(&response.id, &capability, first_seg)
+            .await
+            .unwrap()
+            .into_body(),
+        4 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let combined = root.path().join("combined.mp4");
+    let mut buf = Vec::with_capacity(init.len() + seg.len());
+    buf.extend_from_slice(&init);
+    buf.extend_from_slice(&seg);
+    tokio::fs::write(&combined, &buf).await.unwrap();
+    let decoded = Command::new(&ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&combined)
+        .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        decoded.status.success(),
+        "fMP4 live copy must decode cleanly: {}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    assert!(manager.stop(&response.id).await);
+    manager.shutdown().await;
+    server.abort();
+    let _ = server.await;
+}

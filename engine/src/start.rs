@@ -992,6 +992,8 @@ impl PlaybackManager {
                     }));
         let remux = !encode_video && copy_audio;
         let has_audio = selected_input.is_some();
+        let copy_aac_into_mp4 = copy_audio
+            && selected_input.is_some_and(|audio| audio.codec_name.as_deref() == Some("aac"));
         let continuous_output = continuous && copy_video;
         let fmp4_hls = !shared_caption_ingest
             && (receiver_fmp4
@@ -1540,6 +1542,12 @@ impl PlaybackManager {
                 if has_audio {
                     if copy_audio {
                         cmd.args(["-c:a", "copy"]);
+                        if (fmp4_hls || continuous_output) && copy_aac_into_mp4 {
+                            // Live MPEG-TS / local replay segments carry ADTS-framed AAC;
+                            // FFmpeg's HLS fMP4 muxer requires explicit ADTS->ASC conversion
+                            // (and passes already-ASC MP4/MKV AAC through untouched).
+                            cmd.args(["-bsf:a", "aac_adtstoasc"]);
+                        }
                         if sound_only {
                             cmd.args(["-copypriorss", "0"]);
                         }
