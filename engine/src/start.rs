@@ -905,7 +905,7 @@ impl PlaybackManager {
             )
             .await
             .filter(|origin| {
-                !receiver_hls_ts || requested_position - origin <= f64::from(HLS_COPIED_VOD_TARGET_DURATION)
+                !receiver_hls_ts || requested_position - origin <= f64::from(HLS_COPIED_TARGET_DURATION)
             })
         } else {
             None
@@ -1138,8 +1138,8 @@ impl PlaybackManager {
                 .await
                 .map_err(|_| "Media storage unavailable".to_owned())?;
             let dir = root.join(&id);
-            let min_startup_target = if copy_video && !live {
-                HLS_COPIED_VOD_TARGET_DURATION
+            let min_startup_target = if copy_video {
+                HLS_COPIED_TARGET_DURATION
             } else {
                 HLS_SEGMENT_SECONDS
             };
@@ -1158,13 +1158,14 @@ impl PlaybackManager {
                 diagnostics: None,
                 touched: Instant::now(),
                 stable_target_duration: true,
-                target_duration: (copy_video && !live).then_some(HLS_COPIED_VOD_TARGET_DURATION),
-                audio_target_duration: (copy_video && !live)
-                    .then_some(HLS_COPIED_VOD_TARGET_DURATION),
+                target_duration: copy_video.then_some(HLS_COPIED_TARGET_DURATION),
+                audio_target_duration: copy_video.then_some(HLS_COPIED_TARGET_DURATION),
                 fmp4_hls,
                 vtt_target_duration: None,
                 supervised_live: false,
-                throttle: if live {
+                throttle: if live && copy_video {
+                    Throttle::copied_live(demuxed_fmp4_hls)
+                } else if live {
                     Throttle::default()
                 } else if copy_video {
                     Throttle::copied_vod(demuxed_fmp4_hls)
@@ -1825,8 +1826,8 @@ impl PlaybackManager {
                             }
                             output_changes.wait().await;
                         }
-                        if copy_video && !live {
-                            hls::check_copied_vod(&dir, demuxed_fmp4_hls).await?;
+                        if copy_video {
+                            hls::check_copied_hls(&dir, demuxed_fmp4_hls, None).await?;
                         }
                         Ok(())
                     },
@@ -1839,7 +1840,7 @@ impl PlaybackManager {
                 if ready.is_ok() {
                     break;
                 }
-                if copy_video && !live && ready == Err(hls::CacheFailure::SegmentLimit) {
+                if copy_video && ready == Err(hls::CacheFailure::SegmentLimit) {
                     session.cleanup().await;
                     return Err(MSG_COPIED_HLS_GOP_INCOMPATIBLE.into());
                 }

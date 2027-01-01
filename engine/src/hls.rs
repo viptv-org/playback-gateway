@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicU64;
 // two seconds. Copied HLS cuts at keyframes so each fragment starts decodably.
 pub(super) const HLS_INITIAL_SEGMENT_SECONDS: u32 = 1;
 pub(super) const HLS_SEGMENT_SECONDS: u32 = 2;
-// A copied VOD may have 3-6s GOPs after short opening scenes.
-pub(super) const HLS_COPIED_VOD_TARGET_DURATION: u32 = 6;
+// Copied HLS may have 3-6s GOPs or broadcast splices after short opening segments.
+pub(super) const HLS_COPIED_TARGET_DURATION: u32 = 6;
 pub(super) const HLS_WINDOW_SECONDS: u32 = 120;
 pub(super) const HLS_DELETE_GRACE_SECONDS: u32 = 60;
 pub(super) const HLS_MIN_DELETE_GRACE_SECONDS: u32 = 12;
@@ -107,6 +107,16 @@ pub(super) struct Throttle {
     last_ahead: f64,
 }
 impl Throttle {
+    pub(super) fn copied_live(demuxed: bool) -> Self {
+        Self {
+            copied: Some(Arc::new(CopiedSegments {
+                demuxed,
+                ..Default::default()
+            })),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn copied_vod(demuxed: bool) -> Self {
         Self {
             copied: Some(Arc::new(CopiedSegments {
@@ -646,9 +656,10 @@ pub(super) fn advertised_target(playlist: &str) -> Option<u32> {
     })
 }
 
-pub(super) async fn check_copied_vod(
+pub(super) async fn check_copied_hls(
     dir: &std::path::Path,
     demuxed: bool,
+    stall_limit: Option<Duration>,
 ) -> Result<(), CacheFailure> {
     let audio = demuxed.then_some("audio.m3u8");
     for name in std::iter::once("index.m3u8").chain(audio) {
@@ -660,11 +671,11 @@ pub(super) async fn check_copied_vod(
             .read_to_string(&mut header)
             .await
             .map_err(|_| CacheFailure::Other)?;
-        if advertised_target(&header).ok_or(CacheFailure::Other)? > HLS_COPIED_VOD_TARGET_DURATION {
+        if advertised_target(&header).ok_or(CacheFailure::Other)? > HLS_COPIED_TARGET_DURATION {
             return Err(CacheFailure::SegmentLimit);
         }
     }
-    check_cache(dir, None).await
+    check_cache(dir, stall_limit).await
 }
 
 pub(super) fn stable_hls_target_duration(bytes: Vec<u8>) -> Vec<u8> {
@@ -1292,10 +1303,15 @@ pub(super) async fn startup_buffer_for(
     let Some(target) = target else {
         return None;
     };
-    // The delivery path advertises at least `min_target_seconds` (steady-state
-    // 2s for live/transcoded HLS, or 6s for copied VOD HLS), even while FFmpeg's
-    // initial segments still advertise a smaller target duration.
-    let target = target.max(f64::from(min_target_seconds));
+    // Cover two steady-state intervals on live (ingest + replay reload cycles)
+    // and at least one full advertised target interval so strict readers never
+    // starve before their first playlist reload.
+    let steady = target.max(f64::from(HLS_SEGMENT_SECONDS));
+    let required = if live {
+        (steady * 2.0).max(f64::from(min_target_seconds))
+    } else {
+        target.max(f64::from(min_target_seconds))
+    };
     let mut pending = 0.0;
     let mut duration = 0.0;
     for line in playlist.lines() {
@@ -1318,8 +1334,7 @@ pub(super) async fn startup_buffer_for(
             pending = 0.0;
         }
     }
-    (duration + 0.000001 >= target * if live { 2.0 } else { 1.0 })
-        .then_some(PublishedBuffer { published_at })
+    (duration + 0.000001 >= required).then_some(PublishedBuffer { published_at })
 }
 
 #[cfg(test)]
@@ -1415,7 +1430,7 @@ mod live_buffer_tests {
                 .await
                 .unwrap();
             assert_eq!(
-                startup_buffer(dir.path(), false, HLS_COPIED_VOD_TARGET_DURATION)
+                startup_buffer(dir.path(), false, HLS_COPIED_TARGET_DURATION)
                     .await
                     .is_some(),
                 i == 2,
@@ -1434,10 +1449,48 @@ mod live_buffer_tests {
         .await
         .unwrap();
         assert!(
-            startup_buffer(short_dir.path(), false, HLS_COPIED_VOD_TARGET_DURATION)
+            startup_buffer(short_dir.path(), false, HLS_COPIED_TARGET_DURATION)
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn copied_live_startup_buffer_covers_target_without_doubling_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n".to_owned();
+        for i in 0..3 {
+            playlist.push_str(&format!("#EXTINF:2.0,\nsegment-{i:09}.ts\n"));
+            tokio::fs::write(dir.path().join(format!("segment-{i:09}.ts")), b"media")
+                .await
+                .unwrap();
+            tokio::fs::write(dir.path().join("index.m3u8"), &playlist)
+                .await
+                .unwrap();
+            assert_eq!(
+                startup_buffer(dir.path(), true, HLS_COPIED_TARGET_DURATION)
+                    .await
+                    .is_some(),
+                i == 2
+            );
+        }
+        let wide = tempfile::tempdir().unwrap();
+        let mut wide_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n".to_owned();
+        for i in 0..2 {
+            wide_pl.push_str(&format!("#EXTINF:4.0,\nsegment-{i:09}.ts\n"));
+            tokio::fs::write(wide.path().join(format!("segment-{i:09}.ts")), b"media")
+                .await
+                .unwrap();
+            tokio::fs::write(wide.path().join("index.m3u8"), &wide_pl)
+                .await
+                .unwrap();
+            assert_eq!(
+                startup_buffer(wide.path(), true, HLS_COPIED_TARGET_DURATION)
+                    .await
+                    .is_some(),
+                i == 1
+            );
+        }
     }
 }
 

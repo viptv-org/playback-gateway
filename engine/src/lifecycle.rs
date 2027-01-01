@@ -588,11 +588,13 @@ impl PlaybackManager {
                     av_deleted_below
                 };
                 bytes = hls::retain_reclaimed_prefix(bytes, first_retained);
-                if let Some(checks) = copied.filter(|_| matches!(file, "index.m3u8" | "audio.m3u8")) {
-                    checks.check(&path, &bytes, file == "audio.m3u8").await?;
-                }
                 if first_retained == 0 {
                     bytes = hls::vod_start_playlist(bytes);
+                }
+            }
+            if mime == "application/vnd.apple.mpegurl" {
+                if let Some(checks) = copied.filter(|_| matches!(file, "index.m3u8" | "audio.m3u8")) {
+                    checks.check(&path, &bytes, file == "audio.m3u8").await?;
                 }
             }
             if mime == "application/vnd.apple.mpegurl" && stable_target_duration {

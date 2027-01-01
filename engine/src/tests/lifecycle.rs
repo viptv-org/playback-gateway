@@ -752,7 +752,7 @@ async fn copied_hls_gop_growth_returns_compatible_delivery_message() {
         diagnostics: None,
         touched: Instant::now(),
         stable_target_duration: true,
-        target_duration: Some(HLS_COPIED_VOD_TARGET_DURATION),
+        target_duration: Some(HLS_COPIED_TARGET_DURATION),
         audio_target_duration: None,
         fmp4_hls: false,
         vtt_target_duration: None,

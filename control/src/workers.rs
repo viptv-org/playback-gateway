@@ -716,7 +716,7 @@ impl Workers {
                     }
                 }
             }
-            tracing::info!("Retrying incompatible copied VOD with video encoding");
+            tracing::info!("Retrying incompatible copied HLS with video encoding");
             retry.start().await.map(Some).map_err(start_failure)
         });
         tokio::pin!(opening);
@@ -1152,7 +1152,7 @@ impl Workers {
                 .get(&job)
                 .map(|response| response.id.clone());
             if let Some(engine) = engine {
-                if self.engine.copied_vod_incompatible(&engine).await {
+                if self.engine.copied_hls_incompatible(&engine).await {
                     self.sessions
                         .lock()
                         .map_err(|_| "session_store_unavailable")?
@@ -1344,9 +1344,9 @@ impl Workers {
             })?,
             None => self.engine.serve(id, capability, file).await.map_err(|error| {
                 if error == playback_engine::MSG_COPIED_HLS_GOP_INCOMPATIBLE || self.engine.segment_limit_exceeded(id) {
-                    if !target.live && target.video_mode == "copy" {
+                    if target.video_mode == "copy" {
                         if let Ok(mut sessions) = self.sessions.lock() {
-                            sessions.fail_copied_vod(viewer, now);
+                            sessions.fail_copied_hls(viewer, now);
                         }
                     }
                     tracing::warn!("HLS media exceeds the published delivery limits");

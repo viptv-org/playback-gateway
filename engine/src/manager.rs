@@ -76,12 +76,12 @@ impl PlaybackManager {
             .iter()
             .any(|rejected| rejected == id)
     }
-    pub async fn copied_vod_incompatible(&self, id: &str) -> bool {
+    pub async fn copied_hls_incompatible(&self, id: &str) -> bool {
         let output = self.sessions.lock().await.get(id).and_then(|session| {
             Some((session.dir.clone(), session.throttle.copied.as_ref()?.demuxed))
         });
         if let Some((dir, demuxed)) = output {
-            if hls::check_copied_vod(&dir, demuxed).await == Err(hls::CacheFailure::SegmentLimit) {
+            if hls::check_copied_hls(&dir, demuxed, None).await == Err(hls::CacheFailure::SegmentLimit) {
                 return true;
             }
         }
@@ -516,7 +516,7 @@ impl PlaybackManager {
                 let cache = if expired || session.direct.is_some() || session.dir.as_os_str().is_empty() {
                     Ok(())
                 } else if let Some(copied) = &session.throttle.copied {
-                    hls::check_copied_vod(&session.dir, copied.demuxed).await
+                    hls::check_copied_hls(&session.dir, copied.demuxed, stall_limit).await
                 } else {
                     hls::check_cache(&session.dir, stall_limit).await
                 };

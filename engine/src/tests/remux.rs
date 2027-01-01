@@ -459,7 +459,7 @@ async fn copied_video_with_encoded_audio(live: bool) {
             "-sc_threshold",
             "0",
             "-force_key_frames",
-            "0,1,10",
+            if live { "0,1,6" } else { "0,1,10" },
             "-c:a",
             "ac3",
             "-ac",
@@ -556,7 +556,7 @@ async fn copied_video_with_encoded_audio(live: bool) {
     let longest = durations.iter().copied().fold(0.0, f64::max);
     assert!(
         if live {
-            longest >= 8.9 && longest <= 9.1
+            longest >= 4.9 && longest <= 5.1
         } else {
             longest <= 2.1
         },
@@ -596,13 +596,8 @@ async fn copied_video_with_encoded_audio(live: bool) {
         .to_vec(),
     )
     .unwrap();
-    let expected_target = if live {
-        "#EXT-X-TARGETDURATION:9"
-    } else {
-        "#EXT-X-TARGETDURATION:6"
-    };
     assert!(
-        served.lines().any(|line| line == expected_target),
+        served.lines().any(|line| line == "#EXT-X-TARGETDURATION:6"),
         "{served}"
     );
     let decoded = Command::new(&ffmpeg)

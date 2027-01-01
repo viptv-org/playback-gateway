@@ -597,3 +597,99 @@ async fn a_recovery_can_reclaim_an_unrelated_idle_encode_at_the_encoder_limit() 
     assert_eq!(attempts(&root), "ece");
     workers.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_copied_hls_absorbs_6s_gops_and_recovers_on_excessive_growth() {
+    let (root, workers, principal) = tests::fixture(false).await;
+    crate::scripts::install_script(
+        &root.path().join("encoder"),
+        r#"#!/bin/sh
+set -eu
+for last do :; done
+dir=${last%/*}
+case " $* " in
+    *" -c copy "*)
+        printf 'fixture' > "$dir/segment-000000000.ts"
+        printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment-000000000.ts\n' > "$last.tmp"
+        mv "$last.tmp" "$last"
+        exec sleep 30
+        ;;
+    *" -c:v copy "*)
+        printf c >> "$0.count"
+        for n in 000000000 000000001 000000002; do
+            printf 'fixture' > "$dir/segment-$n.ts"
+        done
+        printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment-000000000.ts\n#EXTINF:2,\nsegment-000000001.ts\n#EXTINF:2,\nsegment-000000002.ts\n' > "$last.tmp"
+        mv "$last.tmp" "$last"
+        printf '%s' "$dir" > "$0.live_dir"
+        exec sleep 30
+        ;;
+    *)
+        printf e >> "$0.count"
+        for n in 000000000 000000001; do
+            printf 'fixture' > "$dir/segment-$n.ts"
+        done
+        printf '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment-000000000.ts\n#EXTINF:2,\nsegment-000000001.ts\n' > "$last.tmp"
+        mv "$last.tmp" "$last"
+        exec sleep 30
+        ;;
+esac
+"#,
+    );
+    let live_req = tests::request(640);
+    assert!(live_req.input.live);
+    let now = crate::key_api::now().unwrap() as u64;
+    let first = workers
+        .create(&principal, &live_req, "live-first", now)
+        .await
+        .unwrap();
+    let output = workers.delivery(&principal, &first, now).unwrap().unwrap();
+    assert_eq!(output.video_mode, "copy");
+    let (status, text) = fetch(&workers, &output.url, "GET").await;
+    assert_eq!(status, 200);
+    assert!(text.contains("#EXT-X-TARGETDURATION:6\n"), "{text}");
+    let dir = std::path::PathBuf::from(
+        std::fs::read_to_string(root.path().join("encoder.live_dir")).unwrap(),
+    );
+    std::fs::write(dir.join("segment-000000003.ts"), "fixture").unwrap();
+    std::fs::write(
+        dir.join("index.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:2,\nsegment-000000000.ts\n#EXTINF:2,\nsegment-000000001.ts\n#EXTINF:2,\nsegment-000000002.ts\n#EXTINF:4,\nsegment-000000003.ts\n",
+    )
+    .unwrap();
+    let (status, text) = fetch(&workers, &output.url, "GET").await;
+    assert_eq!(status, 200);
+    assert!(text.contains("#EXT-X-TARGETDURATION:6\n"), "{text}");
+    std::fs::write(
+        dir.join("index.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:2,\nsegment-000000000.ts\n#EXTINF:9,\nsegment-000000003.ts\n",
+    )
+    .unwrap();
+    let (status, body) = fetch(&workers, &output.url, "GET").await;
+    assert_eq!(status, 406);
+    assert!(body.contains("compatible_delivery_required"), "{body}");
+    workers.reap(now).await.unwrap();
+    let failed = workers
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&principal, &first.id, now)
+        .unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("compatible_delivery_required")
+    );
+    assert_eq!(fetch(&workers, &output.url, "HEAD").await.0, 406);
+    let next = workers
+        .create(&principal, &live_req, "live-retry", now + 1)
+        .await
+        .unwrap();
+    let recovery = workers
+        .delivery(&principal, &next, now + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovery.video_mode, "encode");
+    assert_eq!(attempts(&root), "ce");
+    workers.shutdown().await;
+}

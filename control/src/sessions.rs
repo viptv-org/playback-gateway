@@ -107,8 +107,7 @@ struct VideoRecovery {
 
 impl VideoRecovery {
     fn for_copy(request: &CreateSession, plan: &ExecutionPlan) -> Option<Self> {
-        if request.input.live
-            || request.output.conversion != crate::protocol::Conversion::Auto
+        if request.output.conversion != crate::protocol::Conversion::Auto
             || plan.video_mode != "copy"
             || plan.format != "hls"
             || plan.mode == "direct"
@@ -889,13 +888,16 @@ impl Sessions {
         plan: Option<&ExecutionPlan>,
         now: u64,
     ) -> Result<Vec<String>, &'static str> {
-        if request.input.live || plan.is_some_and(|plan| plan.video_mode != "copy") {
+        if plan.is_some_and(|plan| plan.video_mode != "copy") {
             return Ok(Vec::new());
         }
         let source = source_identity(request);
         let fingerprint = match plan {
             Some(plan) => Some(job_identity(request, plan)?.1),
-            None => self.cached_vod(principal, request, now)?.map(|job| job.fingerprint.clone()),
+            None if !request.input.live => self
+                .cached_vod(principal, request, now)?
+                .map(|job| job.fingerprint.clone()),
+            None => None,
         };
         Ok(self.jobs.values()
             .filter(|job| {
@@ -916,7 +918,7 @@ impl Sessions {
         plan: &ExecutionPlan,
         now: u64,
     ) -> Result<bool, &'static str> {
-        if request.input.live || plan.video_mode != "copy" || self.incompatible_copies.is_empty() {
+        if plan.video_mode != "copy" || self.incompatible_copies.is_empty() {
             return Ok(false);
         }
         let (_, fingerprint) = job_identity(request, plan)?;
@@ -931,7 +933,6 @@ impl Sessions {
             return;
         };
         if job.state == JobState::Stopping
-            || job.live
             || job.plan.video_mode != "copy"
             || job.plan.format != "hls"
             || job.plan.mode == "direct"
@@ -950,7 +951,7 @@ impl Sessions {
         }
     }
 
-    pub(crate) fn fail_copied_vod(&mut self, viewer: &str, now: u64) {
+    pub(crate) fn fail_copied_hls(&mut self, viewer: &str, now: u64) {
         if let Some(viewer) = self.viewers.get(viewer) {
             let job = viewer.view.job_id.clone();
             self.fail(&job, Failure::CompatibleDeliveryRequired, now);
@@ -967,8 +968,7 @@ impl Sessions {
         can_reclaim: bool,
     ) -> Result<VideoRetry, Failure> {
         let job = self.jobs.get(id).ok_or(Failure::ProcessingFailed)?;
-        if job.live
-            || job.state != JobState::Starting
+        if job.state != JobState::Starting
             || job.plan.video_mode != "copy"
             || plan.video_mode != "encode"
             || plan.format != "hls"
